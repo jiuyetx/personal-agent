@@ -1,0 +1,82 @@
+name: Oracle Cloud
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Verify upload only or deploy and restart the service
+        type: choice
+        options: [verify, deploy]
+        default: verify
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Test and build
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o agent ./cmd/personal-agent
+          python3 deploy/test_release.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        with:
+          name: linux-arm64
+          path: agent
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: build
+    environment: oracle-cloud
+    concurrency:
+      group: oracle-cloud
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-arm64
+      - name: Transfer to restricted receiver
+        env:
+          MODE: ${{ inputs.mode }}
+          SSH_HOST: ${{ secrets.OCI_SSH_HOST }}
+          SSH_KEY: ${{ secrets.OCI_DEPLOY_KEY }}
+          HOST_KEY: ${{ secrets.OCI_HOST_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$MODE" == verify || "$MODE" == deploy ]]
+          [[ "$SSH_HOST" =~ ^[0-9.]+$ && -n "$SSH_KEY" && "$HOST_KEY" == ssh-ed25519\ * ]]
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf -- "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf 'oracle-cloud %s\n' "$HOST_KEY" > "$dir/hosts"
+          unset SSH_KEY HOST_KEY
+          sha=$(sha256sum agent | cut -d' ' -f1)
+          { printf '%s %s\n' "$MODE" "$sha"; cat agent; } |
+            ssh -T -F /dev/null -o BatchMode=yes -o LogLevel=ERROR -o IdentitiesOnly=yes \
+              -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=6 \
+              -o UserKnownHostsFile="$dir/hosts" -o HostKeyAlias=oracle-cloud \
+              -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
+              -i "$dir/key" "pa-deploy@$SSH_HOST" | grep -Fx "$MODE $sha OK"

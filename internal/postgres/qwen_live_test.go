@@ -21,7 +21,8 @@ import (
 )
 
 // Only run with the dedicated disposable database created by deploy/check-qwen.sh.
-func TestQwenLive(t *testing.T) {
+func qwenTest(t *testing.T, ctx context.Context) (chat.Bridge, func() *Store) {
+	t.Helper()
 	name := os.Getenv("PA_QWEN_TEST_DB")
 	if name == "" {
 		t.Skip("run deploy/check-qwen.sh on the operator Mac")
@@ -29,8 +30,6 @@ func TestQwenLive(t *testing.T) {
 	if !regexp.MustCompile(`^pa_qwen_[a-f0-9]{16}$`).MatchString(name) {
 		t.Fatal("expected disposable database")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
-	defer cancel()
 	check := func(e error) {
 		t.Helper()
 		if e != nil {
@@ -59,6 +58,19 @@ func TestQwenLive(t *testing.T) {
 		check(err)
 		db.Embed = semantic.Client{URL: model.URL, Key: model.Key}
 		return db
+	}
+	return model, openDB
+}
+
+func TestQwenLive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	model, openDB := qwenTest(t, ctx)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Run("会话摘要与重置", func(t *testing.T) {
 		db := openDB()
@@ -324,7 +336,7 @@ func TestQwenLive(t *testing.T) {
 		svc := memory.Start(db, t.TempDir(), func(e error) { t.Error(e) })
 		defer svc.Close()
 		s := chat.Session{ID: "A", Project: "garden", Store: db, Memory: svc, Model: model}
-		_, e = s.Reply(ctx, "请记住，决策 验收代号="+code, nil)
+		_, e := s.Reply(ctx, "请记住，决策 验收代号="+code, nil)
 		check(e)
 		check(svc.Wait(ctx))
 	}()

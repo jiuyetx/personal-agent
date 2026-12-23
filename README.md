@@ -56,6 +56,14 @@ flowchart LR
 - `PA_CONFIG_DIR` 指定运行配置的绝对路径，默认是 `~/.config/personal-agent`。微信凭据、数据库配置和网关密钥存放在运行主机。 [变量示例](.env.example)
 - 普通对话会按当前模型和会话设置发送问题、近期对话、摘要及相关记忆。笔记问答会发送命中的片段。CLI 的 Codex 调用使用在线服务，微信云端模式使用配置的 Ollama 网关。持久模式的聊天和记忆以明文存储。
 
+## 评测与性能
+
+| 交付物 | 内容 |
+| --- | --- |
+| [自动化 Eval](docs/eval.md) | 64 条离线边界用例，覆盖证据召回、引用校验和计划写入边界 |
+| [失败 Trace](docs/trace-evidence-loss.md) | 重放真实旧版与当前版本，定位一次命中笔记后仍漏答的问题 |
+| [延迟与成本](docs/benchmark.md) | 在 Oracle Cloud 测量应用处理耗时，覆盖 Ollama 推理和双并发下的 RAG 成功率 |
+
 ## 开发
 
 ```sh

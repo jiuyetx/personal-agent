@@ -1,6 +1,11 @@
 #!/bin/bash
 # Runs synthetic fixtures only. No WeChat polling, no production data copy.
 set -euo pipefail
+case "${1:-}" in
+  "") test_pattern='^TestQwenLive$'; test_timeout=5m ;;
+  --bench) test_pattern='^TestQwenLatency$'; test_timeout=10m ;;
+  *) echo 'Usage: deploy/check-qwen.sh [--bench]' >&2; exit 2 ;;
+esac
 cd "$(dirname "$0")/.."
 stage=$(mktemp -d)
 trap 'rm -f "$stage/check"; rmdir "$stage"' EXIT
@@ -23,4 +28,4 @@ mv testdata/sample.ndjson .
 sudo chgrp personal-agent "$stage" check sample.ndjson
 chmod 750 "$stage" check
 chmod 640 sample.ndjson
-sudo -H -u personal-agent env PA_QWEN_TEST_DB="$db" ./check -test.run "^TestQwenLive$" -test.v -test.timeout=5m'
+sudo -H -u personal-agent env PA_QWEN_TEST_DB="$db" ./check -test.v' " -test.run '$test_pattern' -test.timeout '$test_timeout'"

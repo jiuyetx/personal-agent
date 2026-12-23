@@ -24,6 +24,8 @@ type Evidence struct {
 }
 
 type Request struct {
+	Summary    string     `json:"summary,omitempty"`
+	Stage      string     `json:"stage,omitempty"`
 	PlanMemory bool       `json:"plan_memory,omitempty"`
 	PlanSearch bool       `json:"plan_search,omitempty"`
 	Memories   []string   `json:"memories,omitempty"`
@@ -104,6 +106,7 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 			return "", err
 		}
 		req.History = snap.History
+		req.Summary = s.conversationSummary(ctx, snap.Revision)
 		revision = snap.Revision
 		if s.Memory != nil {
 			req.Memories, err = s.Memory.Context(ctx, s.Project, question)

@@ -4,153 +4,212 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"personal-agent/internal/semantic"
 	"sort"
 	"strings"
-	"unicode"
+
+	"personal-agent/internal/semantic"
 )
 
-// Sparse vectors need no embedding server. A Han bigram survives longer questions
-// such as “下次茶会在哪里”, while ASCII identifiers are kept whole.
-func vector(text string) map[string]float64 {
-	v := map[string]float64{}
-	for _, word := range terms(text) {
-		r := []rune(word)
-		if unicode.Is(unicode.Han, r[0]) {
-			for j := 1; j < len(r); j++ {
-				k := string(r[j-1 : j+1])
-				switch k {
-				case "什么", "哪些", "怎么", "如何", "哪里", "在哪", "需要", "我的", "请问", "帮我", "可以", "我们", "是否", "这个", "那个", "关于", "时候", "一下", "应该", "笔记", "记录":
-					continue
-				}
-				v[k]++
-			}
-		} else {
-			v[word]++
-		}
-	}
-	return v
-}
-func weight(v, df map[string]float64, n int) float64 {
-	var norm float64
-	for k, f := range v {
-		w := (1 + math.Log(f)) * (1 + math.Log(float64(n+1)/(df[k]+1)))
-		v[k] = w
-		norm += w * w
-	}
-	return math.Sqrt(norm)
+const (
+	passageWidth = 360
+	passageStep  = 280
+	shortNoteMax = 800
+	mergedMax    = passageWidth + passageStep
+	denseMin     = 0.49
+	denseSupport = 0.40
+	minEvidence  = 0.04
+)
+
+type source struct {
+	body                     []rune
+	summary                  string
+	titleTerms, summaryTerms lexicalTerms
 }
 
-// Retrieve ranks overlapping passages within the authorized project, retaining
-// only the best passage per source. Rebuild on read for the small curated vault.
-func (i Index) Retrieve(question, keywords, project string) ([]Hit, error) {
-	return i.Hybrid(context.Background(), nil, question, keywords, project)
+type passage struct {
+	hit        Hit
+	source     *source
+	start, end int
+	terms      lexicalTerms
+	weights    map[string]float64
 }
-func passages(notes []Note, project string) ([]Hit, []semantic.Doc) {
-	var hits []Hit
+
+// Passage returns the original single passage selected by Hybrid.
+func (h Hit) Passage() string {
+	if h.bestSnippet != "" {
+		return h.bestSnippet
+	}
+	return h.Snippet
+}
+
+func passages(notes []Note, project string) ([]passage, []semantic.Doc) {
+	var chunks []passage
 	var docs []semantic.Doc
 	for _, n := range notes {
 		if project != "" && n.Project != project {
 			continue
 		}
-		body := []rune(strings.Join(strings.Fields(n.Text), " "))
-		for start := 0; start < len(body); start += 280 {
-			end := min(start+360, len(body))
-			text := string(body[start:end])
-			hits = append(hits, Hit{ID: n.ID, Title: n.Title, Date: n.Date, Project: n.Project, Snippet: text})
-			docs = append(docs, semantic.Doc{Text: n.Title + " " + text})
-			if end == len(body) {
+		src := &source{body: []rune(strings.Join(strings.Fields(n.Text), " ")), summary: n.Summary}
+		for start := 0; start < len(src.body); start += passageStep {
+			end := min(start+passageWidth, len(src.body))
+			body := string(src.body[start:end])
+			h := Hit{ID: n.ID, Title: n.Title, Date: n.Date, Project: n.Project, Snippet: body, bestSnippet: body}
+			chunks = append(chunks, passage{hit: h, source: src, start: start, end: end})
+			docs = append(docs, semantic.Doc{Text: n.Title + " " + body})
+			if end == len(src.body) {
 				break
 			}
 		}
 	}
-	return hits, docs
+	return chunks, docs
 }
+
 func (i Index) Documents() ([]semantic.Doc, error) {
-	notes, e := i.Load()
-	if e != nil {
-		return nil, e
+	notes, err := i.Load()
+	if err != nil {
+		return nil, err
 	}
 	_, docs := passages(notes, "")
 	return docs, nil
 }
+
 func (i Index) Warm(ctx context.Context, s semantic.Scorer) (int, error) {
-	docs, e := i.Documents()
-	if e != nil {
-		return 0, e
+	docs, err := i.Documents()
+	if err != nil {
+		return 0, err
 	}
-	_, e = s.Scores(ctx, "", docs)
-	return len(docs), e
+	_, err = s.Scores(ctx, "", docs)
+	return len(docs), err
 }
+
+func (i Index) Retrieve(question, keywords, project string) ([]Hit, error) {
+	return i.Hybrid(context.Background(), nil, question, keywords, project)
+}
+
+type rankedPassage struct {
+	index        int
+	score        float64
+	rewriteOnly  bool
+	corroborated bool
+}
+
+// A partial or malformed result cannot be mixed with valid lexical scores.
+func validScores(values []float64, count int) bool {
+	if len(values) != count {
+		return false
+	}
+	for _, v := range values {
+		if math.IsNaN(v) || math.Abs(v) > 1.00001 {
+			return false
+		}
+	}
+	return true
+}
+
 func (i Index) Hybrid(ctx context.Context, s semantic.Scorer, question, keywords, project string) ([]Hit, error) {
 	if strings.TrimSpace(question) == "" || len([]rune(question)) > 1000 || len([]rune(keywords)) > 128 {
 		return nil, fmt.Errorf("请输入 1–1000 字的问题")
 	}
-	notes, e := i.Load()
-	if e != nil {
-		return nil, e
+	notes, err := i.Load()
+	if err != nil {
+		return nil, err
 	}
-	type passage struct {
-		hit   Hit
-		v     map[string]float64
-		score float64
-	}
-	var all []passage
-	df := map[string]float64{}
 	chunks, docs := passages(notes, project)
-	for j, h := range chunks {
-		v := vector(docs[j].Text)
-		for k := range v {
-			df[k]++
-		}
-		all = append(all, passage{hit: h, v: v})
+	if len(chunks) == 0 {
+		return nil, nil
 	}
+
 	var dense []float64
 	if s != nil {
-		if values, err := s.Scores(ctx, question, docs); err == nil && len(values) == len(docs) {
+		if values, err := s.Scores(ctx, question, docs); err == nil && validScores(values, len(docs)) {
 			dense = values
 		}
 	}
-	q := vector(question + " " + keywords + " " + keywords)
-	for k := range q {
-		if df[k] == 0 {
-			delete(q, k)
+
+	idf := lexicalIndex(chunks)
+	original, rewrite := parseLexical(question), parseLexical(keywords)
+	normalizeWeights(original.words, idf)
+	normalizeWeights(rewrite.words, idf)
+	var ranked []rankedPassage
+	for j, p := range chunks {
+		q, k := matchLexical(original, p), matchLexical(rewrite, p)
+		// A weak vector can suppress incidental overlap, never a specific
+		// identifier or a high-coverage phrase in the user's question.
+		supported := dense != nil && dense[j] >= denseSupport && q.score >= minEvidence
+		if dense == nil && !q.strong && q.matches == 1 && len(original.words) > 4 {
+			q.score = 0
 		}
-	}
-	qnorm := weight(q, df, len(all))
-	if qnorm == 0 && dense == nil {
-		return nil, nil
-	}
-	for i := range all {
-		p := &all[i]
-		norm := weight(p.v, df, len(all))
-		if norm > 0 && qnorm > 0 {
-			for k, w := range q {
-				p.score += w * p.v[k]
+		if dense != nil {
+			if !q.strong && dense[j] < denseSupport {
+				q.score = 0
 			}
-			p.score /= qnorm * norm
+			if dense[j] >= denseMin {
+				q.score += 1.4 * (dense[j] - 0.45)
+			}
 		}
-		// One generic shared word can dominate TF-IDF for an unrelated question.
-		// Preserve exact lookups even if the embedding is weak.
-		if dense != nil && dense[i] < 0.32 && !strings.Contains(normalize(docs[i].Text), normalize(question)) {
-			p.score = 0
-			continue
+		// A rewrite can corroborate the user's question or recover a miss.
+		// A rewrite alone does not displace evidence for the actual question.
+		rewriteOnly := q.score < minEvidence
+		score := q.score + min(0.06, 0.3*k.score)
+		if rewriteOnly {
+			if dense != nil && dense[j] < denseSupport {
+				continue
+			}
+			score = k.score
 		}
-		if dense != nil && dense[i] >= 0.49 {
-			p.score += 1.4 * (dense[i] - 0.45)
+		if score >= minEvidence {
+			ranked = append(ranked, rankedPassage{
+				index: j, score: math.Round(score*1e9) / 1e9,
+				rewriteOnly: rewriteOnly, corroborated: supported,
+			})
 		}
 	}
-	sort.SliceStable(all, func(i, j int) bool { return all[i].score > all[j].score })
+	sort.SliceStable(ranked, func(a, b int) bool {
+		x, y := ranked[a], ranked[b]
+		if x.rewriteOnly != y.rewriteOnly {
+			return !x.rewriteOnly
+		}
+		return x.score > y.score
+	})
 	var hits []Hit
 	seen := map[string]bool{}
-	for _, p := range all {
-		if p.score < 0.04 || p.score < all[0].score*0.35 || len(hits) == 3 {
+	for _, r := range ranked {
+		if len(hits) == 3 || r.rewriteOnly != ranked[0].rewriteOnly {
 			break
 		}
-		if !seen[p.hit.ID] {
-			hits = append(hits, p.hit)
-			seen[p.hit.ID] = true
+		h := chunks[r.index].hit
+		// Keep a second supporting source even when the first hit is much
+		// stronger. Require independent lexical and semantic support for it.
+		sameProject := h.Project == chunks[ranked[0].index].hit.Project
+		if r.score < 0.40*ranked[0].score && !(sameProject && r.corroborated) {
+			continue
 		}
+		if seen[h.ID] {
+			continue
+		}
+		seen[h.ID] = true
+		h.Snippet = evidenceSnippet(chunks, r.index, original, rewrite)
+		hits = append(hits, h)
 	}
 	return hits, nil
+}
+
+func evidenceSnippet(chunks []passage, index int, original, rewrite lexicalTerms) string {
+	p := chunks[index]
+	if len(p.source.body) <= shortNoteMax {
+		return string(p.source.body)
+	}
+	best, gain := p, 0
+	for _, j := range []int{index - 1, index + 1} {
+		if j < 0 || j >= len(chunks) || chunks[j].source != p.source {
+			continue
+		}
+		neighbor := chunks[j]
+		left, right := complementaryTerms(p.terms, neighbor.terms, original, rewrite)
+		if left > 0 && right > gain {
+			best, gain = neighbor, right
+		}
+	}
+	start, end := min(p.start, best.start), max(p.end, best.end)
+	return string(p.source.body[start:min(end, start+mergedMax)])
 }

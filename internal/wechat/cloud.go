@@ -16,13 +16,18 @@ import (
 	"github.com/redis/go-redis/v9"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
+	"personal-agent/internal/planner"
 	"personal-agent/internal/postgres"
 	"personal-agent/internal/semantic"
 )
 
 type cloudConfig struct{ Redis, Rabbit, Broker, URL string }
-type job struct{ ID, Line, Project, Token string }
+type job struct {
+	ID, Line, Project, Token string
+	Created                  time.Time
+}
 type response struct {
+	plan   *planner.Run
 	msg    amqp.Delivery
 	answer string
 }
@@ -231,7 +236,20 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 		c.busy = true
 		app := *b.app
 		worker := bot{app: &app, state: state{Project: j.Project}}
-		go func() { c.done <- response{m, worker.handle(ctx, j.Line, time.Now())} }()
+		app.Project = j.Project
+		app.Session.Project = j.Project
+		go func() {
+			if goal, ok := planRequest(j.Line); ok {
+				at := j.Created
+				if at.IsZero() {
+					at = time.Now()
+				}
+				r, answer := worker.generate(ctx, goal, at)
+				c.done <- response{msg: m, answer: answer, plan: &r}
+				return
+			}
+			c.done <- response{msg: m, answer: worker.handle(ctx, j.Line, time.Now())}
+		}()
 		return nil
 	}
 	return m.Ack(false)
@@ -241,6 +259,9 @@ func (b *bot) finish(r response) error {
 	for i, j := range b.Jobs {
 		if j.ID != string(r.msg.Body) {
 			continue
+		}
+		if r.plan != nil {
+			b.record(*r.plan, time.Now())
 		}
 		b.queue(r.answer, j.Token)
 		b.Jobs = append(b.Jobs[:i], b.Jobs[i+1:]...)

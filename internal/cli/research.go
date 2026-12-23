@@ -3,14 +3,36 @@ package cli
 import (
 	"context"
 	"fmt"
-	"personal-agent/internal/chat"
-	"personal-agent/internal/semantic"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"personal-agent/internal/chat"
+	"personal-agent/internal/semantic"
+)
+
+const (
+	researchTimeout       = 90 * time.Second
+	researchPlanTimeout   = 10 * time.Second
+	researchVectorTimeout = 15 * time.Second
 )
 
 var citation = regexp.MustCompile(`\[([^\[\]\n]+)\]`)
+
+func planSearch(ctx context.Context, model chat.Model, question string) string {
+	ctx, cancel := context.WithTimeout(ctx, researchPlanTimeout)
+	defer cancel()
+	keywords, err := model.Complete(ctx, chat.Request{Question: question, PlanSearch: true})
+	if err != nil || ctx.Err() != nil {
+		return ""
+	}
+	keywords = strings.TrimSpace(keywords)
+	if utf8.RuneCountInString(keywords) > 128 {
+		return ""
+	}
+	return keywords
+}
 
 // Only the configured Ollama bridge can plan a search. The host chooses the
 // index and scope; a tool response can never be interpreted as a CLI command.
@@ -18,7 +40,7 @@ func (a *App) research(ctx context.Context, q string) error {
 	if q == "" || len([]rune(q)) > 1000 {
 		return fmt.Errorf("用法 /agent 问题（最多 1000 字）")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, researchTimeout)
 	defer cancel()
 	for _, prefix := range []string{"查记忆", "查询记忆", "搜索记忆"} {
 		if strings.HasPrefix(q, prefix) {
@@ -34,16 +56,23 @@ func (a *App) research(ctx context.Context, q string) error {
 			return a.memoryCommand(ctx, "/recall", query)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	keywords := ""
 	if bridge, ok := a.Session.Model.(chat.Bridge); ok {
-		var e error
-		keywords, e = bridge.Complete(ctx, chat.Request{Question: q, PlanSearch: true})
-		if e != nil {
-			return e
+		keywords = planSearch(ctx, bridge, q)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 	scorer, _ := a.Session.Store.(semantic.Scorer)
-	hits, e := a.Index.Hybrid(ctx, scorer, q, keywords, a.Project)
+	vectorCtx, stop := context.WithTimeout(ctx, researchVectorTimeout)
+	hits, e := a.Index.Hybrid(vectorCtx, scorer, q, keywords, a.Project)
+	stop()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if e != nil {
 		return e
 	}
@@ -54,10 +83,18 @@ func (a *App) research(ctx context.Context, q string) error {
 	var refs []chat.Evidence
 	titles := map[string]string{}
 	for _, h := range hits {
-		refs = append(refs, chat.Evidence{ID: h.ID, Date: h.Date, Title: h.Title, Snippet: h.Snippet})
+		snippet := h.Snippet
+		switch a.Session.Model.(type) {
+		case chat.Codex, *chat.Codex:
+			snippet = h.Passage()
+		}
+		refs = append(refs, chat.Evidence{ID: h.ID, Date: h.Date, Title: h.Title, Snippet: snippet})
 		titles[h.ID] = h.Title
 	}
 	answer, e := a.Session.Reply(ctx, q+"\n仅依据资料作答，使用原始编号标注来源 [id]。证据不足时只回答“资料不足”。", refs)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if e != nil {
 		return e
 	}

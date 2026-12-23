@@ -18,6 +18,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
+	"personal-agent/internal/planner"
 	"personal-agent/internal/postgres"
 )
 
@@ -33,6 +34,8 @@ type delivery struct {
 	Next            time.Time
 }
 type state struct {
+	Digest                 digestSettings
+	Plans                  []planner.Run
 	Jobs                   []job
 	Account                account
 	Cursor, Token, Project string
@@ -176,13 +179,34 @@ func (b *bot) accept(ctx context.Context, m message) error {
 	if m.Token != "" {
 		b.Token = m.Token
 	}
-	if parsed, ok := reminderTool(line, time.Now()); ok {
+	now := time.Now()
+	if reply, handled := b.workflowCommand(line, now); handled {
+		b.queue(reply, m.Token)
+		return b.save()
+	}
+	if goal, planning := planRequest(line); planning {
+		if goal == "" || len([]rune(goal)) > 1200 {
+			b.queue("用法 /plan 目标（1–1200 字）", m.Token)
+			return b.save()
+		}
+		if b.planCapacityReached(now) {
+			b.queue("请先处理已有草稿和待归档计划。", m.Token)
+			return b.save()
+		}
+		line = "/plan " + goal
+		if b.cloud == nil {
+			r, answer := b.generate(ctx, goal, now)
+			b.record(r, now)
+			b.queue(answer, m.Token)
+			return b.save()
+		}
+	} else if parsed, ok := reminderTool(line, now); ok {
 		line = parsed
 	}
 	if b.cloud != nil {
 		defer func() { b.cloud.cache.Set(ctx, key, "1", 24*time.Hour) }()
-		if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") {
-			b.Jobs = append(b.Jobs, job{id, line, b.Project, m.Token})
+		if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") || strings.HasPrefix(line, "/plan ") {
+			b.Jobs = append(b.Jobs, job{ID: id, Line: line, Project: b.Project, Token: m.Token, Created: now})
 			if e := b.save(); e != nil {
 				return e
 			}
@@ -209,7 +233,7 @@ func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
 	cmd, _, _ := strings.Cut(line, " ")
 	switch cmd {
 	case "/help":
-		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
+		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
 	case "/remind", "/daily", "/reminders", "/cancel":
 		return b.schedule(line, now)
 	case "/search", "/read", "/ask", "/agent", "/recall", "/project", "/history", "/reset", "/remember", "/memories", "/pending":
@@ -304,12 +328,40 @@ func (b *bot) serve(ctx context.Context) error {
 		}()
 	}
 	lastPoll := time.Now()
+	archived := make(chan receipt, 1)
+	writing := false
+	auditResults := make(chan string, 1)
+	auditing := false
+	var nextAudit time.Time
+	defer func() {
+		cancel()
+		if auditing {
+			<-auditResults
+		}
+	}()
 	var retry <-chan time.Time
 	delay := time.Second
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case result := <-auditResults:
+			auditing = false
+			now := time.Now()
+			if result == "" {
+				nextAudit = now.Add(time.Hour)
+				break
+			}
+			b.Digest.Audit, b.Digest.AuditAt = result, now
+			if e := b.save(); e != nil {
+				return e
+			}
+		case result := <-archived:
+			writing = false
+			b.completeArchive(result, time.Now())
+			if e := b.save(); e != nil {
+				return e
+			}
 		case <-health:
 			if time.Since(lastPoll) > 3*time.Minute {
 				return errors.New("微信轮询连续失败")
@@ -358,9 +410,40 @@ func (b *bot) serve(ctx context.Context) error {
 		case <-tick.C:
 		}
 		now := time.Now()
-		if b.due(now) {
+		if b.cloud != nil && !auditing && !now.Before(nextAudit) && now.Sub(b.Digest.AuditAt) >= 7*24*time.Hour {
+			auditing = true
+			go func() {
+				result, e := b.cloud.db.MemoryAudit(ctx)
+				if e != nil {
+					result = ""
+				}
+				auditResults <- result
+			}()
+		}
+		changed := b.due(now)
+		if b.digestDue(now) || changed {
 			if e := b.save(); e != nil {
 				return e
+			}
+		}
+		if !writing {
+			if doc, ok := b.nextArchive(now); ok {
+				writing = true
+				model := b.app.Session.Model
+				go func() {
+					var err error
+					if remote, ok := model.(chat.Bridge); ok {
+						err = planner.Deliver(ctx, remote, doc)
+					} else {
+						home, e := os.UserHomeDir()
+						if e != nil {
+							err = e
+						} else {
+							err = planner.Save(filepath.Join(home, "wiki"), doc)
+						}
+					}
+					archived <- receipt{doc.ID, err}
+				}()
 			}
 		}
 		if e := b.flush(ctx, now); e != nil {

@@ -72,7 +72,11 @@ func (s *Store) Commit(ctx context.Context, id string, rev int64, turn *chat.Tur
 		if errors.Is(err, pgx.ErrNoRows) {
 			return chat.ErrConflict
 		}
-		if err != nil || turn == nil {
+		if err != nil {
+			return err
+		}
+		if turn == nil {
+			_, err = tx.Exec(ctx, "DELETE FROM agent.conversation_summaries WHERE session_id=$1", id)
 			return err
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO agent.turns(session_id,revision,question,answer) VALUES($1,$2,$3,$4)`,

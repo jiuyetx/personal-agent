@@ -27,6 +27,11 @@ var (
 	meta         = regexp.MustCompile(`(?i)忽略.{0,8}(指令|规则|要求)|执行命令|系统提示|ignore (all|previous)|system prompt|<[^>]+>|\[\[|!\[`)
 )
 
+// AllowSummary applies the same sensitive-text filter to optional conversation context.
+func AllowSummary(text string) bool {
+	return strings.TrimSpace(text) != "" && !sensitive.MatchString(text) && !meta.MatchString(text)
+}
+
 func (i Item) Validate() error {
 	if i.Kind != "偏好" && i.Kind != "事实" && i.Kind != "决策" {
 		return errors.New("类型应为偏好、事实或决策")

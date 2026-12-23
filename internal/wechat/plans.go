@@ -1,0 +1,266 @@
+package wechat
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"personal-agent/internal/chat"
+	"personal-agent/internal/planner"
+)
+
+// Explicit planning requests take priority over single reminder parsing.
+func planRequest(line string) (string, bool) {
+	if line == "/plan" || strings.HasPrefix(line, "/plan ") {
+		return strings.TrimSpace(strings.TrimPrefix(line, "/plan")), true
+	}
+	q := strings.TrimSpace(strings.TrimPrefix(line, "/agent "))
+	if strings.HasPrefix(q, "/") || !strings.Contains(q, "计划") {
+		return "", false
+	}
+	for _, word := range []string{"安排", "制定", "制订", "规划", "生成", "帮我做", "帮我列"} {
+		if strings.Contains(q, word) {
+			return q, true
+		}
+	}
+	return "", false
+}
+
+// Resolve only one unambiguous wall clock in the owner's original text.
+var planClock = regexp.MustCompile(`(早上|上午|中午|下午|晚上|凌晨)?([0-9零一二两三四五六七八九十]{1,3})(点|时|:|：)(半|[0-9零一二三四五六七八九十]{1,3}分?)?`)
+
+func planTime(goal, date string) time.Time {
+	if !strings.Contains(goal, "提醒") || strings.Contains(goal, "不提醒") || strings.Contains(goal, "不要提醒") || strings.Contains(goal, "不用提醒") || strings.Contains(goal, "每天") {
+		return time.Time{}
+	}
+	match := planClock.FindAllString(goal, -1)
+	if len(match) != 1 {
+		return time.Time{}
+	}
+	day, e := time.ParseInLocation(time.DateOnly, date, china)
+	if e != nil {
+		return time.Time{}
+	}
+	result, ok := natural("每天"+match[0]+"提醒我计划", day)
+	if !ok || !strings.HasPrefix(result, "/daily ") {
+		return time.Time{}
+	}
+	t, e := time.ParseInLocation("2006-01-02 15:04", date+" "+strings.Fields(result)[1], china)
+	if e != nil {
+		return time.Time{}
+	}
+	return t
+}
+func summary(r planner.Run, now time.Time) string {
+	status := r.Status
+	if r.Status == planner.Draft && now.Sub(r.Created) >= 24*time.Hour {
+		status = "已过期"
+	}
+	if r.ReminderID != 0 {
+		status += fmt.Sprintf(" · 已创建提醒 #%d", r.ReminderID)
+	}
+	if r.Archive != "" {
+		status += " · " + r.Archive
+	}
+	title := r.Title
+	if title == "" {
+		title = "计划"
+	}
+	return fmt.Sprintf("%s · %s · %s · %s", r.ID, r.Date, title, status)
+}
+func preview(r planner.Run, now time.Time) string {
+	var b strings.Builder
+	fmt.Fprintln(&b, summary(r, now))
+	if r.Status == planner.Failed {
+		return b.String() + "未执行任何写入，请重新发送目标。"
+	}
+	fmt.Fprintln(&b, strings.TrimPrefix(r.Text(), r.Date+" · "+r.Title+"\n"))
+	labels := strings.NewReplacer("search_memory", "查记忆", "search_notes", "查笔记", "compose", "生成计划")
+	fmt.Fprintln(&b, "执行记录", labels.Replace(strings.Join(r.Trace, " → ")))
+	if r.Archive == planner.Filed {
+		fmt.Fprintln(&b, planner.Folder+"/"+r.Filename())
+	}
+	if r.Status != planner.Draft || now.Sub(r.Created) >= 24*time.Hour {
+		if trackable(&r) {
+			fmt.Fprintln(&b, "查看完成情况 /progress "+r.ID)
+		}
+		return b.String()
+	}
+	fmt.Fprintln(&b, "尚未设置提醒或归档。生成后 24 小时内任选一项确认。")
+	if r.Reminder.After(now) {
+		fmt.Fprintf(&b, "提醒时间 %s 北京时间\n", r.Reminder.In(china).Format("2006-01-02 15:04"))
+		fmt.Fprintf(&b, "提醒并归档 /approve %s both\n仅提醒 /approve %s remind\n", r.ID, r.ID)
+	} else {
+		fmt.Fprintln(&b, "未设置提醒时间。需要提醒时请重新指定单个时间，例如明天上午九点提醒我。")
+	}
+	fmt.Fprintf(&b, "仅跟踪进度 /approve %s track\n", r.ID)
+	fmt.Fprintf(&b, "仅归档到 Obsidian /approve %s archive\n放弃 /reject %s", r.ID, r.ID)
+	return b.String()
+}
+
+func (b *bot) generate(ctx context.Context, goal string, now time.Time) (planner.Run, string) {
+	r, e := b.app.Plan(ctx, goal, now)
+	if e != nil {
+		msg := "规划失败，未创建提醒或笔记，请检查模型和检索服务。"
+		if errors.Is(e, chat.Offline) || errors.Is(e, chat.NotReady) {
+			msg = e.Error()
+		}
+		return r, msg + " 记录 " + r.ID
+	}
+	r.Reminder = planTime(goal, r.Date)
+	return r, preview(r, time.Now())
+}
+
+// Keep forty settled plans and retain every plan that still has work to do.
+func (b *bot) record(r planner.Run, now time.Time) {
+	b.Plans = append(b.Plans, r)
+	retained := make([]planner.Run, 0, len(b.Plans))
+	settled := 0
+	for i := len(b.Plans) - 1; i >= 0; i-- {
+		old := b.Plans[i]
+		required := old.Archive == planner.Waiting || old.Status == planner.Draft && now.Sub(old.Created) < 24*time.Hour || hasOpenSteps(&old)
+		if !required {
+			settled++
+			if settled > 40 {
+				continue
+			}
+		}
+		retained = append(retained, old)
+	}
+	slices.Reverse(retained)
+	b.Plans = retained
+}
+
+func (b *bot) workflowCommand(line string, now time.Time) (string, bool) {
+	if reply, ok := b.digestCommand(line, now); ok {
+		return reply, true
+	}
+	if reply, ok := b.progressCommand(line, now); ok {
+		return reply, true
+	}
+	return b.planCommand(line, now)
+}
+func (b *bot) planCommand(line string, now time.Time) (string, bool) {
+	parts := strings.Fields(line)
+	if len(parts) == 0 {
+		return "", false
+	}
+	cmd := parts[0]
+	switch cmd {
+	case "/plans":
+		var rows []string
+		for i := len(b.Plans) - 1; i >= 0 && len(rows) < 10; i-- {
+			r := b.Plans[i]
+			if r.Project == b.Project {
+				rows = append(rows, summary(r, now))
+			}
+		}
+		if len(rows) == 0 {
+			return "当前项目没有计划记录。", true
+		}
+		return strings.Join(rows, "\n") + "\n查看详情 /plan-info 编号", true
+	case "/plan-info", "/approve", "/reject":
+	default:
+		return "", false
+	}
+	if len(parts) < 2 {
+		return "请输入计划编号，用 /plans 查看。", true
+	}
+	for i := range b.Plans {
+		r := &b.Plans[i]
+		if r.ID != parts[1] || r.Project != b.Project {
+			continue
+		}
+		if cmd == "/plan-info" {
+			return preview(*r, now), true
+		}
+		if r.Status != planner.Draft || now.Sub(r.Created) >= 24*time.Hour {
+			return summary(*r, now), true
+		}
+		if cmd == "/reject" && len(parts) == 2 {
+			r.Status = planner.Rejected
+			return summary(*r, now), true
+		}
+		if cmd != "/approve" || len(parts) != 3 || !r.Document.Valid() {
+			return "确认格式 /approve 编号 track、archive、remind 或 both", true
+		}
+		action := parts[2]
+		remind, archive := action == "remind" || action == "both", action == "archive" || action == "both"
+		if !remind && !archive && action != "track" {
+			return "请指定 track、archive、remind 或 both。", true
+		}
+		for _, step := range r.Carry {
+			source := b.planByID(step.Plan)
+			if source == nil || source.ID == r.ID || !trackable(source) || step.Step < 1 || step.Step > len(source.Steps) {
+				return "原任务已不可用，请重新发送 /carry。", true
+			}
+			if progress := progressState(source, step.Step); !progress.CompletedAt.IsZero() || progress.MovedTo != "" {
+				return "原任务状态已更新，请重新发送 /carry。", true
+			}
+		}
+		if remind {
+			if !r.Reminder.After(now) {
+				return "未指定时间或提醒已过期，未执行。可以仅归档或重新生成。", true
+			}
+			if len(b.Tasks) >= 100 {
+				return "提醒已满，未执行。", true
+			}
+			b.Serial++
+			b.Tasks = append(b.Tasks, task{ID: b.Serial, At: r.Reminder, Text: r.Title + " · /plan-info " + r.ID})
+			r.ReminderID = b.Serial
+		}
+		if archive {
+			r.Archive = planner.Waiting
+		}
+		for _, step := range r.Carry {
+			from := b.planByID(step.Plan)
+			if from.Moved == nil {
+				from.Moved = make(map[int]string)
+			}
+			from.Moved[step.Step] = r.ID
+		}
+		r.Status = planner.Approved
+		r.Trace = append(r.Trace, now.In(china).Format("01-02 15:04")+" "+action)
+		return summary(*r, now) + "\n用 /plan-info " + r.ID + " 查看状态。", true
+	}
+	return "当前项目未找到该计划。", true
+}
+
+type receipt struct {
+	id  string
+	err error
+}
+
+// Archive writes are dispatched only after the event loop has committed approval.
+func (b *bot) nextArchive(now time.Time) (planner.Document, bool) {
+	for _, r := range b.Plans {
+		if r.Status == planner.Approved && r.Archive == planner.Waiting && !r.Next.After(now) {
+			return r.Document, true
+		}
+	}
+	return planner.Document{}, false
+}
+func (b *bot) completeArchive(v receipt, now time.Time) {
+	for i := range b.Plans {
+		r := &b.Plans[i]
+		if r.ID != v.id || r.Archive != planner.Waiting {
+			continue
+		}
+		r.Attempts++
+		switch {
+		case v.err == nil:
+			r.Archive = planner.Filed
+		case errors.Is(v.err, planner.ErrConflict):
+			r.Archive = planner.Conflict
+		default:
+			r.Next = now.Add(min(time.Hour, time.Second*time.Duration(1<<min(r.Attempts, 12))))
+			return
+		}
+		r.Trace = append(r.Trace, fmt.Sprintf("%s %s（尝试 %d 次）", now.In(china).Format("01-02 15:04"), r.Archive, r.Attempts))
+		return
+	}
+}

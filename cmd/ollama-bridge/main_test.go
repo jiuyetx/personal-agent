@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"personal-agent/internal/chat"
+	"personal-agent/internal/planner"
+	"strings"
 	"testing"
 )
 
@@ -67,5 +71,46 @@ func TestOnlyOneSearchToolAllowed(t *testing.T) {
 		if e != nil || got != tc.want {
 			t.Fatal(got, e)
 		}
+	}
+}
+
+func TestArchiveBoundary(t *testing.T) {
+	dir := t.TempDir()
+	srv := httptest.NewServer(gateway(config{Peer: "127.0.0.1", Key: "good"}, "", dir))
+	defer srv.Close()
+	b := chat.Bridge{URL: srv.URL, Key: "bad"}
+	doc := planner.Document{ID: "112233445566", Date: "2026-12-24", Outline: planner.Outline{Title: "测试", Steps: []planner.Step{{Task: "计划 [[注入]]", Minutes: 10}}}}
+	if planner.Deliver(t.Context(), b, doc) == nil {
+		t.Fatal("unauthorized")
+	}
+	b.Key = "good"
+	for n := 0; n < 2; n++ {
+		if e := planner.Deliver(t.Context(), b, doc); e != nil {
+			t.Fatal(e)
+		}
+	}
+	folder := filepath.Join(dir, planner.Folder)
+	files, e := os.ReadDir(folder)
+	if e != nil || len(files) != 1 {
+		t.Fatal(files, e)
+	}
+	path := filepath.Join(folder, doc.Filename())
+	data, e := os.ReadFile(path)
+	if e != nil || strings.Contains(string(data), "[[") || !strings.Contains(string(data), "- [ ]") {
+		t.Fatal(string(data), e)
+	}
+	if e = os.WriteFile(path, []byte("我的笔记"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if planner.Deliver(t.Context(), b, doc) != planner.ErrConflict {
+		t.Fatal("expected conflict")
+	}
+	data, e = os.ReadFile(path)
+	if e != nil || string(data) != "我的笔记" {
+		t.Fatal("overwrote user content")
+	}
+	doc.ID = "../outside"
+	if planner.Deliver(t.Context(), b, doc) == nil {
+		t.Fatal("path traversal")
 	}
 }

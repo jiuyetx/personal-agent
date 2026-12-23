@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 	"personal-agent/internal/cli"
 	"personal-agent/internal/knowledge"
 	"personal-agent/internal/memory"
+	"personal-agent/internal/planner"
 	"personal-agent/internal/semantic"
 )
 
@@ -58,6 +60,109 @@ func TestQwenLive(t *testing.T) {
 		db.Embed = semantic.Client{URL: model.URL, Key: model.Key}
 		return db
 	}
+	t.Run("会话摘要与重置", func(t *testing.T) {
+		db := openDB()
+		defer db.Close()
+		session := "isolated-summary"
+		for i := int64(0); i < 12; i++ {
+			q := fmt.Sprintf("准备考核题目 %d，背景是蓝鹭项目。", i)
+			if i == 2 {
+				q = "密码请勿写入摘要：雨天练习"
+			}
+			if e := db.Commit(ctx, session, i, &chat.Turn{Question: q, Answer: "复习并发与事务。"}); e != nil {
+				t.Fatal(e)
+			}
+		}
+		s := chat.Session{ID: session, Store: db, Model: model}
+		if _, e := s.Reply(ctx, "请把本轮回复限定为 OK。", nil); e != nil {
+			t.Fatal(e)
+		}
+		w, e := db.SummaryWindow(ctx, session, 13)
+		if e != nil || w.Previous != 6 || !strings.Contains(w.Text, "蓝鹭") || strings.Contains(w.Text, "雨天练习") {
+			t.Fatal(w, e)
+		}
+		snap, e := s.Load(ctx)
+		if e != nil || len(snap.History) != 6 || snap.Revision != 13 {
+			t.Fatal(snap, e)
+		}
+		if e = s.Reset(ctx); e != nil {
+			t.Fatal(e)
+		}
+		if ok, e := db.SaveSummary(ctx, session, chat.SummaryWindow{Reset: 0, Through: 6}, "旧背景"); e != nil || ok {
+			t.Fatal(ok, e)
+		}
+		w, e = db.SummaryWindow(ctx, session, 14)
+		if e != nil || w.Text != "" || len(w.Older) > 0 {
+			t.Fatal(w, e)
+		}
+	})
+	t.Run("定期记忆检查", func(t *testing.T) {
+		db := openDB()
+		defer db.Close()
+		defer func() {
+			if _, e := db.pool.Exec(ctx, "UPDATE agent.memories SET status='forgotten' WHERE scope='audit'"); e != nil {
+				t.Error(e)
+			}
+		}()
+
+		for i, x := range []struct {
+			input, status string
+			days          int
+		}{
+			{"事实 通勤时长=四十分钟", "active", 0},
+			{"事实 上班路程时间=四十分钟", "active", 0},
+			{"事实 通勤时长=二十分钟", "pending", 0},
+			{"事实 临时通勤地点=北门 | 1d", "active", -2},
+		} {
+			item, e := memory.Parse(x.input, "audit", time.Now().AddDate(0, 0, x.days))
+			if e != nil {
+				t.Fatal(e)
+			}
+			_, e = db.pool.Exec(ctx, "INSERT INTO agent.memories(kind,scope,topic,content,status,source,expires_at) VALUES($1,$2,$3,$4,$5,'audit-test',$6)", item.Kind, item.Scope, item.Topic, item.Value, x.status, item.Expires)
+			if e != nil {
+				t.Fatal(i, e)
+			}
+		}
+		result, e := db.MemoryAudit(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Log(result)
+		for _, part := range []string{"已过期 1 条", "待确认 1 条", "重复候选", "冲突候选"} {
+			if !strings.Contains(result, part) {
+				t.Fatal(result)
+			}
+		}
+	})
+	t.Run("多工具计划", func(t *testing.T) {
+		db := openDB()
+		defer db.Close()
+		svc := memory.Start(db, t.TempDir(), func(e error) { t.Error(e) })
+		defer svc.Close()
+		fact, err := memory.Parse("偏好 练习方式=每段练习不超过25分钟", "java", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		item, err := db.Save(ctx, fact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := db.Review(ctx, item.ID, false); err != nil {
+				t.Error(err)
+			}
+		}()
+		app := cli.App{Session: chat.Session{Model: model, Store: db, Memory: svc}, Project: "java", Index: knowledge.Index{File: "sample.ndjson"}}
+		at := time.Date(2026, 12, 31, 12, 30, 0, 0, planner.China)
+		r, err := app.Plan(ctx, "结合我的练习偏好和26GB归档的背压、EOF笔记，安排明天的面试复习计划，上午九点提醒我", at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Log(r.Trace, r.Text())
+		if r.Status != planner.Draft || r.Date != "2027-01-01" || len(r.Sources) != 1 || r.Sources[0] != "zip-001" || !strings.Contains(strings.Join(r.Trace, " "), "search_memory(1)") {
+			t.Fatal("missing context")
+		}
+	})
 	t.Run("向量召回与冲突", func(t *testing.T) {
 		db := openDB()
 		defer db.Close()
@@ -149,6 +254,32 @@ func TestQwenLive(t *testing.T) {
 		hits, e = idx.Hybrid(ctx, db, q, "", "java")
 		if e != nil || len(hits) != 0 {
 			t.Fatal("project leak", hits, e)
+		}
+	})
+	t.Run("同一笔记跨段取证", func(t *testing.T) {
+		// Neither 360-rune window alone contains both checks.
+		note := knowledge.Note{ID: "rag-bridge", Title: "远帆联调", Project: "demo", Path: "demo.md",
+			Text: "远帆联调的入场标志是青瓷。" + strings.Repeat("演练期间由值班人员依次记录时间、场地和器材情况。", 20) + "远帆联调的离场标志是白鹭。"}
+		raw, err := json.Marshal(note)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "notes.ndjson")
+		if err = os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		db := openDB()
+		defer db.Close()
+		var out strings.Builder
+		app := cli.App{Session: chat.Session{Model: model, Store: db}, Index: knowledge.Index{File: path}, Project: "demo", Out: &out}
+		if err = app.Execute(ctx, "/agent 远帆联调的入场标志和离场标志分别是什么？"); err != nil {
+			t.Fatal(err)
+		}
+		answer, _, _ := strings.Cut(out.String(), "\n[rag-bridge] 远帆联调")
+		for _, term := range []string{"青瓷", "白鹭", "[rag-bridge]"} {
+			if !strings.Contains(answer, term) {
+				t.Errorf("cross-passage answer missing %q: %s", term, answer)
+			}
 		}
 	})
 	t.Run("只读工具", func(t *testing.T) {

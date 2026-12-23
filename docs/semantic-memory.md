@@ -30,7 +30,7 @@
 
 1. [semantic.Scorer](../internal/semantic/semantic.go) 类似 Java 的检索接口。Go 通过方法签名识别实现。调用方用类型断言检查当前 Store 能否提供向量打分，未配置时保留词组匹配。
 2. [pgvector 实现](../internal/postgres/vectors.go) 先依据模型名、记忆编号和文本生成摘要。缓存未命中才批量请求 Mac 的 qwen3-embedding:0.6b，每批最多 12 条。每条向量 1024 维。pgx.Batch 类似 JDBC 批处理。SQL 通过 1 减去余弦距离得到相似度，仅在当前允许的片段中精确计算。
-3. [混合排序](../internal/knowledge/vector.go) 将原问题的语义分和词组 TF-IDF 分结合。语义分达到 0.49 时加权，低于 0.32 时过滤偶然重合，保留原问题的精确命中。向量服务异常时使用稀疏检索。知识库答案仍须模型在线，`/search` 不依赖任一模型。
+3. 以下为 v0.7 的排序策略，最新实现见[第十课](rag-recall.md)。[混合排序](../internal/knowledge/vector.go) 将原问题的语义分和词组 TF-IDF 分结合。语义分达到 0.49 时加权，低于 0.32 时过滤偶然重合，保留原问题的精确命中。向量服务异常时使用稀疏检索。知识库答案仍须模型在线，`/search` 不依赖任一模型。
 4. [记忆检索](../internal/memory/service.go) 先排除其他项目、过期与待确认记录。取回向量后再查一次数据库，避免等待期间已遗忘的记录重新进入上下文。0.525 为当前语义加分门槛。项目内同主题优先于全局值。
 5. [合并事务](../internal/postgres/merge.go) 在 PostgreSQL 中锁定两行，校验，再归档旧记录并插入新记录。作用类似 Spring 的事务方法配合 SELECT FOR UPDATE。向量计算在事务外完成，避免网络等待拖长数据库锁定时间。
 

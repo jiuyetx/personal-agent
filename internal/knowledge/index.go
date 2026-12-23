@@ -68,6 +68,7 @@ func (i Index) Read(id string) (Note, error) {
 type Hit struct {
 	ID, Title, Path, Date, Project, Snippet string
 	matches, score                          int
+	bestSnippet                             string
 }
 
 func normalize(s string) string {

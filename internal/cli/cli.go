@@ -17,6 +17,7 @@ import (
 const Help = `直接输入问题进行多轮对话，模型使用最近 6 轮普通问答。
 /search 关键词             本机检索，多个关键词用空格隔开
 /read ID                   从索引读取一条完整记录
+/plan 目标                 用本机 Qwen 生成计划预览，不执行写操作
 /agent 问题                从精选笔记中查证并引用来源
 /ask 关键词 | 问题         将最多 3 条命中摘要片段交给模型，独立回答
 /project career            限定检索及记忆项目，/project all 取消限制
@@ -87,6 +88,8 @@ func (a *App) Execute(ctx context.Context, line string) error {
 	cmd, arg, _ := strings.Cut(strings.TrimSpace(line), " ")
 	arg = strings.TrimSpace(arg)
 	switch cmd {
+	case "/plan":
+		return a.preview(ctx, arg)
 	case "/recall", "/merge", "/remember", "/memories", "/pending", "/confirm", "/forget", "/sync":
 		return a.memoryCommand(ctx, cmd, arg)
 	case "/help":

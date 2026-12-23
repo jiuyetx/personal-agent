@@ -1,0 +1,370 @@
+package wechat
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
+	"personal-agent/internal/chat"
+	"personal-agent/internal/cli"
+	"personal-agent/internal/postgres"
+)
+
+func displayQR(path string) {
+	if runtime.GOOS == "darwin" {
+		_ = exec.Command("open", path).Run()
+	}
+}
+
+type delivery struct {
+	ID, Text, Token string
+	Attempts        int
+	Next            time.Time
+}
+type state struct {
+	Jobs                   []job
+	Account                account
+	Cursor, Token, Project string
+	Seen                   []string
+	Pending                []delivery
+	Tasks                  []task
+	Serial                 int
+}
+type bot struct {
+	cloud *cloud
+	state
+	file string
+	app  *cli.App
+}
+
+func (b *bot) save() error {
+	if b.cloud != nil {
+		snap := b.state
+		snap.Account = account{}
+		data, e := json.Marshal(snap)
+		if e != nil {
+			return e
+		}
+		return b.cloud.db.SaveWechat(b.cloud.session, data)
+	}
+	f, e := os.CreateTemp(filepath.Dir(b.file), "wx-*")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	e = json.NewEncoder(f).Encode(b.state)
+	if e == nil {
+		e = f.Sync()
+	}
+	closeErr := f.Close()
+	if e != nil {
+		return e
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), b.file)
+}
+func Run(ctx context.Context, dir string, app *cli.App) error {
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return e
+	}
+	lock, e := os.OpenFile(filepath.Join(dir, "wechat.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return errors.New("已有微信进程，请先停止")
+	}
+	b := bot{app: app, file: filepath.Join(dir, "wechat.json")}
+	raw, e := os.ReadFile(b.file)
+	if e == nil {
+		if json.Unmarshal(raw, &b.state) != nil {
+			return errors.New("微信状态文件损坏")
+		}
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	if app == nil {
+		a, e := login(ctx, dir)
+		if e != nil {
+			return e
+		}
+		if b.Account.Owner != "" && (b.Account.Owner != a.Owner || b.Account.Bot != a.Bot) {
+			return errors.New("绑定身份已变化，拒绝继承旧账号数据")
+		}
+		b.Account = a
+		if e = b.save(); e != nil {
+			return e
+		}
+		fmt.Println("微信绑定成功。运行 personal-agent wechat serve 后向机器人发送 /help")
+		return nil
+	}
+	mode := os.Getenv("PA_CLOUD")
+	if mode == "check" {
+		return b.startCloud(ctx, dir, app.Session.Store.(*postgres.Store), true)
+	}
+	if mode == "" {
+		if _, err := os.Stat(filepath.Join(dir, "cloud.active")); err == nil {
+			return errors.New("已切换到云端，禁止本地重复轮询")
+		}
+	}
+	a := b.Account
+	if !trusted(a.Base) || a.Owner == "" || a.Bot == "" || a.Token == "" {
+		return errors.New("请先运行 personal-agent wechat login")
+	}
+	app.Session.ID = fmt.Sprintf("wechat-%x", sha256.Sum256([]byte(a.Bot+"\x00"+a.Owner)))
+	if app.Project != "" {
+		b.Project = app.Project
+	}
+	fmt.Println("微信个人助手已启动，仅处理绑定者私聊。Ctrl+C 停止。")
+	if mode == "serve" {
+		return b.startCloud(ctx, dir, app.Session.Store.(*postgres.Store), false)
+	}
+	return b.serve(ctx)
+}
+
+func (b *bot) queue(s, token string) {
+	chars := []rune(strings.TrimSpace(s))
+	for len(chars) > 0 {
+		n := min(1000, len(chars))
+		b.Pending = append(b.Pending, delivery{ID: "pa-" + rand.Text(), Text: string(chars[:n]), Token: token})
+		chars = chars[n:]
+	}
+}
+
+func (b *bot) accept(ctx context.Context, m message) error {
+	if m.Kind != 1 || m.From != b.Account.Owner || m.Group != "" || (m.To != "" && m.To != b.Account.Bot) || m.State == 1 || len(m.Items) != 1 || m.Items[0].Type != 1 {
+		return nil
+	}
+	line := strings.TrimSpace(m.Items[0].Text.Text)
+	if line == "" {
+		return nil
+	}
+	id := strings.Trim(string(m.ID), "\"")
+	if id == "" || id == "null" || id == "0" {
+		id = m.Client
+	}
+	if id == "" {
+		return nil
+	}
+	key := fmt.Sprintf("pa:seen:%x", sha256.Sum256([]byte(id)))
+	if b.cloud != nil && b.cloud.cache.Get(ctx, key).Val() == "1" {
+		return nil
+	}
+	for _, v := range b.Seen {
+		if id == v {
+			return nil
+		}
+	}
+	b.Seen = append(b.Seen, id)
+	if len(b.Seen) > 2048 {
+		b.Seen = b.Seen[1:]
+	}
+	if m.Token != "" {
+		b.Token = m.Token
+	}
+	if parsed, ok := reminderTool(line, time.Now()); ok {
+		line = parsed
+	}
+	if b.cloud != nil {
+		defer func() { b.cloud.cache.Set(ctx, key, "1", 24*time.Hour) }()
+		if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") {
+			b.Jobs = append(b.Jobs, job{id, line, b.Project, m.Token})
+			if e := b.save(); e != nil {
+				return e
+			}
+			return b.cloud.publish(ctx, id)
+		}
+		if line == "/reset" && len(b.Jobs) > 0 {
+			b.queue("对话处理中，稍后再重置", m.Token)
+			return b.save()
+		}
+		if strings.HasPrefix(line, "/remind ") || strings.HasPrefix(line, "/daily ") || strings.HasPrefix(line, "/cancel ") {
+			b.queue(b.schedule(line, time.Now()), m.Token)
+			return b.save()
+		}
+	}
+	if e := b.save(); e != nil {
+		return e
+	}
+	answer := b.handle(ctx, line, time.Now())
+	b.queue(answer, m.Token)
+	return b.save()
+}
+
+func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
+	cmd, _, _ := strings.Cut(line, " ")
+	switch cmd {
+	case "/help":
+		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
+	case "/remind", "/daily", "/reminders", "/cancel":
+		return b.schedule(line, now)
+	case "/search", "/read", "/ask", "/agent", "/recall", "/project", "/history", "/reset", "/remember", "/memories", "/pending":
+	default:
+		if strings.HasPrefix(line, "/") {
+			return "微信端不支持该命令，请查看 /help"
+		}
+	}
+	var out strings.Builder
+	b.app.Out = &out
+	b.app.Project = b.Project
+	b.app.Session.Project = b.Project
+	if e := b.app.Execute(ctx, line); e != nil {
+		if errors.Is(e, chat.Offline) || errors.Is(e, chat.NotReady) {
+			return e.Error()
+		}
+		return "处理失败，请检查命令格式或本机服务。输入 /help 查看用法。"
+	}
+	b.Project = b.app.Project
+	s := strings.Replace(out.String(), "正在等待 Codex…\n", "", 1)
+	return strings.TrimPrefix(s, "助手 > ")
+}
+
+func (b *bot) flush(ctx context.Context, now time.Time) error {
+	for len(b.Pending) > 0 {
+		d := &b.Pending[0]
+		if d.Next.After(now) {
+			break
+		}
+		msg := object{"from_user_id": "", "to_user_id": b.Account.Owner, "client_id": d.ID, "message_type": 2, "message_state": 2, "item_list": []object{{"type": 1, "text_item": object{"text": d.Text}}}}
+		if d.Token != "" {
+			msg["context_token"] = d.Token
+		}
+		_, e := b.Account.call(ctx, "sendmessage", object{"msg": msg})
+		if errors.Is(e, expired) {
+			return e
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if e != nil {
+			d.Attempts++
+			if d.Attempts < 5 {
+				d.Next = now.Add(time.Second * (1 << d.Attempts))
+				fmt.Fprintln(os.Stderr, "微信发送失败，等待重试", e)
+				return b.save()
+			}
+			fmt.Fprintln(os.Stderr, "微信发送失败，已达五次上限，放弃本段", e)
+		}
+		b.Pending = b.Pending[1:]
+		if e = b.save(); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+func (b *bot) serve(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Only the event loop mutates state. Polling never blocks the reminder clock.
+	updates := make(chan result, 1)
+	failures := make(chan error, 1)
+	a := b.Account
+	poll := func(cursor string) {
+		go func() {
+			r, e := a.call(ctx, "getupdates", object{"get_updates_buf": cursor})
+			if e != nil {
+				failures <- e
+			} else {
+				updates <- r
+			}
+		}()
+	}
+	poll(b.Cursor)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	var messages <-chan amqp.Delivery
+	var finished <-chan response
+	var health <-chan time.Time
+	if b.cloud != nil {
+		timer := time.NewTicker(15 * time.Second)
+		defer timer.Stop()
+		health = timer.C
+		messages = b.cloud.stream
+		finished = b.cloud.done
+		defer func() {
+			cancel()
+			if b.cloud.busy {
+				<-finished
+			}
+		}()
+	}
+	lastPoll := time.Now()
+	var retry <-chan time.Time
+	delay := time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-health:
+			if time.Since(lastPoll) > 3*time.Minute {
+				return errors.New("微信轮询连续失败")
+			}
+			if e := b.cloud.health(ctx); e != nil {
+				return e
+			}
+			notify("WATCHDOG=1")
+		case msg, ok := <-messages:
+			if !ok {
+				return errors.New("RabbitMQ 消费中断")
+			}
+			if e := b.dispatch(ctx, msg); e != nil {
+				return e
+			}
+		case r := <-finished:
+			if e := b.finish(r); e != nil {
+				return e
+			}
+		case e := <-failures:
+			if errors.Is(e, expired) {
+				return e
+			}
+			fmt.Fprintln(os.Stderr, "微信轮询失败，将重试", e)
+			retry = time.After(delay)
+			delay = min(delay*2, time.Minute)
+		case <-retry:
+			poll(b.Cursor)
+			retry = nil
+		case r := <-updates:
+			lastPoll = time.Now()
+			notify("READY=1")
+			delay = time.Second
+			for _, m := range r.Messages {
+				if e := b.accept(ctx, m); e != nil {
+					return e
+				}
+			}
+			if r.Cursor != "" && b.Cursor != r.Cursor {
+				b.Cursor = r.Cursor
+				if e := b.save(); e != nil {
+					return e
+				}
+			}
+			retry = time.After(500 * time.Millisecond)
+		case <-tick.C:
+		}
+		now := time.Now()
+		if b.due(now) {
+			if e := b.save(); e != nil {
+				return e
+			}
+		}
+		if e := b.flush(ctx, now); e != nil {
+			return e
+		}
+	}
+}

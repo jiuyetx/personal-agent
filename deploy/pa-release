@@ -1,0 +1,111 @@
+#!/usr/bin/python3 -I
+"""Root-owned SSH receiver. Read only a fixed header and one bounded ARM64 ELF."""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path("/opt/personal-agent")
+EXE = ROOT / "agent"
+BACKUP = ROOT / "agent.previous"
+SERVICE = "personal-agent.service"
+MAX_BYTES = 64 * 1024 * 1024
+
+
+def systemctl(*args):
+    return subprocess.run(
+        ["/usr/bin/systemctl", *args, SERVICE], check=True, timeout=165,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    ).stdout.strip()
+
+
+def receive(stream, output):
+    header = re.fullmatch(rb"(verify|deploy) ([0-9a-f]{64})\n", stream.readline(80))
+    if not header:
+        raise ValueError("invalid release header")
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := stream.read(1024 * 1024):
+        size += len(chunk)
+        if size > MAX_BYTES:
+            raise ValueError("oversized binary")
+        digest.update(chunk)
+        output.write(chunk)
+    if digest.hexdigest() != header[2].decode():
+        raise ValueError("checksum mismatch")
+    output.seek(0)
+    elf = output.read(64)
+    if (len(elf) != 64 or elf[:7] != b"\x7fELF\x02\x01\x01"
+            or elf[16:20] != b"\x02\x00\xb7\x00"):
+        raise ValueError("expected Linux ARM64 executable")
+    output.flush()
+    os.fsync(output.fileno())
+    return header[1].decode(), digest.hexdigest()
+
+
+def restart():
+    # Type=notify waits for READY. Detect a crash loop or a stale watchdog.
+    systemctl("restart")
+    invocation = systemctl("show", "-p", "InvocationID", "--value")
+    first = systemctl("show", "-p", "WatchdogTimestampMonotonic", "--value")
+    time.sleep(22)
+    systemctl("is-active", "--quiet")
+    if (not invocation or systemctl("show", "-p", "InvocationID", "--value") != invocation
+            or int(systemctl("show", "-p", "WatchdogTimestampMonotonic", "--value")) <= int(first)):
+        raise RuntimeError("health check failed")
+
+
+def timed_out(*_):
+    raise TimeoutError("upload expired")
+
+
+def release():
+    os.umask(0o077)
+    with (ROOT / ".release.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        signal.signal(signal.SIGALRM, timed_out)
+        signal.signal(signal.SIGHUP, timed_out)
+        signal.alarm(180)
+        with tempfile.NamedTemporaryFile(dir=ROOT, delete=False) as out:
+            candidate = Path(out.name)
+            try:
+                mode, checksum = receive(sys.stdin.buffer, out)
+            except BaseException:
+                candidate.unlink(missing_ok=True)
+                raise
+        signal.alarm(0)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            if (systemctl("show", "-p", "User", "--value") != "personal-agent"
+                    or systemctl("show", "-p", "Type", "--value") != "notify"):
+                raise RuntimeError("unexpected service settings")
+            systemctl("is-active", "--quiet")
+            if mode == "deploy":
+                # SSH disconnects must not interrupt replacement or recovery.
+                candidate.chmod(0o755)
+                BACKUP.unlink(missing_ok=True)
+                os.link(EXE, BACKUP)
+                os.replace(candidate, EXE)
+                try:
+                    restart()
+                except Exception:
+                    os.replace(BACKUP, EXE)
+                    restart()
+                    raise RuntimeError("previous executable restored") from None
+            print(mode, checksum, "OK", flush=True)
+        finally:
+            candidate.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        release()
+    except Exception as err:
+        # Keep service logs, host details and application data out of Actions.
+        sys.exit("Release failed: " + type(err).__name__)

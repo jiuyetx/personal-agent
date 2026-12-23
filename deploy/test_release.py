@@ -1,0 +1,66 @@
+"""Use fake systemd responses and a disposable executable. Never call sudo."""
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch, Mock
+
+loader = SourceFileLoader("receiver", str(Path(__file__).with_name("pa-release")))
+receiver = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(receiver)
+ELF = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02\x00\xb7\x00" + bytes(44)
+
+
+def packet(mode, data=ELF):
+    return io.BytesIO(mode + b" " + hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
+
+
+class ReleaseTest(unittest.TestCase):
+    def test_reject_bad_input(self):
+        for stream in (packet(b"shell"), packet(b"deploy", bytes(64)),
+                       io.BytesIO(packet(b"deploy").getvalue()[:-1])):
+            with tempfile.TemporaryFile() as out, self.assertRaises(ValueError):
+                receiver.receive(stream, out)
+
+    def simulate(self, mode, failed=False):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            agent, backup = root / "agent", root / "agent.previous"
+            agent.write_bytes(b"old")
+            restart = Mock(side_effect=[RuntimeError(), None] if failed else [None])
+            with (patch.multiple(receiver, ROOT=root, EXE=agent, BACKUP=backup,
+                                 restart=restart, systemctl=Mock(side_effect=["personal-agent", "notify", ""])),
+                  patch.object(receiver.sys, "stdin", Mock(buffer=packet(mode))),
+                  patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
+                ops.umask = Mock()
+                if failed:
+                    with self.assertRaisesRegex(RuntimeError, "restored"):
+                        receiver.release()
+                    self.assertEqual(restart.call_count, 2)
+                    self.assertEqual(agent.read_bytes(), b"old")
+                else:
+                    receiver.release()
+                    if mode == b"verify":
+                        restart.assert_not_called()
+                        self.assertEqual(agent.read_bytes(), b"old")
+                        self.assertFalse(backup.exists())
+                    else:
+                        restart.assert_called_once()
+                        self.assertEqual(agent.read_bytes(), ELF)
+                        self.assertEqual(backup.read_bytes(), b"old")
+
+    def test_verify(self):
+        self.simulate(b"verify")
+
+    def test_deploy(self):
+        self.simulate(b"deploy")
+
+    def test_rollback(self):
+        self.simulate(b"deploy", True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,2 @@
+{"id":"tea-001","title":"样例茶会","project":"demo","date":"2026-12-01","path":"示例/茶会.md","kind":"note","summary":"用于离线测试的虚构活动","text":"下次茶会约在松树厅，下午三点开始。请带蓝色杯子。"}
+{"id":"zip-001","title":"26 GB 归档","project":"java","date":"2026-12-02","path":"示例/归档.md","kind":"note","summary":"背压与完成条件","text":"有界缓冲区写满会产生背压。EOF 也可能来自异常关闭，应检查生产端任务的最终状态。"}

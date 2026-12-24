@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"personal-agent/internal/learning"
 	"personal-agent/internal/planner"
 )
 
@@ -42,15 +43,18 @@ func (b *bot) progressCommand(line string, now time.Time) (string, bool) {
 		if plan.Moved[step] != "" {
 			return "该步骤已顺延，请用 /progress " + plan.Moved[step] + " 更新新计划。", true
 		}
+		ref := learning.StepRef{PlanID: plan.ID, Step: step}
 		if args[0] == "/done" {
 			if plan.Completed == nil {
 				plan.Completed = make(map[int]time.Time)
 			}
 			if plan.Completed[step].IsZero() {
 				plan.Completed[step] = now
+				b.recordLearning(learning.Completed, ref, now, "", nil, "")
 			}
-		} else {
+		} else if !plan.Completed[step].IsZero() {
 			delete(plan.Completed, step)
+			b.recordLearning(learning.Undone, ref, now, "", nil, "")
 		}
 		return b.progressDetails(plan), true
 	case "/carry":

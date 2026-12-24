@@ -30,17 +30,17 @@ type response struct {
 	plan   *planner.Run
 	msg    amqp.Delivery
 	answer string
+	review *reviewCitationGuard
 }
 type cloud struct {
-	db      *postgres.Store
-	cache   *redis.Client
-	conn    *amqp.Connection
-	ch      *amqp.Channel
-	stream  <-chan amqp.Delivery
-	done    chan response
-	busy    bool
-	lease   string
-	session string
+	db     *postgres.Store
+	cache  *redis.Client
+	conn   *amqp.Connection
+	ch     *amqp.Channel
+	stream <-chan amqp.Delivery
+	done   chan response
+	busy   bool
+	lease  string
 }
 
 const lockKey = "pa:wx:leader"
@@ -81,7 +81,7 @@ func connect(ctx context.Context, dir string, app *cli.App, db *postgres.Store) 
 		return nil, errors.New("缺少本地模型网关密钥")
 	}
 	app.Session.Model = chat.Bridge{URL: cfg.URL, Key: strings.TrimSpace(string(key))}
-	c := &cloud{db: db, done: make(chan response, 1), lease: rand.Text(), session: app.Session.ID}
+	c := &cloud{db: db, done: make(chan response, 1), lease: rand.Text()}
 	ok := false
 	defer func() {
 		if !ok {
@@ -179,19 +179,7 @@ func (b *bot) startCloud(ctx context.Context, dir string, db *postgres.Store, ch
 		return e
 	}
 	b.cloud = c
-	raw, e := db.LoadWechat(ctx, c.session)
-	if e != nil {
-		return e
-	}
-	if len(raw) > 0 {
-		a := b.Account
-		b.state = state{}
-		if e = json.Unmarshal(raw, &b.state); e != nil {
-			return e
-		}
-		b.Account = a
-	}
-	if e = b.save(); e != nil {
+	if e = b.startLearning(ctx, db); e != nil {
 		return e
 	}
 	for _, j := range b.Jobs {
@@ -235,10 +223,20 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 		c := b.cloud
 		c.busy = true
 		app := *b.app
-		worker := bot{app: &app, state: state{Project: j.Project}}
+		worker := bot{app: &app, db: c.db, studyCoach: b.studyCoach, qualityEnabled: b.qualityEnabled, state: state{Project: j.Project}}
 		app.Project = j.Project
 		app.Session.Project = j.Project
 		go func() {
+			if isCoach(j.Line) {
+				answer, guard := worker.coach(ctx, j.Line, time.Now())
+				c.done <- response{msg: m, answer: answer, review: guard}
+				return
+			}
+			if isQuizExplain(j.Line) {
+				answer, guard := worker.explainQuiz(ctx, j.Line, time.Now())
+				c.done <- response{msg: m, answer: answer, review: guard}
+				return
+			}
 			if goal, ok := planRequest(j.Line); ok {
 				at := j.Created
 				if at.IsZero() {
@@ -263,7 +261,7 @@ func (b *bot) finish(r response) error {
 		if r.plan != nil {
 			b.record(*r.plan, time.Now())
 		}
-		b.queue(r.answer, j.Token)
+		b.queueReview(r.answer, j.Token, r.review, time.Now())
 		b.Jobs = append(b.Jobs[:i], b.Jobs[i+1:]...)
 		if e := b.save(); e != nil {
 			return e

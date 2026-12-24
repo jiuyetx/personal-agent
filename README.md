@@ -25,6 +25,13 @@ go run ./cmd/personal-agent -temporary -index testdata/sample.ndjson
 | 延续对话和管理记忆 | 用 `-session` 选择持久会话，用 `/recall` 查已确认的记忆。通过 `/project` 切换项目 |
 | 创建微信提醒 | 输入「明天上午九点提醒我读书」，用 `/reminders` 查看 |
 | 制定与跟踪计划 | 微信用 `/plan` 生成草稿，核对后用 `/approve` 确认操作。用 `/progress` 查看进度 |
+| 微信学习工具 | `/learn week [日期]` 查进度，`/learn notes 关键词` 查精选笔记，`/learn quiz [考点]` 查已提交测验的统计。 [权限与审计](docs/learning-tools.md) |
+| 微信测验 | `/quiz go` 领题，`/answer 题号 答案` 作答，`/quiz history` 查当前项目。 [题库、评分与复核](docs/learning-quiz.md) |
+| 学习教练 | `/coach 45` 汇总进度、错题和笔记，给出复习建议。 [多角色编排和并发](docs/learning-coach-orchestration.md) |
+| 学习数据质量 | `/dataops` 查看同步水位和异常，`/dataops on` 开启当前项目的定期预警，`/dataops off` 关闭。 [数据质量和恢复规则](docs/learning-dataops.md) |
+| 错题复习证据 | `/quiz explain 题号` 在当前项目检索原理笔记和反例。 [Agentic RAG 与评测](docs/learning-review-rag.md) |
+| 学习指标与 ChatBI | 微信发 `/learn ask 上周完成率`，再发 `/learn ask 按主题拆开`。 [多轮追问与 Java 对照](docs/learning-chatbi.md) |
+| 离线学习周报 | `go run ./cmd/personal-agent -learning-events testdata/learning-events.ndjson -project go learn week 2026-12-14`。 [学习事件与周报](docs/learning-events.md) |
 | 收取每日简报 | 微信用 `/brief` 查看晨报，或用 `/digest on 08:30 21:00` 启用定时推送，时间为北京时间 |
 
 持久会话使用 PostgreSQL 保存历史和长期记忆。笔记问答先按项目筛选，再结合词法和可用的向量检索选择引用。确认后的计划可通过 Mac 网关归档为 Markdown。

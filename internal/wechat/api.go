@@ -26,15 +26,16 @@ var expired = errors.New("微信登录已过期，请重新执行 wechat login")
 
 type account struct{ Base, Token, Owner, Bot string }
 type message struct {
-	ID     json.RawMessage `json:"message_id"`
-	Client string          `json:"client_id"`
-	From   string          `json:"from_user_id"`
-	To     string          `json:"to_user_id"`
-	Group  string          `json:"group_id"`
-	Kind   int             `json:"message_type"`
-	State  int             `json:"message_state"`
-	Token  string          `json:"context_token"`
-	Items  []struct {
+	CreatedMS int64           `json:"create_time_ms"`
+	ID        json.RawMessage `json:"message_id"`
+	Client    string          `json:"client_id"`
+	From      string          `json:"from_user_id"`
+	To        string          `json:"to_user_id"`
+	Group     string          `json:"group_id"`
+	Kind      int             `json:"message_type"`
+	State     int             `json:"message_state"`
+	Token     string          `json:"context_token"`
+	Items     []struct {
 		Type int `json:"type"`
 		Text struct {
 			Text string `json:"text"`

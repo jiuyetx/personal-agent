@@ -1,0 +1,21 @@
+{"id": "cancel-rule", "project": "go", "title": "goroutine channel 发送与取消", "text": "发送阻塞时，在 select 中同时等待 channel 和 ctx.Done()。请求取消后下游退出。", "path": "fixture/cancel-rule.md"}
+{"id": "cancel-example", "project": "go", "title": "消费者提前离开", "text": "反例：消费者退出后，增大缓冲只能容纳更多积压。缓冲写满时生产者仍会阻塞。", "path": "fixture/cancel-example.md"}
+{"id": "ctx-rule", "project": "go", "title": "HTTP 请求派生 Context", "text": "使用 context.WithTimeout 继承父上下文的取消，并在函数结束时 defer cancel()。", "path": "fixture/ctx-rule.md"}
+{"id": "ctx-example", "project": "go", "title": "超时计时器清理", "text": "反例：调用 WithTimeout 却忘记 cancel，计时器和派生上下文会保留到超时。", "path": "fixture/ctx-example.md"}
+{"id": "go-digest", "project": "go", "title": "Go 并发学习计划", "text": "channel、goroutine、超时和 context 每周练习一次，本页只记排期。", "path": "fixture/go-digest.md"}
+{"id": "go-terms", "project": "go", "title": "channel 和 context 术语索引", "text": "Go HTTP context 超时、取消、select、channel 发送等术语稍后补充定义。", "path": "fixture/go-terms.md"}
+{"id": "java-rule", "project": "java", "title": "volatile 和 count++", "text": "volatile 保证可见性，count++ 是读改写序列，不是原子操作。", "path": "fixture/java-rule.md"}
+{"id": "java-example", "project": "java", "title": "两次累加丢一次", "text": "反例：两个线程同时读到同一个旧值，各加一后覆盖，导致丢失更新。", "path": "fixture/java-example.md"}
+{"id": "java-schedule", "project": "java", "title": "volatile count++ 练习目录", "text": "周一检查 volatile，周三练习 count++，周五整理 Java 并发。", "path": "fixture/java-schedule.md"}
+{"id": "outbox-rule", "project": "data", "title": "PostgreSQL Outbox", "text": "在同一事务提交业务行与发件箱记录。提交后分开投递。", "path": "fixture/outbox-rule.md"}
+{"id": "outbox-example", "project": "data", "title": "系统崩溃时发送与提交不一致", "text": "反例：先发消息再提交数据库，若业务回滚，消费者会处理不存在的订单。", "path": "fixture/outbox-example.md"}
+{"id": "dedup-rule", "project": "data", "title": "幂等消费的事务边界", "text": "用消息编号做幂等键，依靠唯一约束去重，并在同一事务完成业务写入。", "path": "fixture/dedup-rule.md"}
+{"id": "dedup-example", "project": "data", "title": "先提交收据的故障", "text": "反例：先提交去重记录，随后业务回滚。重投会误认为已执行而跳过。", "path": "fixture/dedup-example.md"}
+{"id": "data-plan", "project": "data", "title": "Outbox PostgreSQL 消息幂等计划", "text": "唯一约束、事务、发件箱安排在下个月学习。", "path": "fixture/data-plan.md"}
+{"id": "rag-rule", "project": "agent", "title": "RAG Top3 片段验证", "text": "文档命中后核对传入模型的片段是否包含回答所需的证据。", "path": "fixture/rag-rule.md"}
+{"id": "rag-example", "project": "agent", "title": "长笔记分段丢失证据", "text": "反例：相关笔记已入 Top3，但击中标题和开头，关键答案段落被截断。", "path": "fixture/rag-example.md"}
+{"id": "rag-plan", "project": "agent", "title": "RAG Top3 召回观察", "text": "笔记命中与片段、证据覆盖各记一栏，目前只有排查计划。", "path": "fixture/rag-plan.md"}
+{"id": "foreign-go", "project": "go-private", "title": "goroutine channel select ctx.Done()", "text": "反例和原理都在本文。select 监听 ctx.Done()，只增大缓冲仍会阻塞。", "path": "fixture/foreign-go.md"}
+{"id": "revoked", "project": "closed", "title": "volatile count++", "text": "volatile 可见性。反例：读改写丢失更新。", "path": "fixture/revoked.md", "revoked": true}
+{"id": "future", "project": "future", "title": "PostgreSQL Outbox 原则", "text": "同一事务写发件箱。反例：先发消息再提交，回滚后污染。", "path": "fixture/future.md", "valid_from": "2040-01-01"}
+{"id": "expired", "project": "expired", "title": "RAG 证据检查", "text": "核对传入片段是否有证据。反例是答案段落被截断。", "path": "fixture/expired.md", "valid_until": "2025-01-01"}

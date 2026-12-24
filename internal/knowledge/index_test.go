@@ -118,3 +118,17 @@ func TestRejectIncidentalOverlap(t *testing.T) {
 		t.Fatal(e, hits)
 	}
 }
+
+func TestSearchProjectKeepsDefaultScope(t *testing.T) {
+	idx := Index{File: "../../testdata/sample.ndjson"}
+	global, err := idx.Search("茶会", "", 3)
+	if err != nil || len(global) != 1 {
+		t.Fatal(global, err)
+	}
+	for _, project := range []string{"", "java"} {
+		hits, err := idx.SearchProject("茶会", project, 3)
+		if err != nil || len(hits) != 0 {
+			t.Fatal(project, hits, err)
+		}
+	}
+}

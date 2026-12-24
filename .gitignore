@@ -46,6 +46,8 @@ wx-*
 *.jsonl*
 *.ndjson*
 !/testdata/sample.ndjson
+!/testdata/learning-events.ndjson
+!/testdata/w7-review.ndjson
 *.db*
 *.sqlite*
 *.dump

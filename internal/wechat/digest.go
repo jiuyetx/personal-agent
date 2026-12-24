@@ -1,6 +1,7 @@
 package wechat
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -128,7 +129,11 @@ func (b *bot) digestDue(now time.Time) bool {
 	}
 	snapshot := *b
 	snapshot.Project = d.Project
-	b.queue(snapshot.dailyReport(now, evening), b.Token)
+	if b.qualityEnabled && !b.evaluationReady(context.Background(), d.Project, now) {
+		b.queue(evaluationHeld, b.Token)
+	} else {
+		b.queue(snapshot.dailyReport(now, evening), b.Token)
+	}
 	*last = date
 	return true
 }

@@ -8,24 +8,44 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
 type Note struct {
-	ID      string `json:"id"`
-	Project string `json:"project"`
-	Title   string `json:"title"`
-	Summary string `json:"summary"`
-	Date    string `json:"date"`
-	Path    string `json:"path"`
-	Kind    string `json:"kind"`
-	Text    string `json:"text"`
+	ID         string `json:"id"`
+	Project    string `json:"project"`
+	Title      string `json:"title"`
+	Summary    string `json:"summary"`
+	Date       string `json:"date"`
+	Path       string `json:"path"`
+	Kind       string `json:"kind"`
+	Text       string `json:"text"`
+	Version    string `json:"version,omitempty"`
+	Revoked    bool   `json:"revoked,omitempty"`
+	ValidFrom  string `json:"valid_from,omitempty"`
+	ValidUntil string `json:"valid_until,omitempty"`
 }
 
 type Index struct{ File string }
 
 // Load rereads one snapshot per operation. The exporter replaces it atomically.
 func (i Index) Load() ([]Note, error) {
+	all, err := i.loadRows()
+	if err != nil {
+		return nil, err
+	}
+	at := time.Now()
+	var notes []Note
+	for _, n := range all {
+		if active(n, at) {
+			notes = append(notes, n)
+		}
+	}
+	return notes, nil
+}
+
+func (i Index) loadRows() ([]Note, error) {
 	f, err := os.Open(i.File)
 	if err != nil {
 		return nil, fmt.Errorf("打开 Obsidian 索引失败，请检查 -index 或刷新知识库：%w", err)
@@ -140,6 +160,15 @@ func snippet(body string, words []string) string {
 }
 
 func (i Index) Search(query, project string, limit int) ([]Hit, error) {
+	return i.search(query, project, limit, project == "")
+}
+
+// SearchProject is always project-scoped, including the empty default project.
+func (i Index) SearchProject(query, project string, limit int) ([]Hit, error) {
+	return i.search(query, project, limit, false)
+}
+
+func (i Index) search(query, project string, limit int, allProjects bool) ([]Hit, error) {
 	words := terms(query)
 	if len(words) == 0 || len(words) > 32 || len(query) > 2048 {
 		return nil, fmt.Errorf("请输入 1 到 32 个关键词，多个词用空格隔开")
@@ -153,7 +182,7 @@ func (i Index) Search(query, project string, limit int) ([]Hit, error) {
 	}
 	var hits []Hit
 	for _, n := range notes {
-		if project != "" && project != n.Project {
+		if !allProjects && project != n.Project {
 			continue
 		}
 		h := Hit{ID: n.ID, Title: n.Title, Path: n.Path, Date: n.Date, Project: n.Project}

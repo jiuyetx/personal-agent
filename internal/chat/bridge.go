@@ -13,6 +13,7 @@ import (
 )
 
 var Offline = errors.New("Mac 或本地模型暂不可用，请稍后重试。提醒和 /search 仍可用")
+var Busy = errors.New("本地模型排队已满或等待超时")
 var NotReady = errors.New("本地模型还未就绪，请等下载完成后重试")
 
 type Bridge struct{ URL, Key string }
@@ -41,6 +42,9 @@ func (b Bridge) Complete(ctx context.Context, r Request) (string, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode == 422 && (r.PlanSearch || r.PlanMemory) {
 		return "", nil
+	}
+	if resp.StatusCode == 429 {
+		return "", Busy
 	}
 	if resp.StatusCode == 424 {
 		return "", NotReady

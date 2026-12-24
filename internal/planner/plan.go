@@ -43,6 +43,7 @@ type StepRef struct {
 	Step int
 }
 type Run struct {
+	Topic     string            `json:",omitempty"`
 	Completed map[int]time.Time `json:",omitempty"`
 	Moved     map[int]string    `json:",omitempty"`
 	Carry     []StepRef         `json:",omitempty"`

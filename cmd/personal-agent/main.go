@@ -10,6 +10,7 @@ import (
 	"personal-agent/internal/wechat"
 	"strings"
 	"syscall"
+	"time"
 
 	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
@@ -46,6 +47,22 @@ func run() error {
 		return fmt.Errorf("PA_CLOUD 仅支持 serve、check 或留空")
 	}
 	path := os.Getenv("PERSONAL_AGENT_INDEX")
+	flag.StringVar(&path, "index", path, "Obsidian JSONL 索引文件（默认 ~/wiki/.knowledge/index.jsonl）")
+	project := flag.String("project", "", "会话、记忆及检索项目代号")
+	limit := flag.Int("limit", 5, "检索条数 1–20")
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "personal-agent [选项] [chat | vectors | wechat login | wechat serve | sync | learn week [日期] | search 关键词 | read ID | ask '关键词 | 问题']")
+		flag.PrintDefaults()
+	}
+	session := flag.String("session", "default", "会话名称，重启时使用相同名称")
+	temporary := flag.Bool("temporary", false, "只在本进程保留聊天，不连接数据库")
+	memoryDir := flag.String("memory-dir", "", "长期记忆同步目录（默认使用 Obsidian 专用子目录）")
+	learningEvents := flag.String("learning-events", "", "学习事件 JSONL 文件")
+	learningOwner := flag.String("learning-owner", "local", "离线事件的所有者代号")
+	flag.Parse()
+	if flag.Arg(0) == "learn" {
+		return runLearningWeek(os.Stdout, flag.Args()[1:], *learningEvents, *learningOwner, *project, time.Now())
+	}
 	if path == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -53,17 +70,6 @@ func run() error {
 		}
 		path = filepath.Join(home, "wiki", ".knowledge", "index.jsonl")
 	}
-	flag.StringVar(&path, "index", path, "Obsidian JSONL 索引文件")
-	project := flag.String("project", "", "会话、记忆及检索项目代号")
-	limit := flag.Int("limit", 5, "检索条数 1–20")
-	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "personal-agent [选项] [chat | vectors | wechat login | wechat serve | sync | search 关键词 | read ID | ask '关键词 | 问题']")
-		flag.PrintDefaults()
-	}
-	session := flag.String("session", "default", "会话名称，重启时使用相同名称")
-	temporary := flag.Bool("temporary", false, "只在本进程保留聊天，不连接数据库")
-	memoryDir := flag.String("memory-dir", "", "长期记忆同步目录（默认使用 Obsidian 专用子目录）")
-	flag.Parse()
 	if *project == "all" {
 		*project = ""
 	}

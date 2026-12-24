@@ -9,7 +9,9 @@ import (
 	"strings"
 	"time"
 
+	"personal-agent/internal/analytics"
 	"personal-agent/internal/chat"
+	"personal-agent/internal/learning"
 	"personal-agent/internal/planner"
 )
 
@@ -75,6 +77,9 @@ func summary(r planner.Run, now time.Time) string {
 func preview(r planner.Run, now time.Time) string {
 	var b strings.Builder
 	fmt.Fprintln(&b, summary(r, now))
+	if r.Topic != "" {
+		fmt.Fprintln(&b, "主题", r.Topic)
+	}
 	if r.Status == planner.Failed {
 		return b.String() + "未执行任何写入，请重新发送目标。"
 	}
@@ -102,8 +107,30 @@ func preview(r planner.Run, now time.Time) string {
 	return b.String()
 }
 
+// A theme is supplied by the owner before plan generation. It is not taken
+// from model output and must be a single label.
+func planTopic(goal string) (label, prompt string, ok bool) {
+	goal = strings.TrimSpace(goal)
+	if !strings.HasPrefix(goal, "#") {
+		return "", goal, goal != ""
+	}
+	fields := strings.Fields(goal)
+	if len(fields) < 2 {
+		return "", "", false
+	}
+	label, ok = analytics.Topic(strings.TrimPrefix(fields[0], "#"))
+	return label, strings.TrimSpace(strings.TrimPrefix(goal, fields[0])), ok && label != analytics.Untagged
+}
+
 func (b *bot) generate(ctx context.Context, goal string, now time.Time) (planner.Run, string) {
+	topic, goal, ok := planTopic(goal)
+	if !ok {
+		r := planner.NewRun(b.Project, now)
+		r.Status = planner.Failed
+		return r, "主题需用 /plan #Go 学习目标 的格式。"
+	}
 	r, e := b.app.Plan(ctx, goal, now)
+	r.Topic = topic
 	if e != nil {
 		msg := "规划失败，未创建提醒或笔记，请检查模型和检索服务。"
 		if errors.Is(e, chat.Offline) || errors.Is(e, chat.NotReady) {
@@ -193,11 +220,16 @@ func (b *bot) planCommand(line string, now time.Time) (string, bool) {
 		if !remind && !archive && action != "track" {
 			return "请指定 track、archive、remind 或 both。", true
 		}
+		if len(r.Carry) != 0 && len(r.Carry) != len(r.Steps) {
+			return "顺延草稿已失效，请重新发送 /carry。", true
+		}
+		sources := make(map[planner.StepRef]bool, len(r.Carry))
 		for _, step := range r.Carry {
 			source := b.planByID(step.Plan)
-			if source == nil || source.ID == r.ID || !trackable(source) || step.Step < 1 || step.Step > len(source.Steps) {
+			if source == nil || source.ID == r.ID || source.Date >= r.Date || sources[step] || !trackable(source) || step.Step < 1 || step.Step > len(source.Steps) {
 				return "原任务已不可用，请重新发送 /carry。", true
 			}
+			sources[step] = true
 			if progress := progressState(source, step.Step); !progress.CompletedAt.IsZero() || progress.MovedTo != "" {
 				return "原任务状态已更新，请重新发送 /carry。", true
 			}
@@ -216,12 +248,19 @@ func (b *bot) planCommand(line string, now time.Time) (string, bool) {
 		if archive {
 			r.Archive = planner.Waiting
 		}
-		for _, step := range r.Carry {
+		for i, step := range r.Carry {
 			from := b.planByID(step.Plan)
 			if from.Moved == nil {
 				from.Moved = make(map[int]string)
 			}
 			from.Moved[step.Step] = r.ID
+			to := learning.StepRef{PlanID: r.ID, Step: i + 1}
+			b.recordLearning(learning.Carried, learning.StepRef{PlanID: from.ID, Step: step.Step}, now, r.Date, &to, "")
+		}
+		if len(r.Carry) == 0 {
+			for i := range r.Steps {
+				b.recordLearning(learning.Confirmed, learning.StepRef{PlanID: r.ID, Step: i + 1}, now, r.Date, nil, r.Topic)
+			}
 		}
 		r.Status = planner.Approved
 		r.Trace = append(r.Trace, now.In(china).Format("01-02 15:04")+" "+action)

@@ -107,12 +107,16 @@ func validScores(values []float64, count int) bool {
 }
 
 func (i Index) Hybrid(ctx context.Context, s semantic.Scorer, question, keywords, project string) ([]Hit, error) {
-	if strings.TrimSpace(question) == "" || len([]rune(question)) > 1000 || len([]rune(keywords)) > 128 {
-		return nil, fmt.Errorf("请输入 1–1000 字的问题")
-	}
 	notes, err := i.Load()
 	if err != nil {
 		return nil, err
+	}
+	return rank(ctx, s, question, keywords, notes, project, 3)
+}
+
+func rank(ctx context.Context, s semantic.Scorer, question, keywords string, notes []Note, project string, limit int) ([]Hit, error) {
+	if strings.TrimSpace(question) == "" || len([]rune(question)) > 1000 || len([]rune(keywords)) > 128 {
+		return nil, fmt.Errorf("请输入 1–1000 字的问题")
 	}
 	chunks, docs := passages(notes, project)
 	if len(chunks) == 0 {
@@ -174,7 +178,7 @@ func (i Index) Hybrid(ctx context.Context, s semantic.Scorer, question, keywords
 	var hits []Hit
 	seen := map[string]bool{}
 	for _, r := range ranked {
-		if len(hits) == 3 || r.rewriteOnly != ranked[0].rewriteOnly {
+		if len(hits) == limit || r.rewriteOnly != ranked[0].rewriteOnly {
 			break
 		}
 		h := chunks[r.index].hit

@@ -1,0 +1,192 @@
+package wechat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"personal-agent/internal/analytics"
+	"personal-agent/internal/learning"
+	"personal-agent/internal/planner"
+	"personal-agent/internal/postgres"
+	"personal-agent/internal/tools"
+)
+
+func (b *bot) startLearning(ctx context.Context, db *postgres.Store) error {
+	seed, err := b.state.databaseJSON()
+	if err != nil {
+		return err
+	}
+	raw, err := db.InitWechatLearning(ctx, b.app.Session.ID, seed, learningSnapshots)
+	if err != nil {
+		return err
+	}
+	if err = b.restoreDatabaseState(raw); err != nil {
+		return err
+	}
+	b.db = db
+	b.studyCoach = b.coachEngine(db)
+	if b.qualityEnabled {
+		reader := b.qualityReader()
+		b.learningTools = tools.NewLearning(b.app.Session.ID, db, reader, b.app.Index, db, reader)
+	} else {
+		b.learningTools = tools.NewLearning(b.app.Session.ID, db, db, b.app.Index, db, db)
+	}
+	return nil
+}
+
+func (s state) databaseJSON() ([]byte, error) {
+	s.Account = account{}
+	return json.Marshal(s)
+}
+
+func (b *bot) restoreDatabaseState(raw []byte) error {
+	var s state
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return err
+	}
+	s.Account = b.Account
+	if s.LearningQuery != nil && (b.app == nil || s.LearningQuery.Scope != (learning.Scope{Owner: b.app.Session.ID, Project: s.Project})) {
+		s.LearningQuery = nil
+	}
+	b.state = s
+	return nil
+}
+
+// Only current endpoints are imported. Walk retained ancestors when possible
+// to find the original due date, without inventing transitions or timestamps.
+func learningSnapshots(raw []byte, captured time.Time) ([]learning.Event, error) {
+	var s state
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, err
+	}
+	plans := make(map[string]*planner.Run)
+	for i := range s.Plans {
+		p := &s.Plans[i]
+		if trackable(p) {
+			plans[p.ID] = p
+		}
+	}
+	var events []learning.Event
+	for i := range s.Plans {
+		p := &s.Plans[i]
+		if plans[p.ID] != p {
+			continue
+		}
+		for i := range p.Steps {
+			step := i + 1
+			if p.Moved[step] != "" {
+				continue
+			}
+			current := learning.StepRef{PlanID: p.ID, Step: step}
+			root, date := snapshotRoot(plans, p, step)
+			events = append(events, learning.Event{
+				Scope: learning.Scope{Project: p.Project}, Kind: learning.Imported,
+				Root: root, Step: current, DueDate: p.Date,
+				OccurredAt: captured, RecordedAt: captured,
+				Snapshot: &learning.Snapshot{OriginalDueDate: date, CompletedAt: p.Completed[step]},
+			})
+		}
+	}
+	return events, nil
+}
+
+func snapshotRoot(plans map[string]*planner.Run, p *planner.Run, step int) (learning.StepRef, string) {
+	current := learning.StepRef{PlanID: p.ID, Step: step}
+	for len(p.Carry) > 0 {
+		if step > len(p.Carry) {
+			return current, ""
+		}
+		ref := p.Carry[step-1]
+		prev := plans[ref.Plan]
+		if prev == nil || prev.Project != p.Project || ref.Step < 1 || ref.Step > len(prev.Steps) ||
+			prev.Moved[ref.Step] != p.ID || prev.Date >= p.Date {
+			return current, ""
+		}
+		p, step = prev, ref.Step
+	}
+	return learning.StepRef{PlanID: p.ID, Step: step}, p.Date
+}
+
+func (b *bot) recordLearning(kind learning.EventKind, ref learning.StepRef, at time.Time, date string, next *learning.StepRef, topic string) {
+	if b.events == nil {
+		return
+	}
+	*b.events = append(*b.events, learning.Event{
+		Scope: learning.Scope{Project: b.Project}, Kind: kind,
+		Root: ref, Step: ref, Next: next, DueDate: date, Topic: topic, OccurredAt: at, RecordedAt: at,
+	})
+}
+
+func (b *bot) applyLearning(ctx context.Context, id, key, line, token string, now, sourceAt time.Time) error {
+	raw, err := b.db.ApplyWechatLearning(ctx, b.app.Session.ID, key, func(previous []byte) ([]byte, []learning.Event, error) {
+		draft := bot{app: b.app}
+		if err := draft.restoreDatabaseState(previous); err != nil {
+			return nil, nil, err
+		}
+		for _, seen := range draft.Seen {
+			if seen == id {
+				return previous, nil, nil
+			}
+		}
+		draft.markSeen(id, token)
+		var events []learning.Event
+		draft.events = &events
+		reply, handled := draft.workflowCommand(line, now)
+		if !handled {
+			return nil, nil, errors.New("未识别的学习命令")
+		}
+		for i := range events {
+			events[i].SourceAt = sourceAt
+		}
+		draft.queue(reply, token)
+		next, err := draft.state.databaseJSON()
+		return next, events, err
+	})
+	if err != nil {
+		return err
+	}
+	return b.restoreDatabaseState(raw)
+}
+
+func (b *bot) learn(ctx context.Context, id, key, line, token string, now time.Time) error {
+	parts := strings.Fields(line)
+	call := tools.Call{Access: tools.Read, Arguments: []byte("{}")}
+	if len(parts) > 1 {
+		value := strings.Join(parts[2:], " ")
+		var field string
+		switch parts[1] {
+		case "week":
+			call.Tool, field = tools.Progress, "date"
+		case "notes":
+			call.Tool, field = tools.Notes, "query"
+		case "quiz":
+			call.Tool, field = tools.Quizzes, "topic"
+		case "ask":
+			call.Tool, field = tools.Metrics, "question"
+		}
+		if field != "" && value != "" {
+			call.Arguments, _ = json.Marshal(map[string]string{field: value})
+		}
+	}
+	if b.learningTools == nil {
+		b.markSeen(id, token)
+		b.queue("学习工具需要 PostgreSQL 存储。", token)
+		return b.save()
+	}
+	scope := learning.Scope{Owner: b.app.Session.ID, Project: b.Project}
+	result, err := b.learningTools.InvokeWithLearningContext(ctx, scope, key, call, now, b.LearningQuery)
+	if result.Duplicate {
+		return nil
+	}
+	if err != nil {
+		result.Text = "学习工具审计暂不可用，请稍后重试。"
+	} else if result.Outcome == tools.OK && result.Query != nil {
+		b.LearningQuery = &analytics.Conversation{Scope: scope, Query: *result.Query}
+	}
+	b.markSeen(id, token)
+	b.queue(result.Text, token)
+	return b.save()
+}

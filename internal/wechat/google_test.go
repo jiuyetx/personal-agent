@@ -28,6 +28,10 @@ func (d *googleDB) GoogleSave(_ context.Context, _ string, _ int64, raw []byte) 
 func (d *googleDB) GoogleAudit(context.Context, string, string, string, string, int64) error {
 	return nil
 }
+func (d *googleDB) GoogleTransition(ctx context.Context, owner string, rev int64, raw []byte, _ google.Event) error {
+	return d.GoogleSave(ctx, owner, rev, raw)
+}
+
 func TestGooglePrivateQueue(t *testing.T) {
 	b := fixture(t)
 	dir := filepath.Dir(b.file)

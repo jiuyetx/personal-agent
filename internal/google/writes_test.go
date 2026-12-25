@@ -247,3 +247,43 @@ func TestCalendarInitRequiresReadback(t *testing.T) {
 		t.Fatal("did not recover calendar binding")
 	}
 }
+
+func TestCalendarInitResumesLegacyReceipt(t *testing.T) {
+	s, db := setup(t)
+	bind(t, s)
+	r, err := s.load(t.Context(), "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "legacy1234567890"
+	r.Calendar = ""
+	legacy, err := json.Marshal(struct {
+		*state
+		Results map[string]any
+	}{r.state, map[string]any{
+		id: map[string]any{
+			"Project": "p", "At": time.Now().Add(-2 * commandTimeout), "Text": "pending readback",
+			"Verify": map[string]string{"Kind": "init", "Calendar": "generated"},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.GoogleSave(t.Context(), s.owner, r.revision, s.Seal("state", legacy)); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	s.client.Transport = round(func(q *http.Request) (*http.Response, error) {
+		if q.Method != "GET" || !strings.HasSuffix(q.URL.Path, "/calendars/generated") {
+			t.Fatalf("unexpected %s %s", q.Method, q.URL.Path)
+		}
+		reads++
+		return respond(200, cal.Calendar{Id: "generated", Summary: "Personal Agent", TimeZone: "Asia/Shanghai"})
+	})
+	execute(t, s, "/google info "+id)
+	execute(t, s, "/google approve "+id)
+	r, err = s.load(t.Context(), "p")
+	if err != nil || r.Calendar != "generated" || reads != 1 || r.Results[id].Phase != completed {
+		t.Fatal("legacy receipt did not complete exactly once", reads, err)
+	}
+}

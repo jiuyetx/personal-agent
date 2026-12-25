@@ -56,9 +56,9 @@ func (r *run) commandAllowed(f []string) bool {
 			return len(f) == 3
 		case "", "help":
 			return r.permitted("google.help", policy.Read, false)
-		case "trace", "status", "info", "brief":
+		case "trace", "health", "status", "info", "brief":
 			return r.permitted("google."+op, policy.Read, false)
-		case "reject", "connect", "disconnect", "sync":
+		case "reject", "resolve", "connect", "disconnect", "sync":
 			return r.permitted("google."+op, policy.Write, false)
 		}
 	}

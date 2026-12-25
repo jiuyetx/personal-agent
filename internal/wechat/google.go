@@ -50,6 +50,7 @@ type googleWorker struct {
 	done    chan googleResult
 	busy    bool
 	next    time.Time
+	retryAt time.Time
 }
 
 func (b *bot) startGoogle(ctx context.Context) (func(), error) {
@@ -106,6 +107,10 @@ func (b *bot) googleNext(ctx context.Context, now time.Time) {
 	id := ""
 	var guard *string
 	if len(b.GoogleJobs) > 0 {
+		if now.Before(w.retryAt) {
+			return
+		}
+		w.retryAt = time.Time{}
 		j := b.GoogleJobs[0]
 		id = j.ID
 		ctx = dequeue(ctx, j.Trace, now)
@@ -124,13 +129,19 @@ func (b *bot) googleNext(ctx context.Context, now time.Time) {
 	}
 	w.busy = true
 	go func() {
-		result := w.service.Execute(ctx, req.Project, req.Line, guard)
+		result := w.service.ExecuteQueued(ctx, req.Project, req.Line, guard, id)
 		w.done <- googleResult{req: req, response: result, id: id, traceCtx: ctx}
 	}()
 }
 func (b *bot) googleFinish(ctx context.Context, v googleResult) error {
 	w := &b.googleWorker
 	w.busy = false
+	if v.id != "" && !v.response.RetryAt.IsZero() && v.response.RetryAt.Before(v.req.Until) {
+		// The other worker's lease is durable. Do not consume the delivery
+		// while it may still recover a previously started model attempt.
+		w.retryAt = v.response.RetryAt
+		return nil
+	}
 	first := len(b.Pending)
 	if v.traceCtx != nil && v.id != "" {
 		ctx = v.traceCtx

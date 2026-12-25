@@ -5,12 +5,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
+
 	cal "google.golang.org/api/calendar/v3"
 	mail "google.golang.org/api/gmail/v1"
-	"time"
 )
 
 type ticket struct {
+	WorkflowID                           string `json:",omitempty"`
 	Kind, Project                        string
 	Expires                              time.Time
 	Event, ETag, Title                   string
@@ -48,7 +50,7 @@ func (r *run) check(a ticket) error {
 			return changed
 		}
 		for _, v := range r.Results {
-			if v.Verify != nil && v.Verify.Kind == "init" {
+			if v.Verify != nil && v.Verify.Ticket.Kind == "init" {
 				return errors.New("已有专属日历创建请求待核实，请先检查 Google 日历。")
 			}
 		}
@@ -81,14 +83,26 @@ func (r *run) propose(a ticket) (string, error) {
 	if err := r.check(a); err != nil {
 		return "", err
 	}
+	return r.saveTicket(a, "")
+}
+
+func (r *run) saveTicket(a ticket, draftID string) (string, error) {
 	if len(r.Pending) >= 20 {
 		return "", errors.New("已有 20 个待审批操作，请先处理或等待过期。")
 	}
 	a.Project = r.project
+	a.WorkflowID = draftID
 	a.Expires = time.Now().Add(15 * time.Minute)
 	id := rand.Text()[:16]
 	r.Pending[id] = a
-	if err := r.save(); err != nil {
+	if draftID != "" {
+		draft := r.Drafts[draftID]
+		draft.Phase, draft.Ticket = pending, id
+		r.Drafts[draftID] = draft
+		if err := r.transition(draftID, "commit", "ok", pending, time.Now()); err != nil {
+			return "", err
+		}
+	} else if err := r.transition(id, "approval", "started", pending, time.Now()); err != nil {
 		return "", err
 	}
 	return r.display(id, a), nil
@@ -104,8 +118,11 @@ func newEventID() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToS
 
 func (r *run) decide(op, id string) (string, error) {
 	if v, ok := r.Results[id]; ok && v.Project == r.project {
-		if v.Verify != nil && op == "info" {
-			return r.reconcile(id, v)
+		if op == "resolve" {
+			return r.closeUncertain(id, v)
+		}
+		if op == "info" && v.Verify != nil {
+			return r.resumeWrite(id, v)
 		}
 		return v.result()
 	}
@@ -126,6 +143,15 @@ func (r *run) decide(op, id string) (string, error) {
 	if !r.writeAllowed(a.Kind, true) {
 		return "", denied
 	}
+	unresolved := 0
+	for _, result := range r.Results {
+		if result.Verify != nil {
+			unresolved++
+		}
+	}
+	if unresolved >= 12 {
+		return "", errors.New("已有 12 项写入待核实。请使用原编号查询 /google info。")
+	}
 	if e := r.clients(); e != nil {
 		return "", e
 	}
@@ -140,3 +166,31 @@ func (r *run) decide(op, id string) (string, error) {
 
 var errUncertain = errors.New("结果待核实")
 var errCompensated = errors.New("操作失败，已补偿")
+
+func (v receipt) result() (string, error) {
+	if v.Verify != nil {
+		return v.Text, errUncertain
+	}
+	if v.Phase == compensated {
+		return v.Text, errCompensated
+	}
+	return v.Text, nil
+}
+
+// Closing an uncertain receipt acknowledges manual review and never dispatches
+// a provider operation. Keep the original ID consumed.
+func (r *run) closeUncertain(id string, v receipt) (string, error) {
+	if v.Verify == nil || v.Phase == verified {
+		return "", changed
+	}
+	now := time.Now()
+	if v.Phase != needsReview && now.Before(v.Verify.RecoverAfter) {
+		return "", errors.New("操作仍在处理，请稍后再核对。")
+	}
+	v.At, v.Verify = now, nil
+	v.Text = "待核实操作已由你关闭，原审批编号已消费。"
+	if err := r.advance(id, v, "approval", "uncertain", closed, now); err != nil {
+		return "", err
+	}
+	return v.Text, nil
+}

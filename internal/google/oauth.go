@@ -85,6 +85,7 @@ func (r *run) exchange(code string) error {
 	r.Scopes = pending.Scopes
 	clear(r.Pending)
 	clear(r.Results)
+	clear(r.Drafts)
 	return r.save()
 }
 func (r *run) disconnect() (string, error) {

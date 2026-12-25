@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"personal-agent/internal/google"
 )
 
 func (s *Store) GoogleLoad(ctx context.Context, owner string) ([]byte, int64, error) {
@@ -33,6 +36,27 @@ func (s *Store) GoogleSave(ctx context.Context, owner string, rev int64, data []
 		return errors.New("google state changed")
 	}
 	return nil
+}
+
+// GoogleTransition commits the encrypted state and its event at the same revision.
+func (s *Store) GoogleTransition(ctx context.Context, owner string, rev int64, data []byte, event google.Event) error {
+	return s.learningTransaction(ctx, func(tx pgx.Tx) error {
+		started := time.Now()
+		tag, err := tx.Exec(ctx, "UPDATE agent.google_accounts SET payload=$3, revision=revision+1 WHERE owner_id=$1 AND revision=$2", owner, rev, data)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return google.ErrStaleRevision
+		}
+		if event.Stage == "commit" {
+			event.ElapsedMS = time.Since(started).Milliseconds()
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO agent.google_workflow_events
+   (owner_id,workflow_id,revision,stage,outcome,phase,elapsed_ms)
+   VALUES($1,$2,$3,$4,$5,$6,$7)`, owner, event.ID, rev+1, event.Stage, event.Outcome, string(event.Phase), event.ElapsedMS)
+		return err
+	})
 }
 
 func (s *Store) GoogleAudit(ctx context.Context, owner, id, stage, result string, ms int64) error {

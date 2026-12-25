@@ -33,6 +33,7 @@ type Store interface {
 	GoogleLoad(context.Context, string) ([]byte, int64, error)
 	GoogleSave(context.Context, string, int64, []byte) error
 	GoogleAudit(context.Context, string, string, string, string, int64) error
+	GoogleTransition(context.Context, string, int64, []byte, Event) error
 }
 type config struct {
 	ClientID string `json:"client_id"`
@@ -43,14 +44,15 @@ type config struct {
 	Key      string `json:"key"`
 }
 type Service struct {
-	mu     sync.Mutex
-	owner  string
-	config config
-	db     Store
-	box    cipher.AEAD
-	client *http.Client
-	model  chat.Model
-	oauth  oauth2.Config
+	nextHealthCheck time.Time
+	mu              sync.Mutex
+	owner           string
+	config          config
+	db              Store
+	box             cipher.AEAD
+	client          *http.Client
+	model           chat.Model
+	oauth           oauth2.Config
 }
 type login struct {
 	State, Verifier string
@@ -65,19 +67,24 @@ type state struct {
 	Epoch, Calendar string
 	Pending         map[string]ticket
 	Results         map[string]receipt
+	Drafts          map[string]draftRun `json:",omitempty"`
 	Sync            checkpoint
 }
 type receipt struct {
+	WorkflowID    string `json:",omitempty"`
 	Project, Text string
 	At            time.Time
+	Phase         phase         `json:",omitempty"`
 	Verify        *verification `json:",omitempty"`
-	Compensated   bool          `json:",omitempty"`
+	Compensated   bool          `json:",omitempty"` // Legacy receipt flag, normalized on load.
 }
 type run struct {
 	*Service
 	*state
 	ctx         context.Context
 	id, project string
+	jobID       string
+	retryAt     time.Time
 	prep        int
 	now         time.Time
 	gmail       *mail.Service
@@ -158,8 +165,29 @@ func (s *Service) load(ctx context.Context, project string) (*run, error) {
 			delete(st.Pending, id)
 		}
 	}
+	if st.Drafts == nil {
+		st.Drafts = map[string]draftRun{}
+	}
+	for id, d := range st.Drafts {
+		if r.now.Sub(d.Created) > 24*time.Hour {
+			delete(st.Drafts, id)
+		}
+	}
 	for id, v := range st.Results {
-		if r.now.Sub(v.At) > 24*time.Hour {
+		if v.Phase == "" {
+			switch {
+			case v.Verify != nil:
+				v.Phase = callingAPI
+				v.Verify.RecoverAfter = v.At.Add(commandTimeout)
+			case v.Compensated:
+				v.Phase = compensated
+				v.Compensated = false
+			default:
+				v.Phase = completed
+			}
+			st.Results[id] = v
+		}
+		if r.now.Sub(v.At) > 24*time.Hour && (v.Phase == completed || v.Phase == compensated || v.Phase == closed) {
 			delete(st.Results, id)
 		}
 	}

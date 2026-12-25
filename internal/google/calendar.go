@@ -180,43 +180,44 @@ func (r *run) conflicts(a ticket) error {
 	return nil
 }
 
-// Return the provider-created calendar ID or the post-write event ETag.
-// Reading back the approved state is a separate, repeatable operation.
-func (r *run) writeCalendar(a ticket) (string, error) {
+// dispatchCalendar returns the provider reference and the version returned
+// by the write. Only that version can be automatically compensated.
+func (r *run) dispatchCalendar(a ticket) (string, string, error) {
 	if a.Kind == "init" {
-		c, e := r.cal.Calendars.Insert(&cal.Calendar{Summary: "Personal Agent", TimeZone: "Asia/Shanghai"}).Context(r.ctx).Do()
-		if e != nil || c.Id == "" || c.Id == "primary" || strings.EqualFold(c.Id, r.config.Email) {
-			return "", unavailable
+		c, err := r.cal.Calendars.Insert(&cal.Calendar{Summary: "Personal Agent", TimeZone: "Asia/Shanghai"}).Context(r.ctx).Do()
+		if err != nil || !r.validCalendar(c.Id) {
+			return "", "", unavailable
 		}
-		return c.Id, nil
+		return c.Id, "", nil
 	}
 	if a.Kind == "delete" {
 		call := r.cal.Events.Delete(r.Calendar, a.Event).Context(r.ctx)
 		call.Header().Set("If-Match", a.ETag)
-		if call.Do() != nil {
-			return "", unavailable
-		}
-		return "", nil
+		return a.Event, "", call.Do()
 	}
 	body := &cal.Event{Start: &cal.EventDateTime{DateTime: stamp(a.Start)}, End: &cal.EventDateTime{DateTime: stamp(a.End)}}
 	var ev *cal.Event
-	var e error
+	var err error
 	switch a.Kind {
 	case "create":
 		body.Id = a.Event
 		body.Summary = a.Title
 		body.ExtendedProperties = &cal.EventExtendedProperties{Private: map[string]string{"origin": "personal-agent"}}
 		body.Reminders = &cal.EventReminders{Overrides: []*cal.EventReminder{{Method: "popup", Minutes: 30}}, ForceSendFields: []string{"UseDefault"}}
-		ev, e = r.cal.Events.Insert(r.Calendar, body).Context(r.ctx).Do()
+		ev, err = r.cal.Events.Insert(r.Calendar, body).Context(r.ctx).Do()
 	case "move":
 		call := r.cal.Events.Patch(r.Calendar, a.Event, body).Context(r.ctx)
 		call.Header().Set("If-Match", a.ETag)
-		ev, e = call.Do()
+		ev, err = call.Do()
 	default:
-		return "", invalid
+		return "", "", invalid
 	}
-	if e != nil || ev.Id != a.Event {
-		return "", unavailable
+	if err != nil || ev.Id != a.Event || ev.Etag == "" {
+		return "", "", unavailable
 	}
-	return ev.Etag, nil
+	return ev.Id, ev.Etag, nil
+}
+
+func (r *run) validCalendar(id string) bool {
+	return !strings.EqualFold(id, "primary") && !strings.EqualFold(id, r.config.Email) && safeLine(id, 512)
 }

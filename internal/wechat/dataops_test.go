@@ -134,7 +134,7 @@ func TestDataOpsPostgres(t *testing.T) {
 
 	// Backfill the earlier occurrence. The original deadline still anchors reporting.
 	ref := learning.StepRef{PlanID: p.ID, Step: 1}
-	_, err = db.ApplyWechatLearning(ctx, b.app.Session.ID, "fixture-backfill", func(raw []byte) ([]byte, []learning.Event, error) {
+	_, err = db.ApplyWechatLearning(ctx, b.app.Session.ID, "fixture-backfill", now, func(raw []byte) ([]byte, []learning.Event, error) {
 		return raw, []learning.Event{{
 			Scope: learning.Scope{Project: "go"}, Kind: learning.Completed, Root: ref, Step: ref,
 			OccurredAt: applied, RecordedAt: now,

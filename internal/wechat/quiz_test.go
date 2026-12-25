@@ -146,3 +146,71 @@ func TestQuizPostgres(t *testing.T) {
 		t.Fatal("quiz changed memory", len(items), err)
 	}
 }
+
+func TestQuizCodePostgres(t *testing.T) {
+	db, err := postgres.Open(t.Context(), learningTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	e := newW12Trial(t, db, w12Scenario{ID: "code-quiz"})
+	now := w12Day(18, 15)
+	e.mustSend("/quiz code java", now, "用法 /quiz code go")
+	first := w11Ticket(t, e.mustSend("/quiz code go", now, "canEnqueue"))
+	grade := e.mustSend("/answer "+first+" used <= limit", now, "结果 未通过")
+	w11Expect(t, grade, "go-capacity-v1", "匹配 2/4", "used=2, limit=2", "期望 false，实际 true")
+	e.mustSend("/answer "+first+" used < limit", now, "该题已提交")
+	checkMistake := func(at time.Time, id string) {
+		t.Helper()
+		got, err := db.LatestStudyMistake(t.Context(), e.scope(), at)
+		if err != nil || got.ID != id {
+			t.Fatalf("mistake %v at %v, expected %q, %v", got, at, id, err)
+		}
+	}
+	checkMistake(now, first)
+	checkMistake(now.Add(30*24*time.Hour-time.Second), first)
+	checkMistake(now.Add(30*24*time.Hour), "")
+	e.mustSend("/coach 45", now, first)
+	e.mustSend("/coach choose $draft b", now, "待确认")
+	e.mustSend("/approve $draft track", now, "已确认")
+	e.mustSend("/done $draft 1", now, "已登记复测")
+	day8, closed := w12Day(26, 22), w12Day(27, 0)
+	preview := e.mustSend("/retest $draft", day8, "同考点换题复测")
+	w11Expect(t, preview, "reject", "北京时间 06-27 00:00")
+	second := w11Ticket(t, preview)
+	saved, err := db.QuizRecord(t.Context(), e.scope(), second)
+	if err != nil || saved.Spec.OriginalID != first || saved.Spec.Key != "retest-go-capacity" || !saved.ExpiresAt.Equal(closed) {
+		t.Fatal(saved, err)
+	}
+	e.mustSend("/answer $ticket used > limit", day8, "结果 未通过")
+	e.fault("reload", day8)
+	if got := e.mustSend("/retest", day8, "完整窗口应测 0"); strings.Contains(got, "隔周仍未通过") {
+		t.Fatal(got)
+	}
+	report := e.mustSend("/retest", closed, "隔周仍未通过 1 项")
+	w11Expect(t, report, "Go 有界队列容量判断", "原题 "+first, "复测 "+second)
+	if strings.Contains(report, "used") || strings.Contains(report, "limit") {
+		t.Fatal("raw answer in summary", report)
+	}
+	checkMistake(closed, second)
+	corrected := closed.Add(time.Minute)
+	e.mustSend("/quiz correct $ticket pass 人工更正", corrected, "本人复核 通过")
+	e.mustSend("/retest", corrected, "隔周仍未通过 0 项")
+	e.mustSend("/retest", closed, "隔周仍未通过 1 项")
+	checkMistake(corrected, "")
+	checkMistake(closed, second)
+	recent, err := db.RecentStudyAttempts(t.Context(), e.scope(), corrected)
+	if err != nil || len(recent) != 1 || recent[0].ID != second || recent[0].Decision != "pass" {
+		t.Fatal(recent, err)
+	}
+	e.mustSend("/project other", corrected, "other")
+	if got := e.mustSend("/retest", corrected, "完整窗口应测 0"); strings.Contains(got, second) || strings.Contains(got, first) {
+		t.Fatal("cross-project retest", got)
+	}
+	e.mustSend("/quiz review "+first, corrected, "当前项目找不到该题")
+	e.mustSend("/project go", corrected, "go")
+	e.mustSend("/quiz go", corrected, "ctx.Done()")
+	third := w11Ticket(t, e.mustSend("/quiz code go", corrected, "canEnqueue"))
+	e.mustSend("/answer "+third+" used < limit || run()", corrected, "待人工复核")
+	e.mustSend("/quiz review "+third, corrected, "低置信")
+}

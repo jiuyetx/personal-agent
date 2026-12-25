@@ -133,6 +133,9 @@ func TestLearningAnalyticsPostgres(t *testing.T) {
 	if err := b.acceptAt(t.Context(), msg, at); err != nil || len(b.Pending) != 1 {
 		t.Fatal(err, b.Pending)
 	}
+	t.Run("carry questions", func(t *testing.T) {
+		checkCarryQuestions(t, db, at)
+	})
 }
 
 func analyticsDay(day, hour int) time.Time {
@@ -187,10 +190,87 @@ func seedAnalytics(t *testing.T, db *postgres.Store, scope learning.Scope, seed 
 			carry(d + 1)
 			done(d+2, 12)
 		}
-		if _, err := db.ApplyWechatLearning(t.Context(), scope.Owner, fmt.Sprintf("metric-%s-%d", scope.Project, d), func(raw []byte) ([]byte, []learning.Event, error) {
+		if _, err := db.ApplyWechatLearning(t.Context(), scope.Owner, fmt.Sprintf("metric-%s-%d", scope.Project, d), analyticsDay(d, 8), func(raw []byte) ([]byte, []learning.Event, error) {
 			return raw, events, nil
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Put the two winners after twenty other topics to catch ranking or
+// repeated-task filtering applied to a page instead of the full cohort.
+func checkCarryQuestions(t *testing.T, db *postgres.Store, at time.Time) {
+	b := fixture(t)
+	b.Project, b.app.Session.ID = "career", "chatbi-carry"
+	if err := b.startLearning(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	scope := learning.Scope{Owner: b.app.Session.ID, Project: b.Project}
+	var events []learning.Event
+	add := func(project, topic string, n int) {
+		root := learning.StepRef{PlanID: "plan-" + topic, Step: 1}
+		s := learning.Scope{Owner: scope.Owner, Project: project}
+		step := root
+		stamp := analyticsDay(9, 8)
+		events = append(events, learning.Event{Scope: s, Kind: learning.Confirmed, Root: root, Step: step, Topic: topic, OccurredAt: stamp, RecordedAt: stamp, DueDate: stamp.Format(time.DateOnly)})
+		for i := 0; i < n; i++ {
+			moved := learning.StepRef{PlanID: fmt.Sprintf("%s-move-%d", root.PlanID, i), Step: 1}
+			when := analyticsDay(9+i, 17)
+			events = append(events, learning.Event{Scope: s, Kind: learning.Carried, Root: root, Step: step, Next: &moved, OccurredAt: when, RecordedAt: when, DueDate: when.AddDate(0, 0, 1).Format(time.DateOnly)})
+			step = moved
+		}
+	}
+	for i := 0; i < analytics.TableLimit; i++ {
+		add(scope.Project, fmt.Sprintf("a%02d", i), 0)
+	}
+	add(scope.Project, "go", 2)
+	add(scope.Project, "java", 2)
+	add(scope.Project, "rust", 1)
+	add("other", "private", 4)
+	if _, err := db.ApplyWechatLearning(t.Context(), scope.Owner, "carries", at, func(raw []byte) ([]byte, []learning.Event, error) {
+		return raw, events, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ask := func(id, question string) string {
+		t.Helper()
+		m := inbound(t)
+		m.Client, m.ID = id, nil
+		m.Items[0].Text.Text = "/learn ask " + question
+		before := len(b.Pending)
+		if err := b.acceptAt(t.Context(), m, at); err != nil || len(b.Pending) != before+1 {
+			t.Fatal(question, err, b.Pending)
+		}
+		got := b.Pending[before].Text
+		if strings.Contains(got, "private") {
+			t.Fatal("cross-project leak", got)
+		}
+		return got
+	}
+	first := ask("top", "本月哪个主题顺延最多？")
+	if !strings.Contains(first, "go | 1 | 2") || !strings.Contains(first, "java | 1 | 2") || strings.Contains(first, "rust |") || strings.Contains(first, "仅显示") {
+		t.Fatal(first)
+	}
+	if err := b.startLearning(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	narrow := ask("filter", "只看上周 Go 的")
+	if !strings.Contains(narrow, "2030-04-08 至 2030-04-14") || !strings.Contains(narrow, "go | 1 | 2") || strings.Contains(narrow, "java |") {
+		t.Fatal(narrow)
+	}
+	got := ask("repeated", "最近两周，我哪些学习任务反复顺延？")
+	if !strings.Contains(got, "plan-go/1 | 1 | 2") || !strings.Contains(got, "plan-java/1 | 1 | 2") || strings.Contains(got, "rust") || strings.Contains(got, "move-") {
+		t.Fatal(got)
+	}
+	if got = ask("no-repeat", "只看 Rust 主题"); !strings.Contains(got, "暂无顺延至少两次") {
+		t.Fatal(got)
+	}
+	if got = ask("no-winner", "本周哪个主题顺延最多"); !strings.Contains(got, "暂无可排名") {
+		t.Fatal(got)
+	}
+	if got = ask("zero", "只看上周 a00 的"); !strings.Contains(got, "a00 | 1 | 0") {
+		t.Fatal(got)
 	}
 }

@@ -8,8 +8,30 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"personal-agent/internal/learning"
 )
+
+// Only retry server-confirmed transaction aborts. Timeouts and connection
+// loss can leave the outcome unknown and must use the normal receipt path.
+// The callback can run more than once. Keep all effects inside this transaction.
+func (s *Store) learningTransaction(ctx context.Context, apply func(pgx.Tx) error) error {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := pgx.BeginFunc(ctx, s.pool, apply)
+		var cause *pgconn.PgError
+		if attempt >= 2 || !errors.As(err, &cause) || (cause.Code != "40001" && cause.Code != "40P01") {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After((10 * time.Millisecond) << attempt):
+		}
+	}
+}
 
 // InitWechatLearning seeds the stream once, under the same lock used by
 // learning commands. The seed state is used only when PostgreSQL has no state.
@@ -17,7 +39,7 @@ func (s *Store) InitWechatLearning(ctx context.Context, session string, seed []b
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var raw []byte
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.learningTransaction(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "INSERT INTO agent.wechat_state(session_id,data) VALUES($1,$2) ON CONFLICT DO NOTHING", session, seed); err != nil {
 			return err
 		}
@@ -37,13 +59,16 @@ func (s *Store) InitWechatLearning(ctx context.Context, session string, seed []b
 		}
 		return appendLearningEvents(ctx, tx, session, "snapshot", baseline)
 	})
-	return raw, err
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 // ApplyWechatLearning commits the message receipt, events, and current state
 // with its queued reply. The callback may only compute changes to that state.
-func (s *Store) ApplyWechatLearning(ctx context.Context, session, key string, apply func([]byte) ([]byte, []learning.Event, error)) ([]byte, error) {
-	return s.applyWechatMessage(ctx, session, key, true, func(ctx context.Context, tx pgx.Tx, raw []byte) ([]byte, error) {
+func (s *Store) ApplyWechatLearning(ctx context.Context, session, key string, received time.Time, apply func([]byte) ([]byte, []learning.Event, error)) ([]byte, error) {
+	return s.applyWechatMessage(ctx, session, key, &received, func(ctx context.Context, tx pgx.Tx, raw []byte) ([]byte, error) {
 		next, events, err := apply(raw)
 		if err != nil {
 			return nil, err
@@ -57,11 +82,11 @@ func (s *Store) ApplyWechatLearning(ctx context.Context, session, key string, ap
 
 // The receipt and pending reply share the transaction with all changes made
 // by the callback. Redelivery returns the saved state without rerunning it.
-func (s *Store) applyWechatMessage(ctx context.Context, session, key string, learningReceipt bool, apply func(context.Context, pgx.Tx, []byte) ([]byte, error)) ([]byte, error) {
+func (s *Store) applyWechatMessage(ctx context.Context, session, key string, learningReceived *time.Time, apply func(context.Context, pgx.Tx, []byte) ([]byte, error)) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var raw []byte
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.learningTransaction(ctx, func(tx pgx.Tx) error {
 		var err error
 		raw, err = lockWechatState(ctx, tx, session)
 		if err != nil {
@@ -69,17 +94,17 @@ func (s *Store) applyWechatMessage(ctx context.Context, session, key string, lea
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO agent.learning_receipts(session_id,message_key,learning_project)
 			VALUES($1,$2,CASE WHEN $3 THEN coalesce($4::jsonb->>'Project','') ELSE NULL END)
-			ON CONFLICT DO NOTHING`, session, key, learningReceipt, raw)
+			ON CONFLICT DO NOTHING`, session, key, learningReceived != nil, raw)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			if !learningReceipt {
+			if learningReceived == nil {
 				return nil
 			}
 			_, err = tx.Exec(ctx, `UPDATE agent.learning_receipts
-			   SET duplicate_count=duplicate_count+1,last_duplicate_at=clock_timestamp()
-			   WHERE session_id=$1 AND message_key=$2 AND learning_project IS NOT NULL`, session, key)
+			   SET duplicate_count=duplicate_count+1,last_duplicate_at=greatest(last_duplicate_at,$3::timestamptz)
+			   WHERE session_id=$1 AND message_key=$2 AND learning_project IS NOT NULL`, session, key, *learningReceived)
 			return err
 		}
 		next, err := apply(ctx, tx, raw)
@@ -92,13 +117,19 @@ func (s *Store) applyWechatMessage(ctx context.Context, session, key string, lea
 		raw = next
 		return nil
 	})
-	return raw, err
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 func lockWechatState(ctx context.Context, tx pgx.Tx, session string) ([]byte, error) {
 	var raw []byte
 	err := tx.QueryRow(ctx, "SELECT data FROM agent.wechat_state WHERE session_id=$1 FOR UPDATE", session).Scan(&raw)
-	return raw, err
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 func appendLearningEvents(ctx context.Context, tx pgx.Tx, session, key string, events []learning.Event) error {

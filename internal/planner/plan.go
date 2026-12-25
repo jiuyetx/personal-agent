@@ -42,11 +42,20 @@ type StepRef struct {
 	Plan string
 	Step int
 }
+type Practice struct {
+	Plan, Baseline, Decision string
+}
 type Run struct {
-	Topic     string            `json:",omitempty"`
-	Completed map[int]time.Time `json:",omitempty"`
-	Moved     map[int]string    `json:",omitempty"`
-	Carry     []StepRef         `json:",omitempty"`
+	ApprovalVersion string               `json:",omitempty"`
+	CoachSources    []knowledge.Revision `json:",omitempty"`
+	Topic           string               `json:",omitempty"`
+	Completed       map[int]time.Time    `json:",omitempty"`
+	ActualMinutes   map[int]int          `json:",omitempty"`
+	Moved           map[int]string       `json:",omitempty"`
+	Carry           []StepRef            `json:",omitempty"`
+	Practice        map[int]Practice     `json:",omitempty"`
+	Coach           bool                 `json:",omitempty"`
+	CoachShownAt    time.Time            `json:",omitzero"`
 	Document
 	Project    string
 	Created    time.Time

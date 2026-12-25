@@ -37,11 +37,25 @@ func ForQuiz(key, version string) (Guide, bool) {
 	if version != "1" {
 		return Guide{}, false
 	}
-	g, ok := guides[key]
+	// A retest uses a different question for the same skill. Resolve only
+	// one prefix, then require a known skill and the matching version.
+	g, ok := guides[strings.TrimPrefix(key, "retest-")]
 	return g, ok
 }
 
 var guides = map[string]Guide{
+	"go-capacity": {
+		Query: "Go 有界队列 容量 判断入队 canEnqueue used limit",
+		Principle: Facet{"入队 used < limit 达到上限拒绝", [][]string{
+			{"队列", "容量", "入队", "canenqueue"},
+			{"used < limit", "used<limit", "used >= limit", "used>=limit", "已用量小于上限", "达到上限拒绝"},
+		}},
+		Counterexample: Facet{"队列已满 使用 <= 仍放行 越界", [][]string{
+			{"队列", "容量", "入队", "canenqueue"},
+			{"已满", "恰好满", "刚好满", "相等", "等于上限", "达到上限"},
+			{"<=", "used > limit", "used>limit", "误放行", "仍允许", "仍放行"},
+		}},
+	},
 	"go-cancel": {
 		Query:          "Go goroutine channel 发送如何监听取消请求",
 		Principle:      Facet{"select ctx.Done 取消信号", [][]string{{"select"}, {"ctx.done", "取消信号"}}},
@@ -83,6 +97,10 @@ type Result struct {
 	Sources   []Source
 	Revisions []knowledge.Revision
 	Retried   bool
+	// Only retained on a second pass so callers can account for each
+	// lookup separately without retaining the query or any note text.
+	FirstDuration time.Duration
+	FirstEvidence []string
 }
 
 type Engine struct {
@@ -91,11 +109,18 @@ type Engine struct {
 }
 
 func (e Engine) Run(ctx context.Context, project string, at time.Time, g Guide, mode Mode) (Result, error) {
+	start := time.Now()
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	snap, err := e.Index.ReviewSnapshot(project, at)
 	if err != nil {
 		return Result{}, err
 	}
 	search := func(query string, limit int) ([]knowledge.Hit, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		sub, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		hits, err := snap.Search(sub, e.Scorer, query, limit)
@@ -115,6 +140,10 @@ func (e Engine) Run(ctx context.Context, project string, at time.Time, g Guide, 
 	sources, missing := selectSources(hits, g, mode != Baseline)
 	var result Result
 	if mode == Agentic && missing != 0 {
+		result.FirstDuration = time.Since(start)
+		for _, source := range sources {
+			result.FirstEvidence = append(result.FirstEvidence, source.Hit.ID)
+		}
 		query := g.Counterexample.Query
 		if missing == 1 {
 			query = g.Principle.Query

@@ -1,0 +1,128 @@
+{
+  "suite": "w13-v1",
+  "scope": "synthetic authenticated WeChat handlers and disposable PostgreSQL; no live messaging or LLM",
+  "scenario_sha256": "0a80747c51cf0fc0453d04793680daa5f67238baf151d1dcef04b02d98f11106",
+  "answer_sha256": "99a1a5280f6d7af3a37bdf3a179f4a39ebaab039ad125b6179052b066772e688",
+  "before": {
+    "取数": {
+      "passed": 1,
+      "total": 10
+    },
+    "追问与边界": {
+      "passed": 6,
+      "total": 10
+    }
+  },
+  "after": {
+    "取数": {
+      "passed": 10,
+      "total": 10
+    },
+    "追问与边界": {
+      "passed": 10,
+      "total": 10
+    }
+  },
+  "cases": [
+    {
+      "id": "N01",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "N02",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "N03",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "N04",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "N05",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "N06",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "N07",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "N08",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "N09",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "N10",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "B01",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "B02",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "B03",
+      "before": false,
+      "after": true
+    },
+    {
+      "id": "B04",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "B05",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "B06",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "B07",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "B08",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "B09",
+      "before": true,
+      "after": true
+    },
+    {
+      "id": "B10",
+      "before": false,
+      "after": true
+    }
+  ]
+}

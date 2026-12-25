@@ -102,6 +102,9 @@ func (b *bot) dailyReport(now time.Time, evening bool) string {
 		fmt.Fprintf(&out, "截至今天待完成 %d 项\n", len(open))
 	}
 	fmt.Fprintln(&out, b.recommend(now))
+	if review := b.retestReminder(now); review != "" {
+		fmt.Fprintln(&out, review)
+	}
 	if evening && b.Digest.Audit != "" && b.Digest.AuditAt.In(china).Format(time.DateOnly) == day && b.Project == "" {
 		fmt.Fprintln(&out, b.Digest.Audit)
 	}

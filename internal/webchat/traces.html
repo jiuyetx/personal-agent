@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>聊天链路 · Webchat</title>
+<style>
+body{font:15px/1.6 system-ui,sans-serif;color:#172b39;background:#f4f7f9;max-width:960px;margin:4vh auto;padding:0 16px}
+header,summary,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between}h1{font-size:24px;margin:0}
+a{color:#03675f}input,button,details{border:1px solid #d9e1e6;border-radius:8px;background:white;padding:10px}
+button{cursor:pointer;background:#03675f;color:white}input{width:min(35ch,55vw)}
+details{margin:8px 0;padding:14px}summary{cursor:pointer}summary::before{content:"▸"}details[open] summary::before{content:"▾"}
+time,p{color:#56697a}b{color:#03675f}.bad{color:#b63523}
+.row{display:grid;grid-template-columns:9em 1fr 7em;margin-top:12px;font:14px monospace}
+.track{background:#eff2f4;border-radius:4px;height:12px}.bar{background:#158578;min-width:2px;height:100%;border-radius:4px}
+.bad .bar{background:#ce5331}strong{text-align:right}
+</style>
+<header><h1>聊天链路</h1><form><input name="id" placeholder="Trace ID" aria-label="Trace ID"><button>查询</button></form></header>
+<p><a href="/">最近 100 条</a> · UTC · 保留 7 个自然日 · 展开查看各阶段耗时</p>
+{{range .}}<details {{if eq (len $) 1}}open{{end}}>
+<summary><time>{{.Start.UTC.Format "01-02 15:04:05"}}</time>
+<code><a href="/?id={{.ID}}">{{.ID}}</a></code>
+{{if .Status}}<b {{if ge .Status 400}}class="bad"{{end}}>HTTP {{.Status}}</b>
+<strong>{{printf "%.3f" (ms .Duration)}} ms</strong>{{else}}处理中或中断{{end}}</summary>
+{{$total := .Duration}}{{range .Spans}}
+<div class="row {{if not .OK}}bad{{end}}"><span>{{.Stage}}</span>
+<div class="track" title="开始于 +{{printf "%.3f" (ms .Offset)}} ms"><div class="bar" style="margin-left:{{pct .Offset $total}}%;width:{{pct .Duration $total}}%"></div></div>
+<strong>{{printf "%.3f" (ms .Duration)}} ms</strong></div>{{end}}</details>
+{{else}}<p>未找到链路。</p>{{end}}
+</html>

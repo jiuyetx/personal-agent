@@ -1,0 +1,235 @@
+PERF search -3 0.209 true true
+PERF search -2 0.100 true true
+PERF search -1 0.060 true true
+PERF search 0 0.056 true true
+PERF search 1 0.058 true true
+PERF search 2 0.039 true true
+PERF search 3 0.051 true true
+PERF search 4 0.052 true true
+PERF search 5 0.055 true true
+PERF search 6 0.037 true true
+PERF search 7 0.041 true true
+PERF search 8 0.044 true true
+PERF search 9 0.251 true true
+PERF search 10 0.162 true true
+PERF search 11 0.044 true true
+PERF search 12 0.046 true true
+PERF search 13 0.225 true true
+PERF search 14 0.733 true true
+PERF search 15 0.099 true true
+PERF search 16 0.055 true true
+PERF search 17 0.064 true true
+PERF search 18 0.064 true true
+PERF search 19 0.118 true true
+PERF search 20 0.072 true true
+PERF search 21 0.105 true true
+PERF search 22 0.088 true true
+PERF search 23 0.057 true true
+PERF search 24 0.062 true true
+PERF search 25 0.057 true true
+PERF search 26 0.056 true true
+PERF search 27 0.064 true true
+PERF search 28 0.070 true true
+PERF search 29 0.045 true true
+PERF_WALL search 4.819
+PERF_QUEUE chat -3 0 1
+PERF chat -3 10661.680 true true
+PERF_QUEUE chat -2 0 1
+PERF chat -2 173.713 true true
+PERF_QUEUE chat -1 0 1
+PERF chat -1 145.792 true true
+PERF_QUEUE chat 0 0 1
+PERF chat 0 164.972 true true
+PERF_QUEUE chat 1 0 1
+PERF chat 1 140.236 true true
+PERF_QUEUE chat 2 0 1
+PERF chat 2 171.586 true true
+PERF_QUEUE chat 3 0 1
+PERF chat 3 150.506 true true
+PERF_QUEUE chat 4 0 1
+PERF chat 4 144.071 true true
+PERF_QUEUE chat 5 0 1
+PERF chat 5 168.458 true true
+PERF_QUEUE chat 6 0 1
+PERF chat 6 139.648 true true
+PERF_QUEUE chat 7 0 1
+PERF chat 7 784.199 true true
+PERF_QUEUE chat 8 0 1
+PERF chat 8 173.417 true true
+PERF_QUEUE chat 9 0 1
+PERF chat 9 169.030 true true
+PERF_QUEUE chat 10 0 1
+PERF chat 10 164.479 true true
+PERF_QUEUE chat 11 0 1
+PERF chat 11 500.285 true true
+PERF_QUEUE chat 12 0 1
+PERF chat 12 200.773 true true
+PERF_QUEUE chat 13 0 1
+PERF chat 13 498.692 true true
+PERF_QUEUE chat 14 0 1
+PERF chat 14 204.837 true true
+PERF_QUEUE chat 15 0 1
+PERF chat 15 147.301 true true
+PERF_QUEUE chat 16 0 1
+PERF chat 16 170.737 true true
+PERF_QUEUE chat 17 0 1
+PERF chat 17 161.274 true true
+PERF_QUEUE chat 18 0 1
+PERF chat 18 158.923 true true
+PERF_QUEUE chat 19 0 1
+PERF chat 19 528.669 true true
+PERF_QUEUE chat 20 0 1
+PERF chat 20 504.755 true true
+PERF_QUEUE chat 21 0 1
+PERF chat 21 164.967 true true
+PERF_QUEUE chat 22 0 1
+PERF chat 22 165.720 true true
+PERF_QUEUE chat 23 0 1
+PERF chat 23 161.748 true true
+PERF_QUEUE chat 24 0 1
+PERF chat 24 163.589 true true
+PERF_QUEUE chat 25 0 1
+PERF chat 25 166.712 true true
+PERF_QUEUE chat 26 0 1
+PERF chat 26 165.590 true true
+PERF_QUEUE chat 27 0 1
+PERF chat 27 167.997 true true
+PERF_QUEUE chat 28 0 1
+PERF chat 28 178.336 true true
+PERF_QUEUE chat 29 0 1
+PERF chat 29 773.354 true true
+PERF_WALL chat 7559.151
+PERF_QUEUE rag -3 0 2
+PERF rag -3 3491.175 true true
+PERF_QUEUE rag -2 0 2
+PERF rag -2 891.302 true true
+PERF_QUEUE rag -1 0 2
+PERF rag -1 853.280 true true
+PERF_QUEUE rag 0 0 2
+PERF rag 0 814.369 true true
+PERF_QUEUE rag 1 0 2
+PERF rag 1 829.049 true true
+PERF_QUEUE rag 2 0 2
+PERF rag 2 1185.646 true true
+PERF_QUEUE rag 3 0 2
+PERF rag 3 809.435 true true
+PERF_QUEUE rag 4 0 2
+PERF rag 4 854.408 true true
+PERF_QUEUE rag 5 0 2
+PERF rag 5 1189.018 true true
+PERF_QUEUE rag 6 0 2
+PERF rag 6 856.820 true true
+PERF_QUEUE rag 7 0 2
+PERF rag 7 1149.237 true true
+PERF_QUEUE rag 8 0 2
+PERF rag 8 2079.554 true true
+PERF_QUEUE rag 9 0 2
+PERF rag 9 846.352 true true
+PERF_QUEUE rag 10 0 2
+PERF rag 10 852.367 true true
+PERF_QUEUE rag 11 0 2
+PERF rag 11 1171.788 true true
+PERF_QUEUE rag 12 0 2
+PERF rag 12 1120.784 true true
+PERF_QUEUE rag 13 0 2
+PERF rag 13 1163.763 true true
+PERF_QUEUE rag 14 0 2
+PERF rag 14 1201.206 true true
+PERF_QUEUE rag 15 0 2
+PERF rag 15 896.336 true true
+PERF_QUEUE rag 16 0 2
+PERF rag 16 914.829 true true
+PERF_QUEUE rag 17 0 2
+PERF rag 17 1226.801 true true
+PERF_QUEUE rag 18 0 2
+PERF rag 18 934.383 true true
+PERF_QUEUE rag 19 0 2
+PERF rag 19 1261.861 true true
+PERF_QUEUE rag 20 0 2
+PERF rag 20 847.176 true true
+PERF_QUEUE rag 21 0 2
+PERF rag 21 1167.799 true true
+PERF_QUEUE rag 22 0 2
+PERF rag 22 1170.692 true true
+PERF_QUEUE rag 23 0 2
+PERF rag 23 1651.706 true true
+PERF_QUEUE rag 24 0 2
+PERF rag 24 1353.594 true true
+PERF_QUEUE rag 25 0 2
+PERF rag 25 1118.716 true true
+PERF_QUEUE rag 26 0 2
+PERF rag 26 1858.795 true true
+PERF_QUEUE rag 27 0 2
+PERF rag 27 861.428 true true
+PERF_QUEUE rag 28 0 2
+PERF rag 28 4250.861 true true
+PERF_QUEUE rag 29 0 2
+PERF rag 29 1332.802 true true
+PERF_WALL rag 36977.568
+PERF_QUEUE rag_c2 -3 0 2
+PERF rag_c2 -3 910.648 true true
+PERF_QUEUE rag_c2 -2 0 2
+PERF rag_c2 -2 1787.721 true true
+PERF_QUEUE rag_c2 -1 0 2
+PERF rag_c2 -1 861.051 true true
+PERF_QUEUE rag_c2 1 0 2
+PERF rag_c2 1 1368.028 true true
+PERF_QUEUE rag_c2 0 240 2
+PERF rag_c2 0 1892.778 true true
+PERF_QUEUE rag_c2 3 19 2
+PERF rag_c2 3 1330.811 true true
+PERF_QUEUE rag_c2 2 226 2
+PERF rag_c2 2 1712.506 true true
+PERF_QUEUE rag_c2 5 430 2
+PERF rag_c2 5 1608.371 true true
+PERF_QUEUE rag_c2 4 187 2
+PERF rag_c2 4 1412.907 true true
+PERF_QUEUE rag_c2 7 109 2
+PERF rag_c2 7 1021.850 true true
+PERF_QUEUE rag_c2 6 309 2
+PERF rag_c2 6 1207.265 true true
+PERF_QUEUE rag_c2 9 321 2
+PERF rag_c2 9 1199.921 true true
+PERF_QUEUE rag_c2 8 205 2
+PERF rag_c2 8 1493.134 true true
+PERF_QUEUE rag_c2 11 342 2
+PERF rag_c2 11 1493.363 true true
+PERF_QUEUE rag_c2 10 282 2
+PERF rag_c2 10 1275.146 true true
+PERF_QUEUE rag_c2 13 0 2
+PERF rag_c2 13 1254.570 true true
+PERF_QUEUE rag_c2 12 0 2
+PERF rag_c2 12 1574.563 true true
+PERF_QUEUE rag_c2 15 524 2
+PERF rag_c2 15 1561.941 true true
+PERF_QUEUE rag_c2 14 181 2
+PERF rag_c2 14 1356.669 true true
+PERF_QUEUE rag_c2 17 508 2
+PERF rag_c2 17 1389.131 true true
+PERF_QUEUE rag_c2 16 342 2
+PERF rag_c2 16 1248.609 true true
+PERF_QUEUE rag_c2 19 401 2
+PERF rag_c2 19 1663.951 true true
+PERF_QUEUE rag_c2 18 112 2
+PERF rag_c2 18 997.770 true true
+PERF_QUEUE rag_c2 21 260 2
+PERF rag_c2 21 1612.531 true true
+PERF_QUEUE rag_c2 20 332 2
+PERF rag_c2 20 1651.703 true true
+PERF_QUEUE rag_c2 22 225 2
+PERF rag_c2 22 1136.974 true true
+PERF_QUEUE rag_c2 23 523 2
+PERF rag_c2 23 1762.880 true true
+PERF_QUEUE rag_c2 24 297 2
+PERF rag_c2 24 1167.996 true true
+PERF_QUEUE rag_c2 25 272 2
+PERF rag_c2 25 1161.105 true true
+PERF_QUEUE rag_c2 26 311 2
+PERF rag_c2 26 1197.154 true true
+PERF_QUEUE rag_c2 27 287 2
+PERF rag_c2 27 1181.865 true true
+PERF_QUEUE rag_c2 29 120 2
+PERF rag_c2 29 1033.633 true true
+PERF_QUEUE rag_c2 28 280 2
+PERF rag_c2 28 1774.489 true true
+PERF_WALL rag_c2 21103.311

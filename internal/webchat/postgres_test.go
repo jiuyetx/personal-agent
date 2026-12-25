@@ -1,0 +1,191 @@
+package webchat
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// deploy/check-webchat.sh owns this throwaway PostgreSQL cluster.
+func TestIsolatedPostgres(t *testing.T) {
+	dir := os.Getenv("WEBCHAT_TEST_SOCKET")
+	if dir == "" {
+		t.Skip("run deploy/check-webchat.sh to provision a disposable cluster")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	dsn := "host=" + dir + " port=55179 sslmode=disable "
+	admin, err := pgx.Connect(ctx, dsn+"user=postgres dbname=postgres")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	if _, err = admin.Exec(ctx, "CREATE ROLE pa_webchat LOGIN"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = admin.Exec(ctx, "CREATE DATABASE pa_webchat_test"); err != nil {
+		t.Fatal(err)
+	}
+	adminDB, err := pgx.Connect(ctx, dsn+"user=postgres dbname=pa_webchat_test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adminDB.Close(ctx)
+	ddl, err := os.ReadFile("../../deploy/webchat/schema.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = adminDB.Exec(ctx, string(ddl)); err != nil {
+		t.Fatal(err)
+	}
+	key := make([]byte, 32)
+	rand.Read(key)
+	if _, err = openStore(ctx, dsn+"user=postgres dbname=pa_webchat_test", key); err == nil {
+		t.Fatal("accepted privileged role")
+	}
+	runtimeDSN := dsn + "user=pa_webchat dbname=pa_webchat_test pool_max_conns=1"
+	cfg := Config{Origin: testOrigin, ClientID: "synthetic", ClientSecret: "synthetic", DatabaseURL: runtimeDSN, Key: key,
+		Model: "test", OllamaURL: "http://127.0.0.1:11434", TraceDir: t.TempDir() + "/journal"}
+	handler, closeDB, err := Open(ctx, cfg)
+	if err != nil {
+		t.Fatal("startup", err)
+	}
+	res := request(handler, "POST", "/v1/chat", `{"message":"not authenticated"}`, "")
+	closeDB()
+	if res.Code != 401 || !validID.MatchString(res.Header().Get("X-Trace-Id")) {
+		t.Fatal("server wiring")
+	}
+	if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat.turns DISABLE ROW LEVEL SECURITY"); err != nil {
+		t.Fatal(err)
+	}
+	if _, closeUnsafe, err := Open(ctx, cfg); err == nil {
+		closeUnsafe()
+		t.Fatal("accepted database without RLS")
+	}
+	if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat.turns ENABLE ROW LEVEL SECURITY"); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := openStore(ctx, runtimeDSN, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.db.Close()
+	id := randomID()
+	for _, owner := range []int64{1001, 1002} {
+		if err := db.appendTurn(ctx, owner, id, turn{1, fmt.Sprint(owner), "private-answer"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.scoped(ctx, owner, func(tx pgx.Tx) error {
+			// Intentionally no application filter: the policy itself must isolate.
+			var count int
+			var payload []byte
+			if err := tx.QueryRow(ctx, "SELECT count(*) OVER (), payload FROM webchat.turns").Scan(&count, &payload); err != nil {
+				return err
+			}
+			if count != 1 || bytes.Contains(payload, []byte("private-answer")) {
+				return errors.New("unexpected rows or unencrypted content")
+			}
+			if _, err := db.aead.Open(nil, nil, payload, binding(owner+1, id, 1)); err == nil {
+				return errors.New("cross-owner ciphertext accepted")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.scoped(ctx, 1001, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, "INSERT INTO webchat.turns VALUES(1002,$1,2,'abc')", id)
+		return err
+	}); err == nil || !strings.Contains(err.Error(), "42501") {
+		t.Fatalf("expected RLS denial, got %v", err)
+	}
+	var visible int
+	if err := db.db.QueryRow(ctx, "SELECT count(*) FROM webchat.conversations").Scan(&visible); err != nil || visible != 0 {
+		t.Fatalf("scope leaked from pool: %d %v", visible, err)
+	}
+	if err := db.appendTurn(ctx, 1001, id, turn{2, "new", "reply"}); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(db.appendTurn(ctx, 1001, id, turn{2, "stale", "answer"}), errConflict) {
+		t.Fatal("stale write")
+	}
+	for _, owner := range []int64{1001, 1002} {
+		list, err := db.list(ctx, owner)
+		if err != nil || len(list) != 1 || list[0].Title != fmt.Sprint(owner) {
+			t.Fatal("title changed or crossed users", err)
+		}
+	}
+	if err := db.remove(ctx, 1001, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.history(ctx, 1001, id, 0); !errors.Is(err, errMissing) {
+		t.Fatal("deleted data visible")
+	}
+	if history, err := db.history(ctx, 1002, id, 0); err != nil || len(history) != 1 || history[0].Question != "1002" {
+		t.Fatal("tenant B not preserved", err)
+	}
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"message":{"role":"assistant","content":"synthetic"},"done":true}`)
+	}))
+	defer model.Close()
+	s := testServer(t, db, model.URL)
+	api := s.routes()
+	a, b := signIn(s, 2001), signIn(s, 2002)
+	first := request(api, "POST", "/v1/chat", `{"message":"A-private"}`, a)
+	var response struct {
+		ID string `json:"conversation_id"`
+	}
+	if first.Code != 200 || json.Unmarshal(first.Body.Bytes(), &response) != nil || !validID.MatchString(response.ID) {
+		t.Fatal(first.Code, first.Body)
+	}
+	path := "/v1/conversations/" + response.ID
+	more := `{"message":"second","conversation_id":"` + response.ID + `"}`
+	for _, op := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{"GET", path, "", 404}, {"DELETE", path, "", 404}, {"POST", "/v1/chat", more, 404}, {"GET", "/v1/conversations", "", 200},
+	} {
+		res := request(api, op.method, op.path, op.body, b)
+		if res.Code != op.want || strings.Contains(res.Body.String(), response.ID) || strings.Contains(res.Body.String(), "A-private") {
+			t.Fatal("cross-user access", op, res.Body)
+		}
+	}
+	if res := request(api, "POST", "/v1/chat", more, a); res.Code != 200 {
+		t.Fatal(res.Body)
+	}
+	resList := request(api, "GET", "/v1/conversations", "", a)
+	if resList.Code != 200 || !strings.Contains(resList.Body.String(), `"title":"A-private"`) || strings.Contains(resList.Body.String(), "synthetic") || strings.Contains(resList.Body.String(), "second") {
+		t.Fatal("unexpected list preview")
+	}
+	if res := request(api, "GET", path+"?before=2", "", a); res.Code != 200 || !strings.Contains(res.Body.String(), "A-private") || strings.Contains(res.Body.String(), "second") {
+		t.Fatal("bad pagination", res.Body)
+	}
+	if res := request(api, "DELETE", path, "", a); res.Code != 204 {
+		t.Fatal(res.Code)
+	}
+	if os.Getenv("WEBCHAT_TEST_QWEN") == "1" {
+		s.model = ollama{client(90 * time.Second), "qwen3.6:35b", "http://127.0.0.1:11434"}
+		res := request(api, "POST", "/v1/chat", `{"message":"Reply only with the number 7."}`, b)
+		if res.Code != 200 || !strings.Contains(res.Body.String(), `"answer":"7`) {
+			t.Fatal("synthetic local inference failed", res.Code)
+		}
+		traces, err := recent(s.journal.dir, res.Header().Get("X-Trace-Id"))
+		if err != nil || len(traces) != 1 || len(traces[0].Spans) != 6 {
+			t.Fatal("missing local inference trace", err)
+		}
+		t.Logf("local Qwen + PostgreSQL: %d stages, %d ms total", len(traces[0].Spans), traces[0].Duration/1000)
+	}
+}

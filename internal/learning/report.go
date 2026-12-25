@@ -12,6 +12,8 @@ type Report struct {
 	ObservedSteps                              int
 	Due, OnTime                                int
 	Completed, Late                            int
+	PlannedMinutes, PlannedCount               int
+	ActualMinutes, TimedCount                  int
 	Carried, Carries                           int
 	ImportedDue, ImportedDone, ImportedUndated int
 }
@@ -28,16 +30,14 @@ func WeeklyReport(events []Event, scope Scope, week, asOf time.Time) (Report, er
 
 // ReportFromStates projects a reconciled event replay without replaying again.
 func ReportFromStates(states map[StepRef]StepState, scope Scope, week, asOf time.Time) Report {
-	year, month, day := week.In(beijing).Date()
-	date := time.Date(year, month, day, 0, 0, 0, 0, beijing)
-	start := date.AddDate(0, 0, -(int(date.Weekday())+6)%7)
+	start := WeekStart(week)
 	r := Report{Scope: scope, Start: start, End: start.AddDate(0, 0, 7), AsOf: asOf.In(beijing), ObservedSteps: len(states)}
 	for _, s := range states {
 		if s.Imported && s.OriginalDeadline.IsZero() {
 			r.ImportedUndated++
 			continue
 		}
-		if !s.OriginalDeadline.After(r.Start) || s.OriginalDeadline.After(r.End) || s.OriginalDeadline.After(r.AsOf) {
+		if !s.DueIn(r.Start, r.End, r.AsOf) {
 			continue
 		}
 		if s.Imported {
@@ -48,11 +48,19 @@ func ReportFromStates(states map[StepRef]StepState, scope Scope, week, asOf time
 			continue
 		}
 		r.Due++
+		if s.PlannedMinutes > 0 {
+			r.PlannedMinutes += s.PlannedMinutes
+			r.PlannedCount++
+		}
 		if s.OnTime {
 			r.OnTime++
 		}
 		if !s.CompletedAt.IsZero() {
 			r.Completed++
+			if s.ActualMinutes > 0 {
+				r.ActualMinutes += s.ActualMinutes
+				r.TimedCount++
+			}
 			if !s.CompletedAt.Before(s.OriginalDeadline) {
 				r.Late++
 			}
@@ -63,6 +71,17 @@ func ReportFromStates(states map[StepRef]StepState, scope Scope, week, asOf time
 		}
 	}
 	return r
+}
+
+func WeekStart(at time.Time) time.Time {
+	year, month, day := at.In(beijing).Date()
+	date := time.Date(year, month, day, 0, 0, 0, 0, beijing)
+	return date.AddDate(0, 0, -(int(date.Weekday())+6)%7)
+}
+
+// DueIn uses the original due day. Its deadline is the following midnight.
+func (s StepState) DueIn(start, end, asOf time.Time) bool {
+	return s.OriginalDeadline.After(start) && !s.OriginalDeadline.After(end) && !s.OriginalDeadline.After(asOf)
 }
 
 func (r Report) String() string {
@@ -83,6 +102,9 @@ func (r Report) String() string {
 		fmt.Fprintf(&out, "已到期 %d 项\n原截止前完成 %d/%d（%.1f%%）\n截至观察时已完成 %d/%d（%.1f%%），其中逾期补完 %d 项\n曾顺延 %d/%d（%.1f%%），共顺延 %d 次\n",
 			r.Due, r.OnTime, r.Due, rate(r.OnTime), r.Completed, r.Due, rate(r.Completed), r.Late,
 			r.Carried, r.Due, rate(r.Carried), r.Carries)
+		fmt.Fprintf(&out, "计划用时%s，实际用时%s。\n",
+			minutesSummary(r.PlannedMinutes, r.PlannedCount, r.Due),
+			minutesSummary(r.ActualMinutes, r.TimedCount, r.Completed))
 	}
 	if r.ImportedDue > 0 {
 		fmt.Fprintf(&out, "旧计划快照 · 该周到期 %d 项，截至观察时已完成 %d 项。历史事件不全，单列统计。\n", r.ImportedDue, r.ImportedDone)
@@ -91,10 +113,20 @@ func (r Report) String() string {
 		fmt.Fprintf(&out, "还有 %d 项旧任务的首次到期日未知，无法归入周报。\n", r.ImportedUndated)
 	}
 	if !r.CapturedAt.IsZero() {
-		fmt.Fprintf(&out, "微信事件采集起点 %s（北京时间）。采集前的历史与实际学习用时可能未知。\n",
+		fmt.Fprintf(&out, "微信事件采集起点 %s（北京时间）。采集前的历史可能不完整。\n",
 			r.CapturedAt.In(beijing).Format(time.DateTime))
 	} else {
-		fmt.Fprintln(&out, "统计范围仅覆盖输入事件。缺失的历史和实际学习用时未知。")
+		fmt.Fprintln(&out, "统计范围仅覆盖输入事件。")
 	}
 	return out.String()
+}
+
+func minutesSummary(minutes, known, total int) string {
+	if known == 0 {
+		return "未知"
+	}
+	if known < total {
+		return fmt.Sprintf("已记录 %d 分钟（%d/%d 项，其余未知）", minutes, known, total)
+	}
+	return fmt.Sprintf(" %d 分钟（%d 项）", minutes, known)
 }

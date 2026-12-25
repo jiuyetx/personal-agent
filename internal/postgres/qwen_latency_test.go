@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,13 +51,22 @@ func TestQwenLatency(t *testing.T) {
 		t.Run(item.name, func(t *testing.T) {
 			runOne := func(i int) {
 				var out strings.Builder
+				var queueMS, admissions atomic.Int64
+				bridge := model
+				bridge.ObserveQueue = func(wait time.Duration) {
+					queueMS.Add(wait.Milliseconds())
+					admissions.Add(1)
+				}
 				app := cli.App{
 					Index: knowledge.Index{File: "sample.ndjson"}, Out: &out, Limit: 5,
-					Session: chat.Session{ID: fmt.Sprintf("latency-%s-%d", item.name, i), Model: model, Store: db},
+					Session: chat.Session{ID: fmt.Sprintf("latency-%s-%d", item.name, i), Model: bridge, Store: db},
 				}
 				start := time.Now()
 				err := app.Execute(ctx, item.line)
 				ms := float64(time.Since(start)) / float64(time.Millisecond)
+				if n := admissions.Load(); n > 0 {
+					t.Logf("PERF_QUEUE %s %d %d %d", item.name, i, queueMS.Load(), n)
+				}
 				t.Logf("PERF %s %d %.3f %t %t", item.name, i, ms, err == nil, err == nil && item.valid(out.String()))
 			}
 			for i := -warmup; i < 0; i++ {

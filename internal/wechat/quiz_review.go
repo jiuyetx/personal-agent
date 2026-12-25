@@ -8,11 +8,16 @@ import (
 
 	"personal-agent/internal/knowledge"
 	"personal-agent/internal/learning"
+	"personal-agent/internal/orchestrator"
 	"personal-agent/internal/quiz"
 	"personal-agent/internal/reviewrag"
 )
 
 type reviewCitationGuard struct {
+	ObservedAt time.Time                `json:"-"`
+	Recommend  bool                     `json:"-"`
+	CoachEpoch *uint64                  `json:",omitempty"`
+	Steps      []orchestrator.TraceStep `json:"-"`
 	Project    string
 	Evaluation bool `json:",omitempty"`
 	Sources    []knowledge.Revision
@@ -69,11 +74,16 @@ func (b *bot) explainQuiz(ctx context.Context, line string, at time.Time) (strin
 const staleReview = "复习资料已变更或不再可用。请在原项目重新查询。"
 
 func (b *bot) queueReview(reply, token string, guard *reviewCitationGuard, at time.Time) {
+	d := delivery{Text: reply, Review: guard}
+	b.checkReview(&d, at)
+	b.queueGuarded(d.Text, token, d.Review)
+}
+
+func (b *bot) queueGuarded(reply, token string, guard *reviewCitationGuard) {
 	start := len(b.Pending)
 	b.queue(reply, token)
 	for i := start; i < len(b.Pending); i++ {
 		b.Pending[i].Review = guard
-		b.checkReview(&b.Pending[i], at)
 	}
 }
 
@@ -84,6 +94,10 @@ func (b *bot) checkReview(d *delivery, at time.Time) {
 	}
 	if b.app == nil || b.Project != g.Project || len(g.Sources) > 0 && !b.app.Index.Current(g.Project, g.Sources, at) {
 		d.Text, d.Review = staleReview, nil
+		return
+	}
+	if g.CoachEpoch != nil && !b.coachEpochValid(g.Project, *g.CoachEpoch) {
+		d.Text, d.Review = coachDisabled, nil
 		return
 	}
 	if g.Evaluation && !b.evaluationReady(context.Background(), g.Project, at) {

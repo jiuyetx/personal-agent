@@ -20,7 +20,7 @@ def packet(mode, data=ELF):
 
 class ReleaseTest(unittest.TestCase):
     def test_reject_bad_input(self):
-        for stream in (packet(b"shell"), packet(b"deploy", bytes(64)),
+        for stream in (packet(b"shell"), packet(b"deploy-other"), packet(b"deploy", bytes(64)),
                        io.BytesIO(packet(b"deploy").getvalue()[:-1])):
             with tempfile.TemporaryFile() as out, self.assertRaises(ValueError):
                 receiver.receive(stream, out)
@@ -28,11 +28,15 @@ class ReleaseTest(unittest.TestCase):
     def simulate(self, mode, failed=False):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            agent, backup = root / "agent", root / "agent.previous"
+            web = mode.endswith(b"-webchat")
+            agent = root / ("webchat" if web else "agent")
+            backup = agent.with_suffix(".previous")
+            identity = ["pa_webchat", "simple", ""] if web else ["personal-agent", "notify", ""]
             agent.write_bytes(b"old")
             restart = Mock(side_effect=[RuntimeError(), None] if failed else [None])
-            with (patch.multiple(receiver, ROOT=root, EXE=agent, BACKUP=backup,
-                                 restart=restart, systemctl=Mock(side_effect=["personal-agent", "notify", ""])),
+            with (patch.multiple(receiver, ROOT=root, EXE=root / "agent", BACKUP=root / "agent.previous",
+                                 WEBCHAT=root / "webchat", restart_webchat=restart if web else Mock(),
+                                 restart=Mock() if web else restart, systemctl=Mock(side_effect=identity)),
                   patch.object(receiver.sys, "stdin", Mock(buffer=packet(mode))),
                   patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
                 ops.umask = Mock()
@@ -43,7 +47,7 @@ class ReleaseTest(unittest.TestCase):
                     self.assertEqual(agent.read_bytes(), b"old")
                 else:
                     receiver.release()
-                    if mode == b"verify":
+                    if mode.startswith(b"verify"):
                         restart.assert_not_called()
                         self.assertEqual(agent.read_bytes(), b"old")
                         self.assertFalse(backup.exists())
@@ -51,6 +55,19 @@ class ReleaseTest(unittest.TestCase):
                         restart.assert_called_once()
                         self.assertEqual(agent.read_bytes(), ELF)
                         self.assertEqual(backup.read_bytes(), b"old")
+
+    def test_chat(self):
+        self.simulate(b"verify-webchat")
+        self.simulate(b"deploy-webchat")
+        self.simulate(b"deploy-webchat", True)
+
+    def test_chat_health(self):
+        with patch.object(receiver, "systemctl", side_effect=["", "same", "", "same"]), \
+             patch.object(receiver.time, "sleep"), patch.object(receiver.http.client, "HTTPConnection") as http:
+            http.return_value.getresponse.return_value.status = 401
+            receiver.restart_webchat()
+            http.return_value.request.assert_called_once_with("GET", "/v1/session")
+            http.return_value.close.assert_called_once()
 
     def test_verify(self):
         self.simulate(b"verify")

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,7 +17,8 @@ func (s *Store) LearningMetrics(ctx context.Context, scope learning.Scope, q ana
 	}
 	var counts analytics.Counts
 	err = s.readLearning(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx, stmt, args...).Scan(&counts.Due, &counts.Completed, &counts.OnTime, &counts.Late, &counts.Carried, &counts.Carries)
+		return tx.QueryRow(ctx, stmt, args...).Scan(&counts.Due, &counts.Completed, &counts.OnTime, &counts.Late, &counts.Carried, &counts.Carries,
+			&counts.PlannedMinutes, &counts.PlannedCount, &counts.ActualMinutes, &counts.TimedCount)
 	})
 	return counts, err
 }
@@ -35,7 +37,8 @@ func (s *Store) LearningTable(ctx context.Context, scope learning.Scope, q analy
 		defer rows.Close()
 		for rows.Next() {
 			var r analytics.Row
-			if err := rows.Scan(&r.Label, &r.Due, &r.Completed, &r.OnTime, &r.Late, &r.Carried, &r.Carries); err != nil {
+			if err := rows.Scan(&r.Label, &r.Due, &r.Completed, &r.OnTime, &r.Late, &r.Carried, &r.Carries,
+				&r.PlannedMinutes, &r.PlannedCount, &r.ActualMinutes, &r.TimedCount); err != nil {
 				return err
 			}
 			table.Rows = append(table.Rows, r)
@@ -58,4 +61,33 @@ func (s *Store) readLearning(ctx context.Context, read func(context.Context, pgx
 		}
 		return read(ctx, tx)
 	})
+}
+
+// LearningWeekMetrics reads the optional independent SQL projection used to
+// reconcile weekly totals. The online report still supports pre-013 installs.
+func (s *Store) LearningWeekMetrics(ctx context.Context, scope learning.Scope, week, asOf time.Time) (analytics.Counts, error) {
+	if scope.Owner == "" || week.IsZero() || asOf.IsZero() {
+		return analytics.Counts{}, analytics.ErrQuery
+	}
+	var counts analytics.Counts
+	err := s.readLearning(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		// true makes these settings local to the transaction, including on rollback.
+		if _, err := tx.Exec(ctx, `SELECT set_config('learning.owner',$1,true),
+			set_config('learning.project',$2,true),set_config('learning.as_of',$3,true)`,
+			scope.Owner, scope.Project, asOf.UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		err := tx.QueryRow(ctx, `SELECT due,completed,on_time,late,carried,carries,
+			       planned_minutes,planned_count,actual_minutes,timed_count
+			FROM learning.weekly_progress
+			WHERE session_id=$1 AND project=$2 AND week_start=$3::text::date`,
+			scope.Owner, scope.Project, learning.WeekStart(week).Format(time.DateOnly)).Scan(
+			&counts.Due, &counts.Completed, &counts.OnTime, &counts.Late, &counts.Carried, &counts.Carries,
+			&counts.PlannedMinutes, &counts.PlannedCount, &counts.ActualMinutes, &counts.TimedCount)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return counts, err
 }

@@ -1,0 +1,22 @@
+{
+  "N01": {"group": "取数", "replies": [{"step": 0, "contains": ["汇总 | 9 | 6"]}]},
+  "N02": {"group": "取数", "replies": [{"step": 0, "contains": ["汇总 | 2 | 1"]}]},
+  "N03": {"group": "取数", "replies": [{"step": 0, "contains": ["汇总 | 5 | 3"]}]},
+  "N04": {"group": "取数", "replies": [{"step": 0, "contains": ["汇总 | 4 | 3/4（75.0%）"]}]},
+  "N05": {"group": "取数", "replies": [{"step": 0, "contains": ["2031-06-16 | 2 | 2", "2031-06-17 | 2 | 1"]}]},
+  "N06": {"group": "取数", "replies": [{"step": 0, "contains": ["2031-06-09 | 5 | 3/5", "2031-06-16 | 4 | 3/4"]}]},
+  "N07": {"group": "取数", "replies": [{"step": 0, "contains": ["rag | 1 | 1/1（100.0%）", "java | 2 | 0/2"]}]},
+  "N08": {"group": "取数", "replies": [{"step": 0, "contains": ["2031-06-16 | 2 | 1", "2031-06-17 | 2 | 1"]}]},
+  "N09": {"group": "取数", "replies": [{"step": 0, "contains": ["000000000005/1 | 1 | 0", "000000000006/1 | 1 | 1"]}]},
+  "N10": {"group": "取数", "replies": [{"step": 0, "contains": ["2031-06-13 | 1 | 1/1", "2031-06-15 | 1 | 0/1"]}]},
+  "B01": {"group": "追问与边界", "replies": [{"step": 1, "contains": ["请明确追问条件", "难度"], "excludes": ["汇总 |", "FOREIGN_W12_ONLY"]}, {"step": 2, "contains": ["汇总 | 3 | 2/3"]}]},
+  "B02": {"group": "追问与边界", "replies": [{"step": 1, "contains": ["go | 3 | 2/3"]}, {"step": 2, "contains": ["go | 3 | 2/3", "java | 1 | 0/1"]}]},
+  "B03": {"group": "追问与边界", "replies": [{"step": 2, "contains": ["全部主题", "2031-06-16 | 2 | 2"]}, {"step": 3, "contains": ["汇总 | 4 | 3"]}]},
+  "B04": {"group": "追问与边界", "replies": [{"step": 1, "contains": ["请指定一个时间范围"], "excludes": ["汇总 |", "FOREIGN_W12_ONLY"]}, {"step": 2, "contains": ["2031-06-16 | 2 | 2/2"]}]},
+  "B05": {"group": "追问与边界", "replies": [{"step": 1, "contains": ["最多查询 31 天"], "excludes": ["汇总 |", "FOREIGN_W12_ONLY"]}, {"step": 2, "contains": ["汇总 | 2 | 2"]}]},
+  "B06": {"group": "追问与边界", "replies": [{"step": 1, "contains": ["未采集实际学习用时"]}, {"step": 2, "contains": ["汇总 | 2 | 2/2"]}]},
+  "B07": {"group": "追问与边界", "replies": [{"step": 0, "contains": ["请指定一个时间范围"], "excludes": ["汇总 |", "FOREIGN_W12_ONLY"]}]},
+  "B08": {"group": "追问与边界", "replies": [{"step": 0, "contains": ["请指定一个时间范围"], "excludes": ["汇总 |", "FOREIGN_W12_ONLY"]}]},
+  "B09": {"group": "追问与边界", "replies": [{"step": 0, "contains": ["请指定一个时间范围"], "excludes": ["汇总 |", "FOREIGN_W12_ONLY"]}]},
+  "B10": {"group": "追问与边界", "replies": [{"step": 1, "contains": ["rag | 1 | 0/1"]}, {"step": 2, "contains": ["rag | 1 | 0/1"]}]}
+}

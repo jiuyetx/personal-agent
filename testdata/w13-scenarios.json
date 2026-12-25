@@ -1,0 +1,22 @@
+[
+  {"id": "N01", "group": "取数", "steps": [{"send": "/learn ask 本月我做完了几项任务？"}]},
+  {"id": "N02", "group": "取数", "steps": [{"send": "/learn ask 昨天做完了多少项"}]},
+  {"id": "N03", "group": "取数", "steps": [{"send": "/learn ask 上星期做完了多少个学习任务"}]},
+  {"id": "N04", "group": "取数", "steps": [{"send": "/learn ask 请问近三天的完成率"}]},
+  {"id": "N05", "group": "取数", "steps": [{"send": "/learn ask 近3天做完了几项学习任务按天拆开"}]},
+  {"id": "N06", "group": "取数", "steps": [{"send": "/learn ask 本月任务完成率按周拆开"}]},
+  {"id": "N07", "group": "取数", "steps": [{"send": "/learn ask 上星期的顺延率按主题"}]},
+  {"id": "N08", "group": "取数", "steps": [{"send": "/learn ask 请问这周按时完成数，按天拆开"}]},
+  {"id": "N09", "group": "取数", "steps": [{"send": "/learn ask 2031-06-15至2031-06-17完成任务数按任务明细"}]},
+  {"id": "N10", "group": "取数", "steps": [{"send": "/learn ask 近7天完成率按日拆开"}]},
+  {"id": "B01", "group": "追问与边界", "steps": [{"send": "/learn ask 本周完成率"}, {"send": "/learn ask 按难度从高到低排序"}, {"send": "/learn ask 只看Go主题"}]},
+  {"id": "B02", "group": "追问与边界", "steps": [{"send": "/learn ask 上周顺延次数"}, {"send": "/learn ask 本周完成率按主题拆开"}, {"send": "/learn ask 换成按时完成率"}]},
+  {"id": "B03", "group": "追问与边界", "steps": [{"send": "/learn ask 本月完成率"}, {"send": "/learn ask 只看Go主题"}, {"send": "/learn ask 这周做完了几项按天"}, {"send": "/learn ask 看汇总"}]},
+  {"id": "B04", "group": "追问与边界", "steps": [{"send": "/learn ask 本周完成率"}, {"send": "/learn ask 按主题拆开后给我所有项目"}, {"send": "/learn ask 按天"}]},
+  {"id": "B05", "group": "追问与边界", "steps": [{"send": "/learn ask 上周到期任务数"}, {"send": "/learn ask 近32天完成率按主题"}, {"send": "/learn ask 只看Java主题"}]},
+  {"id": "B06", "group": "追问与边界", "steps": [{"send": "/learn ask 上周完成率"}, {"send": "/learn ask 本周学了多久按天拆开"}, {"send": "/learn ask 只看Go主题"}]},
+  {"id": "B07", "group": "追问与边界", "steps": [{"send": "/learn ask 按难度排序"}]},
+  {"id": "B08", "group": "追问与边界", "steps": [{"send": "/learn ask 这周完成率按主题按天"}]},
+  {"id": "B09", "group": "追问与边界", "steps": [{"send": "/learn ask 本周做完了多少项学习任务按主题，按周"}]},
+  {"id": "B10", "group": "追问与边界", "steps": [{"send": "/learn ask 本周完成率按主题拆开"}, {"send": "/learn ask 换成上周"}, {"send": "/learn ask 只看RAG主题"}]}
+]

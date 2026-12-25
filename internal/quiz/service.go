@@ -20,18 +20,22 @@ type Repository interface {
 	SaveAttempt(context.Context, learning.Scope, string, Attempt) error
 	SaveReview(context.Context, learning.Scope, string, Review) error
 	History(context.Context, learning.Scope, string) ([]Entry, error)
+	Decisions(context.Context, learning.Scope, []string, time.Time) (map[string]Judgment, error)
 }
 
 type Service struct {
 	Repository Repository
 	Grader     Grader
+	// OnGrade runs after a successful insert in the caller's transaction.
+	// Only the question ID, decision and original submission time are shared.
+	OnGrade func(string, Decision, time.Time)
 }
 
 var idPattern = regexp.MustCompile(`^[0-9a-f]{12}$`)
 
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
-const help = "用法 /quiz [go|java|postgres|rag]、/answer 题号 答案、/quiz review 题号、/quiz correct 题号 pass|fail 理由、/quiz history [考点]。"
+const help = "用法 /quiz [go|java|postgres|rag]、/quiz code go、/answer 题号 答案、/quiz review 题号、/quiz correct 题号 pass|fail 理由、/quiz history [考点]。"
 
 func (s Service) Execute(ctx context.Context, scope learning.Scope, line string, at time.Time) (string, error) {
 	parts := strings.Fields(line)
@@ -50,6 +54,15 @@ func (s Service) Execute(ctx context.Context, scope learning.Scope, line string,
 	}
 	cmd, tail := split(rest(line))
 	switch cmd {
+	case "code":
+		if topic, ok := NormalizeTopic(tail); !ok || topic != "go" {
+			return "用法 /quiz code go，领取 Go 条件表达式题。", nil
+		}
+		t, err := s.Issue(ctx, scope, capacityQuestion, at, at.Add(24*time.Hour))
+		if err != nil {
+			return "", err
+		}
+		return t.Display(), nil
 	case "history":
 		topic, ok := NormalizeTopic(tail)
 		if !ok {
@@ -87,6 +100,9 @@ func (s Service) Execute(ctx context.Context, scope learning.Scope, line string,
 			return "", err
 		}
 		r.Review = &review
+		if s.OnGrade != nil {
+			s.OnGrade(id, decision, r.Attempt.SubmittedAt)
+		}
 		return r.Feedback(false), nil
 	default:
 		topic, ok := NormalizeTopic(rest(line))
@@ -101,16 +117,21 @@ func (s Service) Execute(ctx context.Context, scope learning.Scope, line string,
 		if !ok {
 			return help, nil
 		}
-		var id [6]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			return "", err
-		}
-		t := Ticket{ID: hex.EncodeToString(id[:]), Topic: q.Topic, Spec: q, IssuedAt: at, ExpiresAt: at.Add(24 * time.Hour)}
-		if err := s.Repository.SaveTicket(ctx, scope, t); err != nil {
+		t, err := s.Issue(ctx, scope, q, at, at.Add(24*time.Hour))
+		if err != nil {
 			return "", err
 		}
 		return t.Display(), nil
 	}
+}
+
+func (s Service) Issue(ctx context.Context, scope learning.Scope, q Question, at, expires time.Time) (Ticket, error) {
+	var id [6]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return Ticket{}, err
+	}
+	t := Ticket{ID: hex.EncodeToString(id[:]), Topic: q.Topic, Spec: q, IssuedAt: at, ExpiresAt: expires}
+	return t, s.Repository.SaveTicket(ctx, scope, t)
 }
 
 func split(text string) (string, string) {
@@ -135,6 +156,9 @@ func (s Service) answer(ctx context.Context, scope learning.Scope, id, answer st
 	if r.Attempt != nil {
 		return "该题已提交。可发 /quiz review " + id + " 查看结果。", nil
 	}
+	if at.Before(r.IssuedAt) {
+		return "该题尚未开放，请核对领题时间。", nil
+	}
 	if !at.Before(r.ExpiresAt) {
 		return "该题已过期。请用 /quiz 领取新题。", nil
 	}
@@ -153,6 +177,9 @@ func (s Service) answer(ctx context.Context, scope learning.Scope, id, answer st
 		return "", err
 	}
 	r.Attempt = &a
+	if s.OnGrade != nil {
+		s.OnGrade(id, g.Status, at)
+	}
 	return r.Feedback(false), nil
 }
 

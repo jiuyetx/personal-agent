@@ -73,9 +73,13 @@ func (s *readers) LearningReport(_ context.Context, _ learning.Scope, _, _ time.
 	}
 	return learning.Report{Scope: s.scope}, nil
 }
-func (s *readers) SearchProject(_, _ string, _ int) ([]knowledge.Hit, error) {
+func (s *readers) SearchProjectAt(_, _ string, _ int, _ time.Time) ([]knowledge.Hit, []knowledge.Revision, error) {
 	s.calls.Add(1)
-	return s.hits, nil
+	var refs []knowledge.Revision
+	for _, h := range s.hits {
+		refs = append(refs, knowledge.Revision{ID: h.ID, Fingerprint: "test"})
+	}
+	return s.hits, refs, nil
 }
 func (s *readers) QuizSummary(_ context.Context, _ learning.Scope, _ string) (QuizSummary, error) {
 	s.calls.Add(1)

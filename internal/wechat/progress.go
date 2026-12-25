@@ -32,8 +32,19 @@ func (b *bot) progressCommand(line string, now time.Time) (string, bool) {
 		}
 		return "用法 /progress 或 /progress 计划编号", true
 	case "/done", "/undo":
-		if len(args) != 3 {
-			return "用法 " + args[0] + " 计划编号 步骤编号", true
+		if args[0] == "/undo" && len(args) != 3 {
+			return "用法 /undo 计划编号 步骤编号", true
+		}
+		if len(args) != 3 && len(args) != 4 {
+			return "用法 /done 计划编号 步骤编号 [实际分钟]", true
+		}
+		var minutes int
+		if len(args) == 4 {
+			n, err := strconv.Atoi(args[3])
+			if err != nil || n < 1 || n > learning.MaxActualMinutes {
+				return fmt.Sprintf("实际用时需填 1 至 %d 的整数分钟，未计时可省略。", learning.MaxActualMinutes), true
+			}
+			minutes = n
 		}
 		plan := b.planByID(args[1])
 		step, err := strconv.Atoi(args[2])
@@ -44,19 +55,31 @@ func (b *bot) progressCommand(line string, now time.Time) (string, bool) {
 			return "该步骤已顺延，请用 /progress " + plan.Moved[step] + " 更新新计划。", true
 		}
 		ref := learning.StepRef{PlanID: plan.ID, Step: step}
+		var retest string
 		if args[0] == "/done" {
 			if plan.Completed == nil {
 				plan.Completed = make(map[int]time.Time)
 			}
 			if plan.Completed[step].IsZero() {
 				plan.Completed[step] = now
-				b.recordLearning(learning.Completed, ref, now, "", nil, "")
+				if minutes > 0 {
+					if plan.ActualMinutes == nil {
+						plan.ActualMinutes = make(map[int]int)
+					}
+					plan.ActualMinutes[step] = minutes
+				}
+				b.recordLearning(learning.Event{Kind: learning.Completed, Step: ref, ActualMinutes: minutes}, now)
+				retest = b.practiceDone(plan, step, now)
+			} else if minutes > 0 && plan.ActualMinutes[step] != minutes {
+				return "该步骤已完成，重复打卡不会覆盖用时。\n" + b.progressDetails(plan), true
 			}
 		} else if !plan.Completed[step].IsZero() {
 			delete(plan.Completed, step)
-			b.recordLearning(learning.Undone, ref, now, "", nil, "")
+			delete(plan.ActualMinutes, step)
+			b.recordLearning(learning.Event{Kind: learning.Undone, Step: ref}, now)
+			b.practiceUndone(plan, step)
 		}
-		return b.progressDetails(plan), true
+		return b.progressDetails(plan) + retest, true
 	case "/carry":
 		if len(args) != 1 {
 			return "发送 /carry 查看当前项目的顺延草稿。", true
@@ -102,14 +125,17 @@ func (b *bot) progressDetails(plan *planner.Run) string {
 		status := "待完成"
 		info := progressState(plan, i+1)
 		if !info.CompletedAt.IsZero() {
-			status = "已完成"
+			status = "已完成，实际用时未知"
+			if minutes := plan.ActualMinutes[i+1]; minutes > 0 {
+				status = fmt.Sprintf("已完成，实际用时 %d 分钟", minutes)
+			}
 		}
 		if info.MovedTo != "" {
 			status = "已顺延至 " + info.MovedTo
 		}
-		fmt.Fprintf(&out, "%d. %s · %s（%d 分钟）\n", i+1, status, step.Task, step.Minutes)
+		fmt.Fprintf(&out, "%d. %s · %s（计划 %d 分钟）\n", i+1, status, step.Task, step.Minutes)
 	}
-	fmt.Fprintf(&out, "标记完成 /done %s 步骤编号", plan.ID)
+	fmt.Fprintf(&out, "标记完成 /done %s 步骤编号 [实际分钟]", plan.ID)
 	return out.String()
 }
 
@@ -158,16 +184,25 @@ func (b *bot) progressReport(now time.Time) string {
 }
 
 func (b *bot) recommend(now time.Time) string {
-	open, done := b.learning(now)
+	return recommendFromTasks(b.learning(now))
+}
+
+func recommendFromTasks(open, done []taskEntry) string {
 	if len(open) > 0 {
-		item := open[0]
-		return fmt.Sprintf("先完成排期最早的待办（%s）\n%s（%d 分钟）\n完成后 /done %s %d", item.Date, item.Step.Task, item.Step.Minutes, item.Ref.Plan, item.Ref.Step)
+		return recommendTask(open[0])
 	}
 	if len(done) > 0 {
 		item := done[0]
 		return "用 10 分钟闭卷复述最近完成的任务，再回看原计划核对遗漏\n" + item.Step.Task + "\n原计划 /progress " + item.Ref.Plan
 	}
 	return "完成一个步骤后，这里会根据你的进度推荐复习内容。可先用 /plan 安排学习。"
+}
+
+func recommendTask(item taskEntry) string {
+	if item.Ref.Plan == "" {
+		return fmt.Sprintf("先推进本次任务\n%s（%d 分钟）", item.Step.Task, item.Step.Minutes)
+	}
+	return fmt.Sprintf("先完成排期最早的待办（%s）\n%s（%d 分钟）\n完成后 /done %s %d", item.Date, item.Step.Task, item.Step.Minutes, item.Ref.Plan, item.Ref.Step)
 }
 
 func (b *bot) carry(now time.Time) string {
@@ -195,6 +230,7 @@ func (b *bot) carry(now time.Time) string {
 	if !run.Document.Valid() {
 		return "顺延草稿未通过校验。"
 	}
+	run.ApprovalVersion = approvalVersion(run)
 	b.record(run, now)
 	return preview(run, now)
 }

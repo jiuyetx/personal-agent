@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"personal-agent/internal/knowledge"
 	"personal-agent/internal/memory"
 	"personal-agent/internal/postgres"
+	"personal-agent/internal/screenshot"
 )
 
 func main() {
@@ -51,7 +53,7 @@ func run() error {
 	project := flag.String("project", "", "会话、记忆及检索项目代号")
 	limit := flag.Int("limit", 5, "检索条数 1–20")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "personal-agent [选项] [chat | vectors | wechat login | wechat serve | sync | learn week [日期] | search 关键词 | read ID | ask '关键词 | 问题']")
+		fmt.Fprintln(os.Stderr, "personal-agent [选项] [chat | vectors | wechat login | wechat serve | sync | learn week [日期] | screenshot 图片 | search 关键词 | read ID | ask '关键词 | 问题']")
 		flag.PrintDefaults()
 	}
 	session := flag.String("session", "default", "会话名称，重启时使用相同名称")
@@ -62,6 +64,20 @@ func run() error {
 	flag.Parse()
 	if flag.Arg(0) == "learn" {
 		return runLearningWeek(os.Stdout, flag.Args()[1:], *learningEvents, *learningOwner, *project, time.Now())
+	}
+	if flag.Arg(0) == "screenshot" {
+		if flag.NArg() != 2 {
+			return fmt.Errorf("用法 personal-agent screenshot 图片")
+		}
+		fields, err := screenshot.Recognize(context.Background(), flag.Arg(1))
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(fields)
+		if err == nil {
+			fmt.Printf("/mistake draft %s\n", raw)
+		}
+		return err
 	}
 	if path == "" {
 		home, err := os.UserHomeDir()

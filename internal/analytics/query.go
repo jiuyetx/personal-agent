@@ -23,6 +23,17 @@ const (
 	Carries        Metric = "carries"
 	CarryRate      Metric = "carry_rate"
 	Overview       Metric = "overview"
+	ActualMinutes  Metric = "actual_minutes"
+	PlannedMinutes Metric = "planned_minutes"
+)
+
+// CarryView narrows two specific questions without accepting user-provided
+// sort keys, predicates or SQL fragments.
+type CarryView string
+
+const (
+	RepeatedTasks CarryView = "repeated_tasks"
+	LeadingTopics CarryView = "leading_topics"
 )
 
 // Query uses Beijing calendar dates and an exclusive End. Authentication and
@@ -32,18 +43,23 @@ type Query struct {
 	Start, End string
 	Topic      string
 	Group      Group
+	CarryView  CarryView `json:",omitempty"`
 }
 
 var (
-	ErrQuestion  = errors.New("请指定一个时间范围和学习指标，例如「上周完成率」或「近7天有多少任务顺延」")
-	ErrTimeSpent = errors.New("当前未采集实际学习用时，无法计算学习时长")
-	ErrQuery     = errors.New("无效的学习指标或日期范围，单次最多查询 31 天")
-	beijing      = time.FixedZone("UTC+08", 8*60*60)
-	explicit     = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})(?:[至到~～](\d{4}-\d{2}-\d{2}))?`)
-	recent       = regexp.MustCompile(`^(?:最近|近)(\d{1,2})天`)
+	ErrQuestion   = errors.New("请指定一个时间范围和学习指标，例如「上周完成率」或「近7天有多少任务顺延」")
+	ErrQuery      = errors.New("无效的学习指标或日期范围，单次最多查询 31 天")
+	beijing       = time.FixedZone("UTC+08", 8*60*60)
+	explicit      = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})(?:[至到~～](\d{4}-\d{2}-\d{2}))?`)
+	recent        = regexp.MustCompile(`^(?:最近|近)(\d{1,2})天`)
+	completeCount = regexp.MustCompile(`^(?:做完|完成)了(?:几|多少)(?:项|个)(?:学习)?(?:任务)?$`)
 )
 
 var metrics = map[string]Metric{
+	"实际时长": ActualMinutes, "实际用时": ActualMinutes, "学习时长": ActualMinutes, "实际学习用时": ActualMinutes, "实际学习时长": ActualMinutes,
+	"学了多久": ActualMinutes, "学习了多久": ActualMinutes, "学了多少分钟": ActualMinutes, "学了多少小时": ActualMinutes,
+	"实际学了多久": ActualMinutes, "实际学了多少分钟": ActualMinutes, "实际学了多少小时": ActualMinutes,
+	"计划时长": PlannedMinutes, "计划用时": PlannedMinutes, "计划分钟数": PlannedMinutes,
 	"到期任务": Due, "到期任务数": Due, "有多少任务到期": Due, "到期多少项": Due,
 	"完成任务数": Completed, "已完成任务数": Completed, "完成了多少任务": Completed, "完成了几项": Completed, "完成了多少项任务": Completed,
 	"按时完成数": OnTime, "按时完成任务数": OnTime, "有多少项按时完成": OnTime, "多少任务按时完成": OnTime, "多少项按时完成": OnTime,
@@ -64,17 +80,25 @@ func Parse(question string, at time.Time) (Query, error) {
 	for _, prefix := range []string{"请问", "帮我查一下", "帮我查", "查一下", "我想知道", "我的"} {
 		q = strings.TrimPrefix(q, prefix)
 	}
-	for _, word := range []string{"实际时长", "实际用时", "学习时长", "学了多久", "学习了多久", "学了多少分钟", "学了多少小时"} {
-		if strings.Contains(q, word) {
-			return Query{}, ErrTimeSpent
-		}
-	}
 	start, end, rest, err := period(q, at)
 	if err != nil {
 		return Query{}, err
 	}
+	rest = strings.TrimPrefix(strings.TrimPrefix(rest, "，"), ",")
 	rest = strings.TrimPrefix(rest, "的")
 	rest = strings.TrimPrefix(rest, "我")
+	out := Query{Start: start.Format(time.DateOnly), End: end.Format(time.DateOnly)}
+	switch rest {
+	case "哪些学习任务反复顺延", "哪些任务反复顺延", "哪些任务多次顺延", "哪些学习任务多次顺延", "反复顺延的任务":
+		out.Metric, out.Group, out.CarryView = Carries, ByTask, RepeatedTasks
+		return out, out.validate()
+	case "哪个主题顺延最多", "哪个主题顺延次数最多", "哪些主题顺延最多", "顺延最多的主题":
+		out.Metric, out.Group, out.CarryView = Carries, ByTopic, LeadingTopics
+		return out, out.validate()
+	}
+	if completeCount.MatchString(rest) {
+		rest = "完成任务数"
+	}
 	for _, suffix := range []string{"是多少", "怎么样", "有多少", "是多少项", "多少"} {
 		if _, ok := metrics[rest]; ok {
 			break
@@ -88,7 +112,7 @@ func Parse(question string, at time.Time) (Query, error) {
 	if !ok {
 		return Query{}, ErrQuestion
 	}
-	out := Query{Metric: metric, Start: start.Format(time.DateOnly), End: end.Format(time.DateOnly)}
+	out.Metric = metric
 	return out, out.validate()
 }
 
@@ -101,6 +125,7 @@ func period(q string, at time.Time) (start, end time.Time, rest string, err erro
 		aliases    []string
 		start, end time.Time
 	}{
+		{[]string{"最近两周", "近两周", "最近二周", "近二周", "最近2周", "近2周", "过去两周"}, today.AddDate(0, 0, -13), today.AddDate(0, 0, 1)},
 		{[]string{"今天", "今日"}, today, today.AddDate(0, 0, 1)},
 		{[]string{"昨天", "昨日"}, today.AddDate(0, 0, -1), today},
 		{[]string{"上周", "上一周", "上星期"}, monday.AddDate(0, 0, -7), monday},
@@ -128,6 +153,13 @@ func period(q string, at time.Time) (start, end time.Time, rest string, err erro
 		}
 		return start, end.AddDate(0, 0, 1), q[len(match[0]):], nil
 	}
+	for i, word := range []rune("一二三四五六七八九十") {
+		for _, prefix := range []string{"最近", "近"} {
+			if tail, ok := strings.CutPrefix(q, prefix+string(word)+"天"); ok {
+				return today.AddDate(0, 0, -i), today.AddDate(0, 0, 1), tail, nil
+			}
+		}
+	}
 	if match := recent.FindStringSubmatch(q); match != nil {
 		n, _ := strconv.Atoi(match[1])
 		if n < 1 || n > 31 {
@@ -148,7 +180,7 @@ func parseDate(s string) (time.Time, error) {
 
 func (q Query) validate() error {
 	switch q.Metric {
-	case Due, Completed, OnTime, Late, CompletionRate, OnTimeRate, Carried, Carries, CarryRate, Overview:
+	case Due, Completed, OnTime, Late, CompletionRate, OnTimeRate, Carried, Carries, CarryRate, Overview, ActualMinutes, PlannedMinutes:
 	default:
 		return ErrQuery
 	}
@@ -162,6 +194,19 @@ func (q Query) validate() error {
 	default:
 		return ErrQuery
 	}
+	switch q.CarryView {
+	case "":
+	case RepeatedTasks:
+		if q.Metric != Carries || q.Group != ByTask {
+			return ErrQuery
+		}
+	case LeadingTopics:
+		if q.Metric != Carries || q.Group != ByTopic || q.Topic != "" {
+			return ErrQuery
+		}
+	default:
+		return ErrQuery
+	}
 	if q.Topic != "" {
 		if canonical, ok := Topic(q.Topic); !ok || canonical != q.Topic {
 			return ErrQuery
@@ -171,5 +216,6 @@ func (q Query) validate() error {
 }
 
 type Counts struct {
-	Due, Completed, OnTime, Late, Carried, Carries int64
+	Due, Completed, OnTime, Late, Carried, Carries          int64
+	PlannedMinutes, PlannedCount, ActualMinutes, TimedCount int64
 }

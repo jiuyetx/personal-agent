@@ -1,0 +1,217 @@
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: #fafaf8;
+  color: #202a2b;
+  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+button, textarea, input { font: inherit }
+a { color: inherit }
+.pa-chat, .pa-login, .pa-checking {
+  --accent: #106957;
+  --muted: #66716d;
+  --edge: #dfe4df;
+}
+:is(.pa-chat, .pa-login) :is(button, a), .pa-warning button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 7px;
+  border: 0;
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  background: transparent;
+  transition: background .15s, color .15s;
+}
+:is(.pa-chat, .pa-login) :is(button, a):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.pa-chat button:disabled { opacity: .45; cursor: default }
+.pa-chat :is(button:enabled,a):hover, .pa-warning button:hover { background: #173e3510 }
+.pa-logo { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 650; letter-spacing: -.6px }
+.pa-spin { animation: spin .9s linear infinite }
+@keyframes spin { to { transform: rotate(360deg) } }
+.pa-checking, .pa-warning {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--muted);
+  min-height: 100dvh;
+}
+.pa-warning { position: fixed; z-index: 10; inset: 0 0 auto; min-height: 0; background: #fff2de; padding: 8px }
+.pa-warning button { text-decoration: underline }
+.pa-login {
+  min-height: max(100dvh, 570px);
+  position: relative;
+  isolation: isolate;
+  background: linear-gradient(160deg, #e2ede8, #fbf7ec 54%, #f7edda);
+  overflow: hidden;
+  padding: 32px clamp(26px, 4vw, 80px);
+}
+.pa-landing-art {
+  position: absolute;
+  z-index: -1;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max(100vw, 138dvh, 750px);
+  height: clamp(320px, 61dvh, 52vw);
+  background: url('/lake.svg') center bottom / 100% auto no-repeat;
+  mask-image: linear-gradient(transparent, #000 15%);
+}
+.pa-login section {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  margin: clamp(52px, 13dvh, 180px) auto 0;
+}
+.pa-login h1 { margin: 0; font-size: clamp(33px, 4vw, 58px); font-weight: 600; letter-spacing: -.03em; color: #143d34 }
+.pa-login p { font-size: clamp(14px, 1.4vw, 17px); color: #51645b; margin: 10px 0 36px }
+.pa-login section :is(a,button) {
+  background: #153e35;
+  color: white;
+  border-radius: 13px;
+  width: min(100%, 295px);
+  min-height: 52px;
+  font-size: 16px;
+  font-weight: 550;
+  gap: 12px;
+  box-shadow: 0 4px 8px #1b392d13;
+}
+.pa-login section :is(a,button):hover { background: #136651 }
+.pa-login section button.pa-plain { background: transparent; color: #143d34; box-shadow: none }
+.pa-login small { display: flex; align-items: center; gap: 5px; margin-top: 16px; color: #51645b }
+.pa-chat { display: flex; height: 100dvh; overflow: hidden }
+.pa-chat aside {
+  display: flex;
+  flex-direction: column;
+  width: 270px;
+  flex-shrink: 0;
+  padding: 16px 14px;
+  background: #f2f3ef;
+  border-right: 1px solid var(--edge);
+}
+.pa-side-heading, .pa-recent, .pa-chat header, .pa-chat nav div, .pa-compose form div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.pa-side-heading .pa-logo { font-size: 17px }
+.pa-chat button.pa-new {
+  margin: 20px 5px 18px;
+  padding: 10px 14px;
+  border-radius: 11px;
+  font-size: 14px;
+  font-weight: 550;
+  background: var(--accent);
+  color: white;
+}
+.pa-chat button.pa-new:hover, .pa-chat button.pa-send:enabled:hover { background: #0f5949 }
+.pa-chat aside nav { overflow: auto; flex: 1; font-size: 14px; font-variant-numeric: tabular-nums }
+.pa-recent { padding-left: 12px; color: var(--muted); font-size: 12px; margin: 4px 0 }
+.pa-chat nav p { margin: 8px 12px; font-size: 13px; color: var(--muted) }
+.pa-chat nav div { border-radius: 9px; margin-bottom: 3px }
+.pa-chat nav div.pa-selected { background: #dfe9df; color: #104d40 }
+.pa-chat nav div button:first-child { justify-content: flex-start; align-items: flex-start; flex: 1; min-width: 0; padding: 10px; gap: 9px; text-align: left }
+.pa-chat nav div button:first-child svg { flex: none; margin-top: 3px }
+.pa-thread { display: block; flex: 1; min-width: 0 }
+.pa-thread-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 550; line-height: 1.45 }
+.pa-thread small { display: flex; justify-content: space-between; gap: 5px; margin-top: 4px; color: var(--muted); font-size: 12px }
+.pa-chat nav div button.pa-trash { color: var(--muted); margin-right: 3px }
+.pa-chat nav div button.pa-trash:hover { color: #a84228 }
+.pa-chat footer { border-top: 1px solid var(--edge); padding-top: 10px; margin-top: 12px }
+.pa-chat footer :is(a,button) { justify-content: flex-start; width: 100%; padding: 10px; gap: 12px; font-size: 14px }
+.pa-chat main, .pa-workspace { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0 }
+.pa-chat header { gap: 12px; min-height: 68px; padding: 0 24px; font-size: 14px; font-weight: 550 }
+.pa-chat header span { margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.pa-chat header button { flex: none }
+.pa-sidebar-open header button:last-child { visibility: hidden }
+.pa-chat button.pa-overlay { display: none }
+.pa-workspace.pa-empty { justify-content: center; padding-bottom: 11vh; overflow-y: auto }
+.pa-column { width: min(760px, 100% - 56px); margin: 0 auto }
+.pa-welcome { text-align: center; margin: auto auto 22px }
+.pa-art {
+  height: 92px;
+  width: 184px;
+  margin: 0 auto;
+  background: #f0f0de url('/lake.svg') center bottom / auto 100% no-repeat;
+  border-radius: 96px 96px 8px 8px;
+}
+.pa-welcome h1 { font-size: clamp(25px, 3vw, 34px); font-weight: 560; letter-spacing: -.5px; margin: 20px 0 0; color: #153e35 }
+.pa-compose { position: relative; padding: 12px 0 max(22px, env(safe-area-inset-bottom)) }
+.pa-empty .pa-compose { margin-bottom: auto }
+.pa-compose form {
+  background: #fff;
+  border: 1px solid #d4dad4;
+  border-radius: 20px;
+  padding: 16px 14px 12px 20px;
+  box-shadow: 0 6px 20px #16302908, 0 2px 4px #16302905;
+}
+.pa-compose form:focus-within { border-color: #77a495; box-shadow: 0 0 0 3px #1069570c }
+.pa-compose textarea {
+  display: block;
+  resize: none;
+  width: 100%;
+  padding: 2px 4px 2px 0;
+  border: 0;
+  outline: 0;
+  font-size: 16px;
+  min-height: 36px;
+  color: inherit;
+  background: none;
+}
+.pa-compose form div { margin-top: 10px }
+.pa-compose form span { display: flex; align-items: center; color: var(--muted); gap: 5px; font-size: 12px }
+.pa-chat button.pa-send { border-radius: 50%; width: 37px; height: 37px; color: #fff; background: var(--accent) }
+.pa-examples { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 22px; flex-wrap: wrap }
+.pa-examples button { color: #4d5a56; border: 1px solid var(--edge); border-radius: 24px; font-size: 13px; padding: 7px 14px }
+.pa-examples button svg { color: var(--accent) }
+.pa-log { overflow: auto; flex: 1; padding: 16px 0; scrollbar-gutter: stable both-edges; overflow-anchor: none }
+.pa-log .pa-column { display: flex; flex-direction: column; gap: 30px }
+.pa-chat .pa-more { align-self: center; color: var(--muted); font-size: 13px }
+.pa-turn { display: flex; flex-direction: column; gap: 24px; line-height: 1.8 }
+.pa-question, .pa-answer-text { overflow-wrap: anywhere; white-space: pre-wrap; font-size: 16px }
+.pa-question { align-self: flex-end; max-width: 87%; background: #e8eee8; border-radius: 19px 19px 3px 19px; padding: 11px 18px; margin: 0 }
+.pa-answer { display: flex; gap: 12px }
+.pa-answer > div { min-width: 0 }
+.pa-actions { display: flex; gap: 4px; color: var(--muted); flex-wrap: wrap; margin: 6px 0 0 -6px }
+.pa-actions :is(button,a) { font-size: 12px; padding: 4px 6px; gap: 5px }
+.pa-chat .pa-error { color: #a64030; font-size: 14px; margin: 8px 0 }
+.pa-thinking { display: inline-flex; gap: 7px; align-items: center; font-size: 14px; color: var(--muted) }
+.pa-cursor { display: inline-block; height: 1em; margin-left: 4px; vertical-align: text-bottom; width: 3px; background: var(--accent) }
+.pa-chat .pa-jump { position: absolute; top: -32px; left: 50%; transform: translateX(-50%); background: white; border-radius: 50%; border: 1px solid var(--edge) }
+.pa-dialog { border: 1px solid var(--edge); padding: 24px; border-radius: 16px; width: min(360px, 92vw); color: inherit }
+.pa-dialog::backdrop { background: #0e231f55 }
+.pa-dialog h2 { margin: 0; font-size: 20px }
+.pa-dialog p { color: var(--muted); font-size: 14px; margin-bottom: 24px }
+.pa-dialog div { display: flex; justify-content: flex-end; gap: 10px }
+.pa-dialog button { padding: 8px 15px }
+.pa-dialog button.pa-danger, .pa-dialog button.pa-danger:enabled:hover { color: #fff; background: #b64433 }
+@media (max-width: 760px) {
+  .pa-login { padding: max(24px, env(safe-area-inset-top)) 22px }
+  .pa-landing-art { width: max(220vw, 115dvh); height: max(99vw, 49dvh) }
+  .pa-chat aside { position: absolute; z-index: 3; inset: 0 auto 0 0; height: 100dvh; width: min(86vw, 310px) }
+  .pa-chat button.pa-overlay { position: fixed; display: block; inset: 0; background: #0e231f55; border-radius: 0; z-index: 2 }
+  .pa-chat header { padding: 0 12px; min-height: 56px }
+  .pa-column { width: calc(100% - 28px) }
+  .pa-art { height: 72px; width: 144px }
+  .pa-examples { gap: 6px }
+  .pa-examples button { font-size: 12px; padding: 6px 9px; gap: 5px }
+  .pa-answer { gap: 9px }
+  .pa-answer > img { width: 24px; height: 24px; margin-top: 2px }
+  .pa-log { scrollbar-gutter: auto }
+  .pa-compose { padding-bottom: max(12px, env(safe-area-inset-bottom)) }
+  .pa-question { max-width: 94% }
+}
+@media (max-height: 560px) {
+  .pa-workspace.pa-empty { justify-content: flex-start; padding: 0 }
+  .pa-welcome { margin: auto auto 0 }
+  .pa-art, .pa-examples { display: none }
+  .pa-welcome h1 { margin: 0; font-size: 20px }
+}
+@media (prefers-reduced-motion: reduce) { .pa-spin { animation: none } }

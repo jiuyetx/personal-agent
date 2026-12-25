@@ -11,6 +11,10 @@ import (
 
 type EventKind string
 
+// Actual minutes are an optional self-report for one completed step.
+// Zero denotes missing data in both old events and untimed completions.
+const MaxActualMinutes = 24 * 60
+
 const (
 	Imported  EventKind = "snapshot"
 	Confirmed EventKind = "confirmed"
@@ -35,18 +39,20 @@ func (r StepRef) valid() bool { return strings.TrimSpace(r.PlanID) != "" && r.St
 // A carry moves Step to Next while preserving Root.
 type Event struct {
 	Scope
-	Topic      string    `json:"topic,omitempty"`
-	ID         string    `json:"id"`
-	Sequence   int64     `json:"sequence"`
-	Kind       EventKind `json:"kind"`
-	Root       StepRef   `json:"root"`
-	Step       StepRef   `json:"step"`
-	Snapshot   *Snapshot `json:"snapshot,omitempty"`
-	Next       *StepRef  `json:"next,omitempty"`
-	DueDate    string    `json:"due_date,omitempty"`
-	OccurredAt time.Time `json:"occurred_at"`
-	RecordedAt time.Time `json:"recorded_at"`
-	SourceAt   time.Time `json:"source_at,omitzero"`
+	Topic          string    `json:"topic,omitempty"`
+	ID             string    `json:"id"`
+	Sequence       int64     `json:"sequence"`
+	Kind           EventKind `json:"kind"`
+	Root           StepRef   `json:"root"`
+	Step           StepRef   `json:"step"`
+	Snapshot       *Snapshot `json:"snapshot,omitempty"`
+	Next           *StepRef  `json:"next,omitempty"`
+	DueDate        string    `json:"due_date,omitempty"`
+	PlannedMinutes int       `json:"planned_minutes,omitempty"`
+	ActualMinutes  int       `json:"actual_minutes,omitempty"`
+	OccurredAt     time.Time `json:"occurred_at"`
+	RecordedAt     time.Time `json:"recorded_at"`
+	SourceAt       time.Time `json:"source_at,omitzero"`
 }
 
 // Snapshot records only the state observed when history collection starts.
@@ -56,11 +62,14 @@ type Snapshot struct {
 }
 
 type StepState struct {
+	Topic            string
 	Imported         bool
 	Current          StepRef
 	OriginalDeadline time.Time
 	CurrentDeadline  time.Time
 	CompletedAt      time.Time
+	PlannedMinutes   int
+	ActualMinutes    int
 	OnTime           bool
 	CarryCount       int
 }
@@ -141,6 +150,14 @@ func Replay(events []Event, scope Scope, asOf time.Time) (map[StepRef]StepState,
 }
 
 func apply(e Event, s *StepState, exists bool, used map[StepRef]bool) error {
+	if e.PlannedMinutes < 0 || e.PlannedMinutes > 240 ||
+		e.PlannedMinutes != 0 && e.Kind != Confirmed && e.Kind != Imported {
+		return fmt.Errorf("计划分钟数无效或事件类型不符")
+	}
+	if e.ActualMinutes < 0 || e.ActualMinutes > MaxActualMinutes ||
+		e.ActualMinutes != 0 && e.Kind != Completed && !(e.Kind == Imported && e.Snapshot != nil && !e.Snapshot.CompletedAt.IsZero()) {
+		return fmt.Errorf("实际分钟数无效或缺少完成记录")
+	}
 	if e.Kind == Imported {
 		if exists || used[e.Step] || used[e.Root] || e.Next != nil || e.Snapshot == nil ||
 			e.Snapshot.CompletedAt.After(e.OccurredAt) {
@@ -160,7 +177,8 @@ func apply(e Event, s *StepState, exists bool, used map[StepRef]bool) error {
 				return fmt.Errorf("快照原到期日晚于当前到期日")
 			}
 		}
-		*s = StepState{Imported: true, Current: e.Step, OriginalDeadline: original, CurrentDeadline: due, CompletedAt: e.Snapshot.CompletedAt}
+		*s = StepState{Topic: e.Topic, Imported: true, Current: e.Step, OriginalDeadline: original, CurrentDeadline: due,
+			CompletedAt: e.Snapshot.CompletedAt, PlannedMinutes: e.PlannedMinutes, ActualMinutes: e.ActualMinutes}
 		used[e.Step], used[e.Root] = true, true
 		return nil
 	}
@@ -178,7 +196,7 @@ func apply(e Event, s *StepState, exists bool, used map[StepRef]bool) error {
 		if err != nil {
 			return err
 		}
-		*s = StepState{Current: e.Step, OriginalDeadline: due, CurrentDeadline: due}
+		*s = StepState{Topic: e.Topic, Current: e.Step, OriginalDeadline: due, CurrentDeadline: due, PlannedMinutes: e.PlannedMinutes}
 		used[e.Step] = true
 		return nil
 	}
@@ -189,9 +207,11 @@ func apply(e Event, s *StepState, exists bool, used map[StepRef]bool) error {
 	case Completed:
 		if s.CompletedAt.IsZero() {
 			s.CompletedAt = e.OccurredAt
+			s.ActualMinutes = e.ActualMinutes
 		}
 	case Undone:
 		s.CompletedAt = time.Time{}
+		s.ActualMinutes = 0
 	case Carried:
 		if !s.CompletedAt.IsZero() || e.Next == nil || !e.Next.valid() || used[*e.Next] {
 			return fmt.Errorf("只能将未完成的步骤顺延到新步骤")

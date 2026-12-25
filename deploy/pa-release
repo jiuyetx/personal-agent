@@ -2,6 +2,7 @@
 """Root-owned SSH receiver. Read only a fixed header and one bounded ARM64 ELF."""
 import fcntl
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import re
@@ -15,18 +16,20 @@ ROOT = Path("/opt/personal-agent")
 EXE = ROOT / "agent"
 BACKUP = ROOT / "agent.previous"
 SERVICE = "personal-agent.service"
+WEBCHAT = Path("/usr/local/bin/webchat")
+WEB_SERVICE = "webchat.service"
 MAX_BYTES = 64 * 1024 * 1024
 
 
-def systemctl(*args):
+def systemctl(*args, service=SERVICE):
     return subprocess.run(
-        ["/usr/bin/systemctl", *args, SERVICE], check=True, timeout=165,
+        ["/usr/bin/systemctl", *args, service], check=True, timeout=165,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     ).stdout.strip()
 
 
 def receive(stream, output):
-    header = re.fullmatch(rb"(verify|deploy) ([0-9a-f]{64})\n", stream.readline(80))
+    header = re.fullmatch(rb"((?:verify|deploy)(?:-webchat)?) ([0-9a-f]{64})\n", stream.readline(80))
     if not header:
         raise ValueError("invalid release header")
     digest = hashlib.sha256()
@@ -61,6 +64,27 @@ def restart():
         raise RuntimeError("health check failed")
 
 
+def restart_webchat():
+    systemctl("restart", service=WEB_SERVICE)
+    invocation = systemctl("show", "-p", "InvocationID", "--value", service=WEB_SERVICE)
+    for _ in range(15):
+        time.sleep(1)
+        connection = http.client.HTTPConnection("127.0.0.1", 8788, timeout=2)
+        try:
+            connection.request("GET", "/v1/session")
+            if connection.getresponse().status != 401:
+                raise RuntimeError("unexpected session response")
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            connection.close()
+        systemctl("is-active", "--quiet", service=WEB_SERVICE)
+        if invocation and invocation == systemctl("show", "-p", "InvocationID", "--value", service=WEB_SERVICE):
+            return
+        break
+    raise RuntimeError("webchat health check failed")
+
+
 def timed_out(*_):
     raise TimeoutError("upload expired")
 
@@ -82,21 +106,27 @@ def release():
         signal.alarm(0)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         try:
-            if (systemctl("show", "-p", "User", "--value") != "personal-agent"
-                    or systemctl("show", "-p", "Type", "--value") != "notify"):
+            if mode.endswith("-webchat"):
+                service, user, kind = WEB_SERVICE, "pa_webchat", "simple"
+                exe, backup, activate = WEBCHAT, WEBCHAT.with_suffix(".previous"), restart_webchat
+            else:
+                service, user, kind = SERVICE, "personal-agent", "notify"
+                exe, backup, activate = EXE, BACKUP, restart
+            if (systemctl("show", "-p", "User", "--value", service=service) != user
+                    or systemctl("show", "-p", "Type", "--value", service=service) != kind):
                 raise RuntimeError("unexpected service settings")
-            systemctl("is-active", "--quiet")
-            if mode == "deploy":
+            systemctl("is-active", "--quiet", service=service)
+            if mode in ("deploy", "deploy-webchat"):
                 # SSH disconnects must not interrupt replacement or recovery.
                 candidate.chmod(0o755)
-                BACKUP.unlink(missing_ok=True)
-                os.link(EXE, BACKUP)
-                os.replace(candidate, EXE)
+                backup.unlink(missing_ok=True)
+                os.link(exe, backup)
+                os.replace(candidate, exe)
                 try:
-                    restart()
+                    activate()
                 except Exception:
-                    os.replace(BACKUP, EXE)
-                    restart()
+                    os.replace(backup, exe)
+                    activate()
                     raise RuntimeError("previous executable restored") from None
             print(mode, checksum, "OK", flush=True)
         finally:

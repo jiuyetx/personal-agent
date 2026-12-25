@@ -77,6 +77,9 @@ func summary(r planner.Run, now time.Time) string {
 func preview(r planner.Run, now time.Time) string {
 	var b strings.Builder
 	fmt.Fprintln(&b, summary(r, now))
+	if len(r.ApprovalVersion) >= 12 {
+		fmt.Fprintln(&b, "草稿版本", r.ApprovalVersion[:12])
+	}
 	if r.Topic != "" {
 		fmt.Fprintln(&b, "主题", r.Topic)
 	}
@@ -139,6 +142,7 @@ func (b *bot) generate(ctx context.Context, goal string, now time.Time) (planner
 		return r, msg + " 记录 " + r.ID
 	}
 	r.Reminder = planTime(goal, r.Date)
+	r.ApprovalVersion = approvalVersion(r)
 	return r, preview(r, time.Now())
 }
 
@@ -163,6 +167,12 @@ func (b *bot) record(r planner.Run, now time.Time) {
 }
 
 func (b *bot) workflowCommand(line string, now time.Time) (string, bool) {
+	if isCoachSkip(line) {
+		return b.skipCoach(line, now), true
+	}
+	if isCoachChoice(line) {
+		return b.chooseCoach(line, now), true
+	}
 	if reply, ok := b.digestCommand(line, now); ok {
 		return reply, true
 	}
@@ -210,10 +220,22 @@ func (b *bot) planCommand(line string, now time.Time) (string, bool) {
 		}
 		if cmd == "/reject" && len(parts) == 2 {
 			r.Status = planner.Rejected
+			if !r.CoachShownAt.IsZero() {
+				b.usage().Rejected++
+			}
 			return summary(*r, now), true
 		}
 		if cmd != "/approve" || len(parts) != 3 || !r.Document.Valid() {
 			return "确认格式 /approve 编号 track、archive、remind 或 both", true
+		}
+		if r.Coach && b.CoachSettings[b.Project].Disabled {
+			return coachDisabled, true
+		}
+		if (r.Coach && r.ApprovalVersion == "") || (r.ApprovalVersion != "" && r.ApprovalVersion != approvalVersion(*r)) {
+			return "草稿版本已变化或无法核对，请重新生成后确认。", true
+		}
+		if r.Coach && !b.coachSourcesCurrent(r, now) {
+			return staleReview, true
 		}
 		action := parts[2]
 		remind, archive := action == "remind" || action == "both", action == "archive" || action == "both"
@@ -254,15 +276,28 @@ func (b *bot) planCommand(line string, now time.Time) (string, bool) {
 				from.Moved = make(map[int]string)
 			}
 			from.Moved[step.Step] = r.ID
+			if practice, ok := from.Practice[step.Step]; ok {
+				if r.Practice == nil {
+					r.Practice = make(map[int]planner.Practice)
+				}
+				r.Practice[i+1] = practice
+			}
 			to := learning.StepRef{PlanID: r.ID, Step: i + 1}
-			b.recordLearning(learning.Carried, learning.StepRef{PlanID: from.ID, Step: step.Step}, now, r.Date, &to, "")
+			b.recordLearning(learning.Event{Kind: learning.Carried, Step: learning.StepRef{PlanID: from.ID, Step: step.Step},
+				DueDate: r.Date, Next: &to}, now)
 		}
 		if len(r.Carry) == 0 {
 			for i := range r.Steps {
-				b.recordLearning(learning.Confirmed, learning.StepRef{PlanID: r.ID, Step: i + 1}, now, r.Date, nil, r.Topic)
+				b.recordLearning(learning.Event{Kind: learning.Confirmed, Step: learning.StepRef{PlanID: r.ID, Step: i + 1},
+					DueDate: r.Date, Topic: r.Topic, PlannedMinutes: r.Steps[i].Minutes}, now)
 			}
 		}
 		r.Status = planner.Approved
+		if !r.CoachShownAt.IsZero() {
+			u := b.usage()
+			u.Approved++
+			u.ConfirmationSeconds += int64(max(0, now.Sub(r.CoachShownAt)) / time.Second)
+		}
 		r.Trace = append(r.Trace, now.In(china).Format("01-02 15:04")+" "+action)
 		return summary(*r, now) + "\n用 /plan-info " + r.ID + " 查看状态。", true
 	}

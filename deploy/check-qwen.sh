@@ -11,7 +11,7 @@ stage=$(mktemp -d)
 trap 'rm -f "$stage/check"; rmdir "$stage"' EXIT
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test -c -ldflags="-s -w" -o "$stage/check" ./internal/postgres
 COPYFILE_DISABLE=1 tar --no-xattrs -czf - migrations/001_sessions.sql migrations/002_memory.sql migrations/004_vectors.sql migrations/005_conversation_summary.sql testdata/sample.ndjson -C "$stage" check |
-ssh -F "$HOME/.config/personal-agent/ssh.conf" osaka-db 'set -eu
+ssh -F "$HOME/.config/personal-agent/ssh.conf" "${PA_DB_SSH_HOST:-$(cat "$HOME/.config/personal-agent/db-host")}" 'set -eu
 stage=$(mktemp -d)
 trap '\''rm -rf -- "$stage"'\'' EXIT
 cd "$stage"

@@ -99,3 +99,32 @@ func TestAssessmentRecoveryAndDedup(t *testing.T) {
 		}
 	}
 }
+
+func TestAssessDurationMismatch(t *testing.T) {
+	at := time.Date(2030, 4, 17, 12, 0, 0, 0, time.UTC)
+	scope := learning.Scope{Owner: "owner", Project: "go"}
+	ref := learning.StepRef{PlanID: "plan", Step: 1}
+	in := Input{Scope: scope, At: at, PolledAt: at,
+		Events: []learning.Event{
+			{Scope: scope, ID: "approve", Sequence: 1, Kind: learning.Confirmed, Root: ref, Step: ref, DueDate: "2030-04-16", OccurredAt: at, RecordedAt: at},
+			{Scope: scope, ID: "done", Sequence: 2, Kind: learning.Completed, Root: ref, Step: ref, OccurredAt: at, RecordedAt: at},
+		},
+		Endpoints: []Endpoint{{Ref: ref, DueDate: "2030-04-16", CompletedAt: at, PlannedMinutes: 20}},
+	}
+	for _, tc := range []struct {
+		planned, actual, snapshotActual int
+		blocked                         bool
+	}{
+		{0, 0, 0, false}, // older events
+		{20, 17, 17, false},
+		{20, 17, 0, true},
+		{20, 0, 17, true},
+		{22, 17, 17, true},
+	} {
+		in.Events[0].PlannedMinutes, in.Events[1].ActualMinutes = tc.planned, tc.actual
+		in.Endpoints[0].ActualMinutes = tc.snapshotActual
+		if a := Assess(in); a.EventBlocked != tc.blocked {
+			t.Errorf("input %+v, findings %+v", tc, a.Findings)
+		}
+	}
+}

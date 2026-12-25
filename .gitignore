@@ -2,6 +2,7 @@
 /bin/
 /personal-agent
 /ollama-bridge
+/webchat
 *.test
 *.out
 .DS_Store
@@ -27,6 +28,12 @@ id_ed25519*
 authorized_keys
 known_hosts*
 *.json
+!/evaluation/w12-answers.json
+!/evaluation/results/w12.json
+!/evaluation/results/w13.json
+!/testdata/w12-scenarios.json
+!/testdata/w13-scenarios.json
+!/evaluation/w13-answers.json
 *.json.*
 *.bak
 *.old
@@ -57,3 +64,25 @@ data/
 backups/
 *.zip
 *.tar*
+
+# Machine-specific deployment guides, routes, exports and editor state
+.openidea/
+/webchat-model
+/docs/webchat.md
+/docs/cloud-ollama.md
+/docs/oracle-actions.md
+/docs/deploy*.md
+/docs/*-deploy*.md
+/docs/private/
+/deploy/private/
+/deploy/webchat/cloudflared*.yml
+/web/wrangler.toml
+/web/wrangler.jsonc
+/web/wrangler.*.toml
+.wrangler/
+.cloudflared/
+*.local.*
+/deploy/webchat/provision*.sh
+/deploy/webchat/install*.py
+/deploy/webchat/*.service
+/coverage.out

@@ -29,13 +29,18 @@ type qualityReader struct {
 func (b *bot) qualityReader() qualityReader { return qualityReader{db: b.db, index: b.app.Index} }
 
 func (r qualityReader) assess(ctx context.Context, scope learning.Scope, at time.Time) (dataops.Assessment, error) {
+	a, _, err := r.snapshot(ctx, scope, at)
+	return a, err
+}
+
+func (r qualityReader) snapshot(ctx context.Context, scope learning.Scope, at time.Time) (dataops.Assessment, state, error) {
 	raw, err := r.db.LearningQuality(ctx, scope, at)
 	if err != nil {
-		return dataops.Assessment{}, err
+		return dataops.Assessment{}, state{}, err
 	}
 	var s state
 	if err = json.Unmarshal(raw.State, &s); err != nil {
-		return dataops.Assessment{}, err
+		return dataops.Assessment{}, state{}, err
 	}
 	in := dataops.Input{Scope: scope, At: at, PolledAt: s.LearningPollAt,
 		Index: dataops.InspectIndex(r.index.File, at), Events: raw.Events, TooMany: raw.TooMany, DuplicatedKeys: raw.DuplicatedKeys}
@@ -49,10 +54,11 @@ func (r qualityReader) assess(ctx context.Context, scope learning.Scope, at time
 				continue
 			}
 			in.Endpoints = append(in.Endpoints, dataops.Endpoint{Ref: learning.StepRef{PlanID: p.ID, Step: step},
+				PlannedMinutes: p.Steps[i].Minutes, ActualMinutes: p.ActualMinutes[step],
 				CompletedAt: p.Completed[step], DueDate: p.Date})
 		}
 	}
-	return dataops.Assess(in), nil
+	return dataops.Assess(in), s, nil
 }
 
 // Numeric reports depend on completed learning events, not on the notes.

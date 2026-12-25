@@ -1,7 +1,6 @@
 """The public build uses a reserved hostname. Only Actions may publish."""
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys

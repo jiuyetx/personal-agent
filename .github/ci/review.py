@@ -16,13 +16,15 @@ HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 BLOCK = re.compile(r"^personal-agent/(.+\.go):(\d+)\.\d+,(\d+)\.\d+ (\d+) (\d+)$")
 FUNCTION = re.compile(r"^(?:func (?:\([^)]+\) )?|(?:export )?(?:default )?(?:async )?function |def )(\w+)")
 RULES = [
+    (r"ctx\.Err\(\)|ctx\.Done\(\)", "请求取消", "传入已取消的上下文，断言及时返回且不继续写入或重试。"),
+    (r"(?i)tokens?\(\)|json\.(?:Unmarshal|NewDecoder)|\.Decode\(", "输入解析", "分别传入截断 JSON 和合法对象，断言只有合法输入触发后续调用。"),
     (r"(?i)session|owner_id|authorize|operatorID|githubID", "身份隔离", "用两个账号复用同一资源 ID，断言另一方无法读取或写入，且原数据不变。"),
-    (r"(?i)trace|logging|log\.Print", "日志脱敏", "用唯一标记模拟敏感输入，触发错误，断言记录保留状态和耗时且不含标记。"),
-    (r"(?i)stream|flusher|\.read\(\)|[\"']delta[\"']", "流中断", "将 UTF-8 数据拆包并在结束帧前断开，断言不会把半条回复当作成功。"),
+    (r"(?i)traceID|trace_id|logging|log\.Print", "日志脱敏", "用唯一标记模拟敏感输入，触发错误，断言记录保留状态和耗时且不含标记。"),
+    (r"(?i)eventStream|streamChat|flusher|\.read\(\)|[\"']delta[\"']", "流中断", "将 UTF-8 数据拆包并在结束帧前断开，断言不会把半条回复当作成功。"),
     (r"(?i)transaction|\.commit\(|insert into|on conflict", "重复写入", "重复提交同一请求，再模拟一次提交失败，断言只产生一次有效写入。"),
-    (r"(?i)time\.|date\(|timezone", "时间边界", "固定时钟，在边界前后各执行一次，断言归属日期和过期状态。"),
+    (r"(?i)time\.(?:Now|Date|Until)|\bdate\(|timezone|Deadline|AddDate", "时间边界", "固定时钟，在边界前后各执行一次，断言归属日期和过期状态。"),
     (r"(?i)err != nil|except |catch\s*[({]", "失败路径", "让该依赖返回错误，断言错误可观察且不会写入成功状态。"),
-    (r"(?i)deploy|restart|environment:", "发布条件", "模拟 PR、过期提交和 verify，断言均不会执行替换和重启。"),
+    (r"(?i)\bdeploy\b(?!/)|\brestart\b|^\s+environment:", "发布条件", "模拟 PR、过期提交和 verify，断言均不会执行替换和重启。"),
 ]
 RISKS = [
     (r"\.innerHTML\s*=|dangerouslySetInnerHTML", "新增原始 HTML 渲染，检查是否可改用文本节点。"),
@@ -78,22 +80,33 @@ def plan(path, source, changed, blocks):
             if re.search(pattern, source[n-1]) and warning not in seen:
                 findings.append(f"{path}:{n}  {warning}")
                 seen.add(warning)
+    # Report an actionable branch instead of treating an uncovered function
+    # declaration, closing brace or package import as a missing test.
     for n in sorted(set(misses)) or sorted(changed):
         name = functions[n] or Path(path).stem
-        if name in seen:
+        if name in seen or not path.endswith((".go", ".js", ".jsx", ".sql", ".yml")):
             continue
-        context = "\n".join(source[max(0, n-4):n+1])
+        if misses:
+            guard = next((line.strip() for line in reversed(source[max(0, n-3):n])
+                          if re.match(r"^\s*(if |case |} else if )", line)), "")
+            if not guard or sensitive(guard):
+                continue
+            context = guard
+        else:
+            context = source[n-1]
         for pattern, label, case in RULES:
             if re.search(pattern, context):
                 break
         else:
-            if not misses:
-                continue
-            label, case = "边界输入", "构造进入此未命中块的最小输入，与正常输入对照，断言返回值和副作用。"
+            label, case = "分支边界", "分别使条件成立和不成立，断言返回值与写入次数。"
+        if misses:
+            case = f"条件 {guard.rstrip(' {:')[:140]}。{case}"
+        elif label == "分支边界" or total:
+            continue
         status = "未命中" if misses else "建议复核"
         suggestions.append(f"{path}:{n}  {name} · {status} · {label} — {case}")
         seen.add(name)
-        if len(suggestions) == 3:
+        if len(suggestions) == 2:
             break
     return hits, total, findings, suggestions
 
@@ -152,7 +165,19 @@ def report(base, profile):
             snippet = git("diff", "--no-renames", "--no-ext-diff", "-U3", base, "HEAD", "--", path)[:4500]
             if not sensitive(snippet):
                 patches.append((total - hits, snippet))
+    # Show different classes of tests first, retaining every location in the artifact.
+    topics = set()
+
+    def priority(case):
+        topic = case.split(" · ")[-1].partition(" — ")[0]
+        duplicate = topic in topics
+        topics.add(topic)
+        return duplicate, "未命中" not in case, topic == "分支边界"
+
+    suggestions.sort(key=priority)
     description = f"变更文件 {len(names)} 个。命中数按与新增行相交的 Go 覆盖块统计，包含整块语句，不含单独运行的集成测试。"
+    if not profile.strip():
+        description += " 本次没有覆盖率数据，请检查构建和测试结果。"
     sections = [("代码审查 · 待确认", warnings or ["未命中静态风险规则。"]),
                 ("单测建议 · 文件与行号", suggestions or ["没有匹配的改动，保留现有回归测试。"]),
                 ("Go 语句命中数", stats or ["没有可统计的 Go 改动。"]),
@@ -167,5 +192,12 @@ def report(base, profile):
 if __name__ == "__main__":
     result = report(sys.argv[1], Path(sys.argv[2]).read_text())
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-        summary.write(result)
+        # Keep the run summary readable for large PRs; the artifact has the full list.
+        def shorten(match):
+            lines = match[1].splitlines()
+            if len(lines) > 12:
+                lines = lines[:12] + ["其余条目见 pr-review 报告。"]
+            return "<pre>" + "\n".join(lines) + "</pre>"
+
+        summary.write(re.sub(r"<pre>(.*?)</pre>", shorten, result, count=3, flags=re.S))
     Path("pr-review.md").write_text(result)

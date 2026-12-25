@@ -28,6 +28,15 @@ class Checks(unittest.TestCase):
         self.assertEqual((hits, total), (1, 4))
         self.assertIn("new.go:3  send", cases[0])
         self.assertIn("失败路径", cases[0])
+        self.assertIn("if err != nil", cases[0])
+
+    def test_adjacent_statement_does_not_decide_branch(self):
+        source = ["func decode() {", "now := time.Now()", "if d.Decode(&row) != nil {", "return false"]
+        result = review.plan("new.go", source, {4}, [(3, 4, 1, 0)])
+        self.assertIn("截断 JSON", result[3][0])
+        self.assertNotIn("时间边界", result[3][0])
+        self.assertFalse(review.plan("new.go", source, {4}, [(3, 4, 1, 2)])[3])
+
 
     def test_review(self):
         result = review.plan("view.js", ["node.innerHTML = data"], {1}, [])

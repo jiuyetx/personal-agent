@@ -46,6 +46,9 @@ func TestRelayRejectsOtherRoutesAndPayloads(t *testing.T) {
 		t.Fatal("accepted GET")
 	}
 	for name, invalid := range map[string]string{
+		"empty":             "",
+		"truncated":         body[:len(body)-1],
+		"array":             "[" + body + "]",
 		"too-large":         strings.Repeat(" ", 256<<10) + body,
 		"trailing":          body + body,
 		"think":             strings.Replace(body, `"think":false`, `"think":true`, 1),

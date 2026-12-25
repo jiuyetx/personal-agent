@@ -234,6 +234,11 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 		app.Project = j.Project
 		app.Session.Project = j.Project
 		go func() {
+			if strings.HasPrefix(j.Line, "/resume ") {
+				answer := worker.continueEpisode(ctx, j.Line)
+				c.done <- response{msg: m, answer: answer, review: &reviewCitationGuard{Project: j.Project, Episode: true}}
+				return
+			}
 			if isCoach(j.Line) {
 				answer, guard, proposal := worker.coach(ctx, j.Line, time.Now())
 				c.done <- response{msg: m, answer: answer, review: guard, proposal: proposal}

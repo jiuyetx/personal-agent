@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"personal-agent/internal/chat"
+	"personal-agent/internal/episode"
 	"personal-agent/internal/knowledge"
 	"personal-agent/internal/memory"
 )
@@ -29,6 +30,7 @@ const Help = `直接输入问题进行多轮对话，模型使用最近 6 轮普
 /confirm ID                确认候选并替换同主题记录
 /forget ID                 停用该条记忆，聊天记录仍保留
 /sync                      从专用 Obsidian 收件箱导入候选并刷新展示页
+` + episode.Help + `
 /history                   查看当前可续聊的最近 6 轮
 /reset                     开启新上下文，数据库历史保留
 /help                      查看帮助
@@ -85,6 +87,27 @@ func (a *App) Run(ctx context.Context, in io.Reader) error {
 }
 
 func (a *App) Execute(ctx context.Context, line string) error {
+	if cmd, ok := episode.Command(line); ok {
+		q, err := episode.Parse(cmd, time.Now())
+		if err != nil {
+			return err
+		}
+		a.Session.Project = a.Project
+		msg, id, err := a.Session.Recall(ctx, q, nil)
+		if err != nil {
+			return err
+		}
+		if id != "" {
+			sub, cancel := context.WithTimeout(ctx, 90*time.Second)
+			defer cancel()
+			msg, err = a.Session.Continue(sub, id, q.Prompt)
+			if err != nil {
+				return err
+			}
+		}
+		fmt.Fprintln(a.Out, msg)
+		return nil
+	}
 	cmd, arg, _ := strings.Cut(strings.TrimSpace(line), " ")
 	arg = strings.TrimSpace(arg)
 	switch cmd {

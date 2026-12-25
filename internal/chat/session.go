@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"personal-agent/internal/memory"
 )
 
 type Turn struct {
+	at       time.Time
 	Project  string `json:"-"`
 	Question string `json:"question"`
 	Answer   string `json:"answer"`
@@ -60,7 +62,7 @@ type Session struct {
 	Model   Model
 	Store   Store
 	ID      string
-	history []Turn
+	temp    map[string]Snapshot
 }
 
 // Keep the original unscoped IDs. Never carry a previous project's dialogue into this one.
@@ -73,14 +75,17 @@ func (s *Session) storageID() string {
 
 func (s *Session) Load(ctx context.Context) (Snapshot, error) {
 	if s.Store == nil {
-		return Snapshot{History: s.history}, nil
+		return s.temp[s.storageID()], nil
 	}
 	return s.Store.Load(ctx, s.storageID())
 }
 
 func (s *Session) Reset(ctx context.Context) error {
 	if s.Store == nil {
-		s.history = nil
+		id := s.storageID()
+		if s.temp != nil {
+			s.temp[id] = Snapshot{Revision: s.temp[id].Revision + 1}
+		}
 		return nil
 	}
 	snap, err := s.Load(ctx)
@@ -136,10 +141,21 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 			}
 			return answer, nil
 		}
-		s.history = append(s.history, Turn{Question: question, Answer: answer})
-		if len(s.history) > MaxTurns {
-			s.history = s.history[len(s.history)-MaxTurns:]
-		}
+		s.appendTemporary(question, answer)
 	}
 	return answer, nil
+}
+
+func (s *Session) appendTemporary(question, answer string) {
+	if s.temp == nil {
+		s.temp = make(map[string]Snapshot)
+	}
+	id := s.storageID()
+	snap := s.temp[id]
+	snap.Revision++
+	snap.History = append(snap.History, Turn{Question: question, Answer: answer, at: time.Now()})
+	if len(snap.History) > MaxTurns {
+		snap.History = snap.History[len(snap.History)-MaxTurns:]
+	}
+	s.temp[id] = snap
 }

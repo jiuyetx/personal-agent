@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -19,11 +20,13 @@ import (
 	"personal-agent/internal/analytics"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
+	"personal-agent/internal/episode"
 	"personal-agent/internal/learning"
 	"personal-agent/internal/orchestrator"
 	"personal-agent/internal/planner"
 	"personal-agent/internal/postgres"
 	"personal-agent/internal/tools"
+	"personal-agent/internal/workflow"
 )
 
 func displayQR(path string) {
@@ -42,6 +45,7 @@ type delivery struct {
 	Next            time.Time
 }
 type state struct {
+	Workflows              []workflow.Run          `json:",omitempty"`
 	CoachSettings          map[string]coachSetting `json:",omitempty"`
 	CoachTraces            map[string]coachTrace   `json:",omitempty"`
 	LearningPollAt         time.Time               `json:",omitzero"`
@@ -216,7 +220,10 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 		return nil
 	}
 	key := fmt.Sprintf("pa:seen:%x", sha256.Sum256([]byte(id)))
-	if b.learningTools != nil {
+	episodic, isEpisode := episode.Command(line)
+	if isEpisode {
+		line = episodic
+	} else if b.learningTools != nil {
 		line = b.learningShortcut(line, now)
 	}
 	fields := strings.Fields(line)
@@ -253,6 +260,9 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 	}
 
 	b.markSeen(id, m.Token)
+	if isEpisode {
+		return b.recallEpisode(ctx, id, line, m.Token, now)
+	}
 	if cmd == "/coach" && len(fields) == 2 {
 		if reply, handled := b.coachControl(fields[1]); handled {
 			b.queueGuarded(reply, m.Token, &reviewCitationGuard{Project: b.Project})
@@ -334,7 +344,7 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 			}
 			return b.cloud.publish(ctx, id)
 		}
-		if line == "/reset" && len(b.Jobs) > 0 {
+		if cmd == "/reset" && len(b.Jobs) > 0 {
 			b.queue("对话处理中，稍后再重置", m.Token)
 			return b.save()
 		}
@@ -365,7 +375,7 @@ func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
 	cmd, _, _ := strings.Cut(line, " ")
 	switch cmd {
 	case "/help":
-		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 [实际分钟] 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/learn week [日期] 查询周报，/learn notes 关键词 查笔记，/learn quiz [考点] 查测验\n/learn ask 上周完成率，接着 /learn ask 按主题拆开\n/quiz [考点] 领题，/quiz diagnose 计划编号 [考点] 做首次诊断，/quiz code go 练习代码题，/answer 题号 答案，/quiz history 查看答卷，/quiz explain 题号 查错题的原理和反例\n/coach 45 查归因和复习草稿，/coach 45 recap 加看近两周顺延和隔周错题；选方案后用 /approve 确认，/coach 45 multi 查看笔记复习建议，/coach stats 查看采纳率\n/coach review 汇总试用、正式采纳和七天复测\n/coach trace 查看运行步骤，/coach on 或 /coach off 切换当前项目教练\n/trial guide 体验 Go 并发四轮对照，/trial stats 查进度，/trial review 复盘配对\n/retest 查看七天复测；/mistake 校对由本机截图识别生成的错题\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/dataops 查数据水位，/dataops on 开启异常预警\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
+		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n" + episode.Help + "\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 [实际分钟] 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/learn week [日期] 查询周报，/learn notes 关键词 查笔记，/learn quiz [考点] 查测验\n/learn ask 上周完成率，接着 /learn ask 按主题拆开\n/quiz [考点] 领题，/quiz diagnose 计划编号 [考点] 做首次诊断，/quiz code go 练习代码题，/answer 题号 答案，/quiz history 查看答卷，/quiz explain 题号 查错题的原理和反例\n/coach 45 查归因和复习草稿，/coach 45 recap 加看近两周顺延和隔周错题；选方案后用 /approve 确认，/coach 45 multi 查看笔记复习建议，/coach stats 查看采纳率\n/coach review 汇总试用、正式采纳和七天复测\n/coach trace 查看运行步骤，/coach on 或 /coach off 切换当前项目教练\n/trial guide 体验 Go 并发四轮对照，/trial stats 查进度，/trial review 复盘配对\n/retest 查看七天复测；/mistake 校对由本机截图识别生成的错题\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/dataops 查数据水位，/dataops on 开启异常预警\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
 	case "/remind", "/daily", "/reminders", "/cancel":
 		return b.schedule(line, now)
 	case "/search", "/read", "/ask", "/agent", "/recall", "/project", "/history", "/reset", "/remember", "/memories", "/pending":
@@ -383,6 +393,11 @@ func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
 			return e.Error()
 		}
 		return "处理失败，请检查命令格式或本机服务。输入 /help 查看用法。"
+	}
+	if cmd == "/reset" {
+		b.Pending = slices.DeleteFunc(b.Pending, func(d delivery) bool {
+			return d.Review != nil && d.Review.Episode && d.Review.Project == b.Project
+		})
 	}
 	b.setProject(b.app.Project)
 	s := strings.Replace(out.String(), "正在等待 Codex…\n", "", 1)

@@ -14,6 +14,7 @@ import (
 )
 
 type reviewCitationGuard struct {
+	Episode    bool                     `json:",omitempty"`
 	ObservedAt time.Time                `json:"-"`
 	Recommend  bool                     `json:"-"`
 	CoachEpoch *uint64                  `json:",omitempty"`

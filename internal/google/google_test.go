@@ -22,11 +22,13 @@ import (
 )
 
 type memoryDB struct {
-	mu    sync.Mutex
-	blobs map[string][]byte
-	rev   map[string]int64
-	log   []string
-	fail  bool
+	mu        sync.Mutex
+	blobs     map[string][]byte
+	rev       map[string]int64
+	log       []string
+	events    []Event
+	failPhase phase
+	fail      bool
 }
 
 func (m *memoryDB) GoogleLoad(ctx context.Context, owner string) ([]byte, int64, error) {
@@ -42,6 +44,20 @@ func (m *memoryDB) GoogleSave(ctx context.Context, owner string, rev int64, raw 
 	}
 	m.rev[owner]++
 	m.blobs[owner] = raw
+	return nil
+}
+func (m *memoryDB) GoogleTransition(ctx context.Context, owner string, rev int64, raw []byte, event Event) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.rev[owner] != rev {
+		return ErrStaleRevision
+	}
+	if m.failPhase != "" && m.failPhase == event.Phase {
+		return changed
+	}
+	m.rev[owner]++
+	m.blobs[owner] = raw
+	m.events = append(m.events, event)
 	return nil
 }
 func (m *memoryDB) GoogleAudit(ctx context.Context, owner, id, stage, outcome string, ms int64) error {

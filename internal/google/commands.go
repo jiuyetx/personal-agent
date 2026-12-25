@@ -3,6 +3,7 @@ package google
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -11,8 +12,10 @@ import (
 	"personal-agent/internal/observe"
 )
 
+const commandTimeout = 75 * time.Second
+
 const Help = `/google connect calendar | read | write | send
-/google status · /google trace · /google disconnect
+/google status · /google trace · /google health · /google disconnect
 /calendar list [今天|明天|日期]
 /calendar free 明天 14:00 60
 /calendar init
@@ -26,7 +29,8 @@ const Help = `/google connect calendar | read | write | send
 /gmail interview 邮件编号 明天 15:00 60 [prep 45]
 /google sync on|off · /google brief
 /google info|approve|reject 编号
-/google info 编号 可只读核验结果不明的写入，绝不重发
+/google trace 编号 · /google info 编号（核验或继续已获批的补偿）
+/google resolve 编号（已手动核对，关闭待核实操作）
 /google send 编号（仅用于发信）
 时间使用北京时间，时长为分钟。`
 
@@ -54,6 +58,7 @@ func Command(line string) (string, bool) {
 }
 
 type Response struct {
+	RetryAt            time.Time
 	Text, Epoch, Trace string
 	Failed             bool
 	Prep               int
@@ -67,9 +72,14 @@ func (s *Service) CurrentEpoch(ctx context.Context) (string, error) {
 	return r.Epoch, nil
 }
 func (s *Service) Execute(ctx context.Context, project, line string, expected *string) Response {
+	return s.ExecuteQueued(ctx, project, line, expected, "")
+}
+
+// ExecuteQueued receives a stable delivery ID from the authenticated host.
+func (s *Service) ExecuteQueued(ctx context.Context, project, line string, expected *string, deliveryID string) Response {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 	r, e := s.load(ctx, project)
 	if e != nil {
@@ -97,7 +107,7 @@ func (s *Service) Execute(ctx context.Context, project, line string, expected *s
 	}
 	if len(f) > 1 {
 		switch f[1] {
-		case "trace", "list", "free", "create", "move", "delete", "init", "search", "summary", "get", "draft", "reply", "interview", "connect", "status", "approve", "reject", "info", "sync", "disconnect", "brief", "send":
+		case "trace", "health", "list", "free", "create", "move", "delete", "init", "search", "summary", "get", "draft", "reply", "interview", "connect", "status", "approve", "reject", "resolve", "info", "sync", "disconnect", "brief", "send":
 			stage += "." + f[1]
 		}
 	}
@@ -112,17 +122,20 @@ func (s *Service) Execute(ctx context.Context, project, line string, expected *s
 		r.id = id
 		r.ctx = ctx
 	}
+	r.jobID = deliveryID
 	var text string
 	e = r.trace(stage, func() error { var err error; text, err = r.command(f); return err })
 	if e != nil {
-		if (e != errUncertain && e != errCompensated) || text == "" {
+		if errors.Is(e, ErrStaleRevision) {
+			text = changed.Error()
+		} else if (e != errUncertain && e != errCompensated) || text == "" {
 			text = e.Error()
 		}
 		if line == "poll" {
 			text = ""
 		}
 	}
-	return Response{Text: text, Epoch: r.Epoch, Trace: r.id, Failed: e != nil, Prep: r.prep}
+	return Response{Text: text, Epoch: r.Epoch, Trace: r.id, Failed: e != nil, Prep: r.prep, RetryAt: r.retryAt}
 }
 func (r *run) command(f []string) (string, error) {
 	if !r.commandAllowed(f) {
@@ -148,6 +161,12 @@ func (r *run) command(f []string) (string, error) {
 	case "help":
 		return Help, nil
 	case "trace":
+		if len(f) == 3 {
+			return r.workflowTrace(f[2])
+		}
+		if len(f) != 2 {
+			return "", invalid
+		}
 		if reader, ok := r.db.(interface {
 			GoogleTrace(context.Context, string) (string, error)
 		}); ok {
@@ -157,6 +176,8 @@ func (r *run) command(f []string) (string, error) {
 			}
 		}
 		return "", unavailable
+	case "health":
+		return r.workflowHealth()
 	case "status":
 		return r.status(), nil
 	case "connect":
@@ -165,7 +186,7 @@ func (r *run) command(f []string) (string, error) {
 		if len(f) == 2 {
 			return r.disconnect()
 		}
-	case "approve", "reject", "info", "send":
+	case "approve", "reject", "resolve", "info", "send":
 		if len(f) == 3 {
 			return r.decide(f[1], f[2])
 		}
@@ -208,4 +229,62 @@ func (r *run) command(f []string) (string, error) {
 		return events + "\n" + list, nil
 	}
 	return "", invalid
+}
+
+func (r *run) workflowTrace(id string) (string, error) {
+	var workflowID string
+	if t, ok := r.Pending[id]; ok && t.Project == r.project {
+		workflowID = t.WorkflowID
+	} else if v, ok := r.Results[id]; ok && v.Project == r.project {
+		workflowID = v.WorkflowID
+	} else if d, ok := r.Drafts[id]; ok && d.Project == r.project {
+		workflowID = id
+	} else {
+		return "", changed
+	}
+	if workflowID == "" {
+		workflowID = id
+	}
+	reader, ok := r.db.(interface {
+		GoogleWorkflowTrace(context.Context, string, string) (string, error)
+	})
+	if !ok {
+		return "", unavailable
+	}
+	text, err := reader.GoogleWorkflowTrace(r.ctx, r.owner, workflowID)
+	if err != nil {
+		return "", unavailable
+	}
+	return text, nil
+}
+
+func (r *run) workflowHealth() (string, error) {
+	reader, ok := r.db.(healthStore)
+	if !ok {
+		return "", unavailable
+	}
+	stats, err := reader.GoogleWorkflowHealth(r.ctx, r.owner)
+	if err != nil {
+		return "", unavailable
+	}
+	var out strings.Builder
+	fmt.Fprintln(&out, "Google 工作流 · 最近 24 小时")
+	for _, h := range stats {
+		fmt.Fprintf(&out, "%s · %d 次 · 异常 %d 次（%.0f%%）· P95 %d ms", h.Stage, h.Count, h.Errors, 100*float64(h.Errors)/float64(h.Count), h.P95MS)
+		if h.FailureAlert() {
+			out.WriteString(" · 失败率告警")
+		}
+		if h.LatencyAlert() {
+			out.WriteString(" · 延迟告警")
+		}
+		out.WriteByte('\n')
+	}
+	waiting := 0
+	for _, v := range r.Results {
+		if v.Project == r.project && v.Verify != nil {
+			waiting++
+		}
+	}
+	fmt.Fprintf(&out, "当前项目待核实写入 %d 项", waiting)
+	return out.String(), nil
 }

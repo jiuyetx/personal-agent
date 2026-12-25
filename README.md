@@ -55,7 +55,7 @@ flowchart LR
     Bridge --> Ollama["Ollama"]
 ```
 
-云端部署示例使用 Oracle Cloud Linux ARM64，Mac 通过 Tailscale 提供 Ollama 网关。GitHub Actions 负责测试、构建和手动发布。部署前需配置目标主机、运行凭据和数据库迁移。 [云端架构](docs/cloud-ollama.md) · [部署与回滚](docs/oracle-actions.md)
+各环境的部署与运维文档在仓库外单独保存。
 
 ## 配置与数据
 

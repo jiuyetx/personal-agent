@@ -25,7 +25,7 @@ for suite in regression w12 w13; do
   PA_LEARNING_TEST_DB=pa_learn_$(openssl rand -hex 8)
   export PA_LEARNING_TEST_DB
   createdb "$PA_LEARNING_TEST_DB"
-  for sql in migrations/{001,003,002,006,007,008,009,010,011,012,013,014}_*.sql; do
+  for sql in migrations/{001,003,005,002,006,007,008,009,010,011,012,013,014}_*.sql; do
     sed "s/ON DATABASE personal_agent /ON DATABASE $PA_LEARNING_TEST_DB /" "$sql" |
       psql -Xq -v ON_ERROR_STOP=1 -d "$PA_LEARNING_TEST_DB"
   done

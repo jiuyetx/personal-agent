@@ -3,7 +3,6 @@ package chat
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"personal-agent/internal/observe"
 )
 
 var Offline = errors.New("Mac 或本地模型暂不可用，请稍后重试。提醒和 /search 仍可用")
@@ -30,34 +31,50 @@ func PrivateClient() *http.Client {
 
 var private = PrivateClient()
 
-func (b Bridge) Complete(ctx context.Context, r Request) (string, error) {
-	raw, e := json.Marshal(r)
-	if e != nil {
-		return "", e
-	}
+func (b Bridge) request(ctx context.Context, r Request, raw []byte, primary bool, retry *bool) (string, error) {
 	req, e := http.NewRequestWithContext(ctx, "POST", b.URL+"/chat", bytes.NewReader(raw))
 	if e != nil {
 		return "", Offline
 	}
 	req.Header.Set("Authorization", "Bearer "+b.Key)
 	req.Header.Set("Content-Type", "application/json")
+	if primary {
+		req.Header.Set("X-PA-Primary", "1")
+	}
+	if id := observe.TraceID(ctx); id != "" {
+		req.Header.Set("X-PA-Trace", id)
+	}
 	resp, e := private.Do(req)
 	if e != nil {
 		return "", Offline
 	}
 	defer resp.Body.Close()
+	tier := resp.Header.Get("X-PA-Tier")
+	parse := func(key string) int {
+		v, e := strconv.ParseUint(resp.Header.Get(key), 10, 31)
+		if e != nil {
+			return 0
+		}
+		return int(v)
+	}
+	observe.Gateway(ctx, tier, int64(parse("X-PA-Queue-Ms"))*1000, primary)
+	observe.Usage(ctx, parse("X-PA-Input"), parse("X-PA-Output"))
+	*retry = !primary && tier == "fast" && (resp.StatusCode == 422 || resp.StatusCode == 424 || resp.StatusCode >= 500)
 	if b.ObserveQueue != nil {
 		if ms, err := strconv.ParseUint(resp.Header.Get("X-PA-Queue-Ms"), 10, 32); err == nil {
 			b.ObserveQueue(time.Duration(ms) * time.Millisecond)
 		}
 	}
 	if resp.StatusCode == 422 && (r.PlanSearch || r.PlanMemory) {
+		observe.Failure(ctx, "invalid")
 		return "", nil
 	}
 	if resp.StatusCode == 429 {
+		observe.Failure(ctx, "busy")
 		return "", Busy
 	}
 	if resp.StatusCode == 424 {
+		observe.Failure(ctx, "not_ready")
 		return "", NotReady
 	}
 	if resp.StatusCode != 200 {

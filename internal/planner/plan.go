@@ -17,9 +17,12 @@ import (
 	"time"
 	"unicode"
 
+	"os"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/knowledge"
 	"personal-agent/internal/memory"
+	"personal-agent/internal/observe"
+	"personal-agent/internal/policy"
 	"personal-agent/internal/semantic"
 )
 
@@ -139,25 +142,48 @@ func Parameters(r chat.Request, model string) map[string]any {
 type Local struct{}
 
 func (Local) Complete(ctx context.Context, r chat.Request) (string, error) {
-	raw, _ := json.Marshal(Parameters(r, "qwen3.6:35b"))
-	req, e := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:11434/api/chat", bytes.NewReader(raw))
-	if e != nil {
-		return "", e
+	const primary = "qwen3.6:35b"
+	fast := strings.TrimSpace(os.Getenv("PA_FAST_MODEL"))
+	use := fast != "" && fast != primary && observe.Fast(r.Reason())
+	if use {
+		text, e := localCall(ctx, r, fast, "fast", false)
+		if e == nil || e == observe.ErrBudget || ctx.Err() != nil {
+			return text, e
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	res, e := chat.PrivateClient().Do(req)
-	if e != nil {
-		return "", chat.Offline
-	}
-	defer res.Body.Close()
-	var v struct{ Message struct{ Content string } }
-	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&v) != nil {
-		return "", chat.Offline
-	}
-	return v.Message.Content, nil
+	return localCall(ctx, r, primary, "primary", use)
+}
+func localCall(ctx context.Context, r chat.Request, model, tier string, fallback bool) (string, error) {
+	raw, _ := json.Marshal(Parameters(r, model))
+	return observe.Invoke(ctx, tier, r.Reason(), len(raw), fallback, func(ctx context.Context) (string, error) {
+		req, e := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:11434/api/chat", bytes.NewReader(raw))
+		if e != nil {
+			return "", e
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res, e := chat.PrivateClient().Do(req)
+		if e != nil {
+			return "", chat.Offline
+		}
+		defer res.Body.Close()
+		var v struct {
+			Message struct{ Content string }
+			Input   int `json:"prompt_eval_count"`
+			Output  int `json:"eval_count"`
+		}
+		if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&v) != nil {
+			return "", chat.Offline
+		}
+		observe.Usage(ctx, v.Input, v.Output)
+		if v.Message.Content == "" {
+			return "", chat.Offline
+		}
+		return v.Message.Content, nil
+	})
 }
 
 type Engine struct {
+	Owner  string // authenticated personal session, never model input
 	Model  chat.Model
 	Memory *memory.Service
 	Index  knowledge.Index
@@ -241,10 +267,18 @@ func (e Engine) Build(parent context.Context, project, goal string, at time.Time
 			action.Tool = available[0]
 		}
 		execute := tools[action.Tool]
+		name := action.Tool
 		if execute == nil {
-			return run, errors.New("未知工具")
+			name = "unknown"
 		}
+		verdict := policy.Evaluate(ctx, policy.Request{Channel: policy.Personal, Subject: e.Owner,
+			Owner: e.Owner, Tool: name, Risk: policy.Read, Mode: policy.On})
+		if execute == nil || verdict.Effect != policy.Allow {
+			return run, errors.New("未知工具或未获授权")
+		}
+		before := time.Now()
 		n, err := execute(action.Query)
+		observe.Step(ctx, action.Tool, before, err, n)
 		if err != nil {
 			return run, err
 		}

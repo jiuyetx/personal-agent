@@ -49,6 +49,13 @@ func TestIsolatedPostgres(t *testing.T) {
 	if _, err = adminDB.Exec(ctx, string(ddl)); err != nil {
 		t.Fatal(err)
 	}
+	ddl, err = os.ReadFile("../../deploy/webchat/tasks.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = adminDB.Exec(ctx, string(ddl)); err != nil {
+		t.Fatal(err)
+	}
 	key := make([]byte, 32)
 	rand.Read(key)
 	if _, err = openStore(ctx, dsn+"user=postgres dbname=pa_webchat_test", key); err == nil {
@@ -66,15 +73,17 @@ func TestIsolatedPostgres(t *testing.T) {
 	if res.Code != 401 || !validID.MatchString(res.Header().Get("X-Trace-Id")) {
 		t.Fatal("server wiring")
 	}
-	if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat.turns DISABLE ROW LEVEL SECURITY"); err != nil {
-		t.Fatal(err)
-	}
-	if _, closeUnsafe, err := Open(ctx, cfg); err == nil {
-		closeUnsafe()
-		t.Fatal("accepted database without RLS")
-	}
-	if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat.turns ENABLE ROW LEVEL SECURITY"); err != nil {
-		t.Fatal(err)
+	for _, table := range []string{"conversations", "turns", "grants", "tasks"} {
+		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat."+table+" DISABLE ROW LEVEL SECURITY"); err != nil {
+			t.Fatal(err)
+		}
+		if _, closeUnsafe, err := Open(ctx, cfg); err == nil {
+			closeUnsafe()
+			t.Fatal("accepted database without RLS", table)
+		}
+		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat."+table+" ENABLE ROW LEVEL SECURITY"); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	db, err := openStore(ctx, runtimeDSN, key)
@@ -82,6 +91,15 @@ func TestIsolatedPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.db.Close()
+	t.Run("WebTaskIsolation", func(t *testing.T) {
+		// Exercise row locking on separate connections during double approval.
+		parallel, err := openStore(t.Context(), strings.Replace(runtimeDSN, "pool_max_conns=1", "pool_max_conns=4", 1), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer parallel.db.Close()
+		testTaskIsolation(t, parallel, adminDB)
+	})
 	id := randomID()
 	for _, owner := range []int64{1001, 1002} {
 		if err := db.appendTurn(ctx, owner, id, turn{1, fmt.Sprint(owner), "private-answer"}); err != nil {

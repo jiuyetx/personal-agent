@@ -15,7 +15,7 @@ func (a *App) Plan(ctx context.Context, goal string, at time.Time) (planner.Run,
 		model = planner.Local{}
 	}
 	scorer, _ := a.Session.Store.(semantic.Scorer)
-	engine := planner.Engine{Index: a.Index, Memory: a.Session.Memory, Model: model, Scorer: scorer}
+	engine := planner.Engine{Owner: a.personalOwner(), Index: a.Index, Memory: a.Session.Memory, Model: model, Scorer: scorer}
 	return engine.Build(ctx, a.Project, goal, at)
 }
 func (a *App) preview(ctx context.Context, goal string) error {

@@ -10,9 +10,9 @@ a{color:#03675f}input,button,details{border:1px solid #d9e1e6;border-radius:8px;
 button{cursor:pointer;background:#03675f;color:white}input{width:min(35ch,55vw)}
 details{margin:8px 0;padding:14px}summary{cursor:pointer}summary::before{content:"▸"}details[open] summary::before{content:"▾"}
 time,p{color:#56697a}b{color:#03675f}.bad{color:#b63523}
-.row{display:grid;grid-template-columns:9em 1fr 7em;margin-top:12px;font:14px monospace}
+.row{display:grid;grid-template-columns:minmax(0,10em) 1fr 7em;margin-top:12px;font:14px monospace}
 .track{background:#eff2f4;border-radius:4px;height:12px}.bar{background:#158578;min-width:2px;height:100%;border-radius:4px}
-.bad .bar{background:#ce5331}strong{text-align:right}
+.bad .bar{background:#ce5331}strong{text-align:right}.row span{overflow-wrap:anywhere}
 </style>
 <header><h1>聊天链路</h1><form><input name="id" placeholder="Trace ID" aria-label="Trace ID"><button>查询</button></form></header>
 <p><a href="/">最近 100 条</a> · UTC · 保留 7 个自然日 · 展开查看各阶段耗时</p>
@@ -20,10 +20,25 @@ time,p{color:#56697a}b{color:#03675f}.bad{color:#b63523}
 <summary><time>{{.Start.UTC.Format "01-02 15:04:05"}}</time>
 <code><a href="/?id={{.ID}}">{{.ID}}</a></code>
 {{if .Status}}<b {{if ge .Status 400}}class="bad"{{end}}>HTTP {{.Status}}</b>
-<strong>{{printf "%.3f" (ms .Duration)}} ms</strong>{{else}}处理中或中断{{end}}</summary>
+<strong>{{printf "%.3f" (ms .Duration)}} ms</strong>{{else}}处理中或中断{{end}}
+{{if .Action}}<span>操作 {{.Action}}</span>{{end}}
+{{if .TaskStatus}}<b {{if or (eq .TaskStatus "failed") (eq .TaskStatus "stale")}}class="bad"{{end}}>任务 {{.TaskStatus}}</b>{{end}}</summary>
 {{$total := .Duration}}{{range .Spans}}
 <div class="row {{if not .OK}}bad{{end}}"><span>{{.Stage}}</span>
 <div class="track" title="开始于 +{{printf "%.3f" (ms .Offset)}} ms"><div class="bar" style="margin-left:{{pct .Offset $total}}%;width:{{pct .Duration $total}}%"></div></div>
-<strong>{{printf "%.3f" (ms .Duration)}} ms</strong></div>{{end}}</details>
+<strong>{{printf "%.3f" (ms .Duration)}} ms</strong></div>{{end}}
+{{if .Decisions}}<h3>策略决策</h3>{{end}}
+{{range .Decisions}}<p><b {{if eq .Effect "deny"}}class="bad"{{end}}>{{.Effect}}</b>
+· {{.Tool}} · {{.Reason}} · +{{printf "%.3f" (ms .Offset)}} ms · 耗时 {{printf "%.3f" (ms .Duration)}} ms</p>{{end}}
+{{if .Events}}<h3>任务执行记录</h3>{{end}}
+{{range .Events}}<p><time>{{.At.UTC.Format "15:04:05.000000"}}</time>
+{{if .Step}}· 步骤 {{.Step}}{{end}} · {{if .Compensating}}补偿 · {{end}}<b>{{.Kind}}</b>
+{{if .Attempt}}· 第 {{.Attempt}} 次{{end}}{{if .Code}} · {{.Code}}{{end}}
+{{if .DurationUS}} · 耗时 {{printf "%.3f" (ms .DurationUS)}} ms{{end}}</p>{{end}}
+{{range .Calls}}<p>{{.Tier}} / {{.Reason}} {{if .Fallback}}回退{{end}}
+{{if not .OK}}<span class="bad">{{.Failure}}</span>{{end}}
+· {{printf "%.2f" (ms .Duration)}} ms {{if .TTFT}}· 首字 {{printf "%.2f" (ms .TTFT)}} ms{{end}}
+· 输入 {{.Input}} / 输出 {{.Output}} Token {{if .Estimated}}（估算）{{end}}
+{{with .Cost}}· 约 ¥{{.}}{{end}}</p>{{end}}</details>
 {{else}}<p>未找到链路。</p>{{end}}
 </html>

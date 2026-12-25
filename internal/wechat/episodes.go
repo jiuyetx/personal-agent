@@ -138,7 +138,7 @@ func (b *bot) recallEpisode(ctx context.Context, id, line, token string, now tim
 	if b.cloud == nil {
 		return send(b.continueEpisode(ctx, line))
 	}
-	b.Jobs = append(b.Jobs, job{ID: id, Line: line, Project: b.Project, Token: token, Created: now})
+	b.Jobs = append(b.Jobs, job{Trace: enqueueTrace(ctx), ID: id, Line: line, Project: b.Project, Token: token, Created: now})
 	if err = b.save(); err != nil {
 		return err
 	}

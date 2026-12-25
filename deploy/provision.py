@@ -12,7 +12,12 @@ os.umask(0o077)
 base=pathlib.Path.home()/'.config/personal-agent'
 base.mkdir(mode=0o700, parents=True, exist_ok=True)
 ssh=['ssh','-oBatchMode=yes','-oStrictHostKeyChecking=yes','-F',str(base/'ssh.conf')]
-db=ssh+[required("PA_DB_SSH_HOST") if os.getenv("PA_DB_SSH_HOST") else "osaka-db"]
+if not os.getenv("PA_DB_SSH_HOST") and (base/"db-host").is_file():
+    os.environ["PA_DB_SSH_HOST"]=(base/"db-host").read_text().strip()
+redis_file=required("PA_REDIS_CONFIG")
+if not re.fullmatch(r"/etc/redis/[a-zA-Z0-9_-]+[.]conf", redis_file):
+    raise SystemExit("Expected a Redis configuration file")
+db=ssh+[required("PA_DB_SSH_HOST")]
 mq=ssh.copy()
 if os.getenv("PA_MQ_HOST_KEY_ALIAS"):
     mq.append("-oHostKeyAlias="+required("PA_MQ_HOST_KEY_ALIAS"))
@@ -42,7 +47,7 @@ for name in ['cloud','postgres']:
     f=d/(name+'.json')
     f.write_text(json.dumps(data[name]))
     os.chown(f,u.pw_uid,u.pw_gid)
-conf=pathlib.Path('/etc/redis/osaka.conf')
+conf=pathlib.Path(data['redis_file'])
 password=next(shlex.split(s)[1] for s in conf.read_text().splitlines() if s.startswith('requirepass '))
 h=hashlib.sha256(data['cloud']['Redis'].encode()).hexdigest()
 rules=['on','#'+h,'~pa:*','+get','+set','+del','+expire','+ping','+eval']
@@ -55,4 +60,4 @@ if line not in conf.read_text().splitlines():
     with conf.open('a') as f:f.write('\n'+line+'\n')
 '''
 pg=json.loads((base/'postgres.json').read_text())
-run(db,'sudo python3 -c '+shlex.quote(setup),json.dumps(dict(cloud=cfg,postgres={**{k:v for k,v in pg.items() if k.lower() in ('user','password','database')},'local':True})))
+run(db,'sudo python3 -c '+shlex.quote(setup),json.dumps(dict(redis_file=redis_file,cloud=cfg,postgres={**{k:v for k,v in pg.items() if k.lower() in ('user','password','database')},'local':True})))

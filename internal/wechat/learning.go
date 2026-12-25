@@ -85,6 +85,7 @@ func learningSnapshots(raw []byte, captured time.Time) ([]learning.Event, error)
 			events = append(events, learning.Event{
 				Scope: learning.Scope{Project: p.Project}, Kind: learning.Imported,
 				Root: root, Step: current, DueDate: p.Date,
+				PlannedMinutes: p.Steps[i].Minutes, ActualMinutes: p.ActualMinutes[step],
 				OccurredAt: captured, RecordedAt: captured,
 				Snapshot: &learning.Snapshot{OriginalDueDate: date, CompletedAt: p.Completed[step]},
 			})
@@ -110,18 +111,18 @@ func snapshotRoot(plans map[string]*planner.Run, p *planner.Run, step int) (lear
 	return learning.StepRef{PlanID: p.ID, Step: step}, p.Date
 }
 
-func (b *bot) recordLearning(kind learning.EventKind, ref learning.StepRef, at time.Time, date string, next *learning.StepRef, topic string) {
+func (b *bot) recordLearning(e learning.Event, at time.Time) {
 	if b.events == nil {
 		return
 	}
-	*b.events = append(*b.events, learning.Event{
-		Scope: learning.Scope{Project: b.Project}, Kind: kind,
-		Root: ref, Step: ref, Next: next, DueDate: date, Topic: topic, OccurredAt: at, RecordedAt: at,
-	})
+	e.Project, e.Root = b.Project, e.Step
+	e.OccurredAt, e.RecordedAt = at, at
+	*b.events = append(*b.events, e)
 }
 
 func (b *bot) applyLearning(ctx context.Context, id, key, line, token string, now, sourceAt time.Time) error {
-	raw, err := b.db.ApplyWechatLearning(ctx, b.app.Session.ID, key, func(previous []byte) ([]byte, []learning.Event, error) {
+	allowed := b.coachChangesAllowed(ctx, line, now)
+	raw, err := b.db.ApplyWechatLearning(ctx, b.app.Session.ID, key, now, func(previous []byte) ([]byte, []learning.Event, error) {
 		draft := bot{app: b.app}
 		if err := draft.restoreDatabaseState(previous); err != nil {
 			return nil, nil, err
@@ -132,6 +133,20 @@ func (b *bot) applyLearning(ctx context.Context, id, key, line, token string, no
 			}
 		}
 		draft.markSeen(id, token)
+		var denial string
+		switch {
+		case b.Project != draft.Project:
+			denial = staleReview
+		case isCoachChoice(line) && draft.CoachSettings[draft.Project].Disabled:
+			denial = coachDisabled
+		case !allowed:
+			denial = evaluationHeld
+		}
+		if denial != "" {
+			draft.queue(denial, token)
+			next, err := draft.state.databaseJSON()
+			return next, nil, err
+		}
 		var events []learning.Event
 		draft.events = &events
 		reply, handled := draft.workflowCommand(line, now)
@@ -141,7 +156,7 @@ func (b *bot) applyLearning(ctx context.Context, id, key, line, token string, no
 		for i := range events {
 			events[i].SourceAt = sourceAt
 		}
-		draft.queue(reply, token)
+		draft.queueGuarded(reply, token, &reviewCitationGuard{Project: draft.Project})
 		next, err := draft.state.databaseJSON()
 		return next, events, err
 	})
@@ -187,6 +202,6 @@ func (b *bot) learn(ctx context.Context, id, key, line, token string, now time.T
 		b.LearningQuery = &analytics.Conversation{Scope: scope, Query: *result.Query}
 	}
 	b.markSeen(id, token)
-	b.queue(result.Text, token)
+	b.queueReview(result.Text, token, &reviewCitationGuard{Project: scope.Project, Sources: result.Sources}, now)
 	return b.save()
 }

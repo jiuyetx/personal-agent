@@ -30,6 +30,7 @@ type Conversation struct {
 
 var ErrContext = errors.New("当前项目没有可继续的查询，请先问一个带周期和指标的问题，例如「上周完成率」")
 var ErrFollowup = errors.New("请明确追问条件，例如「只看 Go 主题」「换成上周」「按周拆开」或「换成按时完成率」")
+var ErrDifficulty = errors.New("请明确追问条件，当前未采集任务难度，可按主题、日期或任务查看")
 
 func Topic(input string) (string, bool) {
 	label := strings.ToLower(strings.TrimSpace(input))
@@ -64,19 +65,31 @@ func Resolve(question string, scope learning.Scope, previous *Conversation, at t
 	if err == nil {
 		return fresh, nil
 	}
-	if errors.Is(err, ErrTimeSpent) || len([]rune(question)) > 128 || strings.ContainsFunc(question, unicode.IsControl) {
+	if !errors.Is(err, ErrQuestion) || len([]rune(question)) > 128 || strings.ContainsFunc(question, unicode.IsControl) {
 		return Query{}, err
 	}
 	text := cleanQuestion(question)
-	// A complete question can include a group after a comma.
-	if first, next, ok := strings.Cut(strings.ReplaceAll(text, "，", ","), ","); ok {
-		if group, valid := dimensions[next]; valid {
-			q, e := Parse(first, at)
-			if e != nil {
-				return Query{}, e
-			}
-			q.Group = group
-			return q, nil
+	// A complete question can end in one grouping phrase, with an optional comma.
+	for suffix, group := range dimensions {
+		first, ok := strings.CutSuffix(text, suffix)
+		if !ok || first == "" || group == "" {
+			continue
+		}
+		first = strings.TrimSuffix(strings.TrimSuffix(first, ","), "，")
+		q, e := Parse(first, at)
+		if e != nil {
+			return Query{}, e
+		}
+		if q.CarryView != "" && q.Group != group {
+			return Query{}, ErrFollowup
+		}
+		q.Group = group
+		return q, q.validate()
+	}
+	if previous != nil && previous.Scope == scope && previous.Query.validate() == nil {
+		switch text {
+		case "给我按难度排序", "按难度排序", "按难度从高到低排序", "按难度从低到高排序":
+			return Query{}, ErrDifficulty
 		}
 	}
 	group, by := dimensions[text]
@@ -97,13 +110,16 @@ func Resolve(question string, scope learning.Scope, previous *Conversation, at t
 	q := previous.Query
 	switch {
 	case by:
+		if q.Group != group {
+			q.CarryView = ""
+		}
 		q.Group = group
 	case all:
 		q.Topic = ""
 	default:
 		if metric, ok := metrics[operand]; ok && !strings.HasPrefix(text, "只看") {
-			q.Metric = metric
-			return q, nil
+			q.Metric, q.CarryView = metric, ""
+			return q, q.validate()
 		}
 		start, end, rest, e := period(operand, at)
 		if e == nil {
@@ -127,6 +143,10 @@ func Resolve(question string, scope learning.Scope, previous *Conversation, at t
 		if !ok {
 			return Query{}, ErrFollowup
 		}
+		if q.CarryView == LeadingTopics {
+			// A single topic asks for its actual count, including zero.
+			q.CarryView = ""
+		}
 		q.Topic = label
 	}
 	return q, q.validate()
@@ -142,6 +162,19 @@ type Table struct {
 	Truncated bool
 }
 
+// A wholly unmeasured cohort should not replace the last useful query.
+func (q Query) MissingDuration(table Table) bool {
+	if q.Metric != ActualMinutes && q.Metric != PlannedMinutes {
+		return false
+	}
+	for _, r := range table.Rows {
+		if q.Metric == ActualMinutes && r.TimedCount > 0 || q.Metric == PlannedMinutes && r.PlannedCount > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (q Query) FormatTable(table Table) string {
 	end, _ := parseDate(q.End)
 	topic := q.Topic
@@ -149,11 +182,32 @@ func (q Query) FormatTable(table Table) string {
 		topic = "全部主题"
 	}
 	title := fmt.Sprintf("%s 至 %s（北京时间） · %s", q.Start, end.AddDate(0, 0, -1).Format(time.DateOnly), topic)
+	if q.MissingDuration(table) {
+		if table.Truncated {
+			return fmt.Sprintf("%s\n仅显示前 %d 行，所示任务的时长未知，请缩小日期或主题范围。", title, TableLimit)
+		}
+		if q.Metric == ActualMinutes {
+			return title + "\n当前未采集实际学习用时（所示范围），时长未知。完成时可发 /done 计划编号 步骤编号 实际分钟。"
+		}
+		return title + "\n所示范围内的计划时长未知。"
+	}
 	if len(table.Rows) == 0 || q.Group == "" && table.Rows[0].Due == 0 {
+		switch q.CarryView {
+		case RepeatedTasks:
+			return title + "\n该范围暂无顺延至少两次的已到期根任务。仅统计首次到期日在该范围内的完整事件任务。"
+		case LeadingTopics:
+			return title + "\n该范围暂无可排名的顺延记录。仅统计首次到期日在该范围内且已到期的完整事件任务。"
+		}
 		return title + "\n该范围暂无已到期的完整事件任务。旧计划快照可用 /learn week 查看。"
 	}
 	var out strings.Builder
 	fmt.Fprintln(&out, title)
+	switch q.CarryView {
+	case RepeatedTasks:
+		fmt.Fprintln(&out, "反复顺延 · 截至查询时同一根任务至少顺延两次，按次数降序")
+	case LeadingTopics:
+		fmt.Fprintln(&out, "顺延最多的主题 · 截至查询时按顺延事件数比较，含并列第一")
+	}
 	heading := map[Group]string{"": "范围", ByTopic: "主题", ByDay: "到期日", ByWeek: "到期周（周一）", ByTask: "根任务"}[q.Group]
 	if q.Metric == Overview {
 		fmt.Fprintf(&out, "%s | 到期 | 完成 | 按时 | 逾期补完 | 顺延任务/次数\n", heading)
@@ -171,6 +225,10 @@ func (q Query) FormatTable(table Table) string {
 	}
 	out.WriteString("口径：按根任务首次到期日分组，仅统计已到期且有完整事件的任务。")
 	switch q.Metric {
+	case ActualMinutes:
+		out.WriteString("只加总当前已完成且本人填报的分钟数，按首次到期日归属。未计时的完成项用时未知。")
+	case PlannedMinutes:
+		out.WriteString("只加总首次确认时记录的计划分钟数，缺失时长未知。")
 	case Completed, CompletionRate:
 		out.WriteString("完成按截至查询时的状态，完成率为完成数 ÷ 到期数。")
 	case OnTime, OnTimeRate:
@@ -186,12 +244,22 @@ func (q Query) FormatTable(table Table) string {
 }
 
 func metricName(m Metric) string {
-	return map[Metric]string{Due: "到期任务数", Completed: "完成任务数", OnTime: "按时完成数", Late: "逾期补完数",
+	return map[Metric]string{ActualMinutes: "实际用时", PlannedMinutes: "计划时长", Due: "到期任务数", Completed: "完成任务数", OnTime: "按时完成数", Late: "逾期补完数",
 		Carried: "顺延任务数", Carries: "顺延次数", CompletionRate: "完成率", OnTimeRate: "按时完成率", CarryRate: "顺延率"}[m]
 }
 
 func metricValue(m Metric, c Counts) string {
 	switch m {
+	case ActualMinutes:
+		if c.TimedCount == 0 {
+			return "未知"
+		}
+		return fmt.Sprintf("%d 分钟（已计时 %d/%d 项完成任务）", c.ActualMinutes, c.TimedCount, c.Completed)
+	case PlannedMinutes:
+		if c.PlannedCount == 0 {
+			return "未知"
+		}
+		return fmt.Sprintf("%d 分钟（有记录 %d/%d 项）", c.PlannedMinutes, c.PlannedCount, c.Due)
 	case CompletionRate:
 		return percentage(c.Completed, c.Due)
 	case OnTimeRate:

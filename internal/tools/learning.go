@@ -75,7 +75,7 @@ type MetricsReader interface {
 }
 
 type NoteReader interface {
-	SearchProject(query, project string, limit int) ([]knowledge.Hit, error)
+	SearchProjectAt(query, project string, limit int, at time.Time) ([]knowledge.Hit, []knowledge.Revision, error)
 }
 
 type QuizSummary struct {
@@ -92,6 +92,7 @@ type Result struct {
 	Text      string
 	Duplicate bool
 	Query     *analytics.Query
+	Sources   []knowledge.Revision
 }
 
 type handler func(context.Context, learning.Scope, []byte, time.Time, *analytics.Conversation) (Result, string)
@@ -236,7 +237,7 @@ func progressTool(reader ProgressReader) handler {
 }
 
 func notesTool(reader NoteReader) handler {
-	return func(ctx context.Context, scope learning.Scope, raw []byte, _ time.Time, _ *analytics.Conversation) (Result, string) {
+	return func(ctx context.Context, scope learning.Scope, raw []byte, at time.Time, _ *analytics.Conversation) (Result, string) {
 		query, ok := argument(raw, "query")
 		if !ok || query == "" || len(strings.Fields(query)) > 16 || !strings.ContainsFunc(query, func(r rune) bool {
 			return unicode.IsLetter(r) || unicode.IsDigit(r)
@@ -250,7 +251,7 @@ func notesTool(reader NoteReader) handler {
 			return Result{Outcome: Failed, Text: "查询已超时，请稍后重试。"}, "timeout"
 		}
 		const limit = 3
-		hits, err := reader.SearchProject(query, scope.Project, limit)
+		hits, refs, err := reader.SearchProjectAt(query, scope.Project, limit, at)
 		if err != nil {
 			return Result{Outcome: Failed, Text: "精选笔记暂时无法查询，请稍后重试。"}, "backend_error"
 		}
@@ -263,11 +264,17 @@ func notesTool(reader NoteReader) handler {
 		if len(hits) == 0 {
 			return Result{Outcome: OK, Text: "当前项目未找到相关的精选笔记。"}, "empty"
 		}
+		if len(refs) != len(hits) || len(hits) > limit {
+			return Result{Outcome: Failed, Text: "无法核对笔记版本。"}, "invalid_result"
+		}
 		fmt.Fprintln(&out, "以下为当前项目的笔记摘录")
-		for _, h := range hits[:min(limit, len(hits))] {
+		for i, h := range hits {
+			if h.ID == "" || refs[i].ID != h.ID || refs[i].Fingerprint == "" {
+				return Result{Outcome: Failed, Text: "无法核对笔记版本。"}, "invalid_result"
+			}
 			fmt.Fprintf(&out, "[%s] %s\n  %s\n", excerpt(h.ID, 80), excerpt(h.Title, 100), excerpt(h.Snippet, 200))
 		}
-		return Result{Outcome: OK, Text: strings.TrimSpace(out.String())}, "success"
+		return Result{Outcome: OK, Text: strings.TrimSpace(out.String()), Sources: refs}, "success"
 	}
 }
 
@@ -328,6 +335,9 @@ func metricsTool(reader MetricsReader) handler {
 		}
 		if err != nil {
 			return Result{Outcome: Failed, Text: "学习指标暂时无法查询，请稍后重试。"}, "backend_error"
+		}
+		if q.MissingDuration(table) {
+			return Result{Outcome: OK, Text: q.FormatTable(table)}, "empty"
 		}
 		return Result{Outcome: OK, Text: q.FormatTable(table), Query: &q}, "success"
 	}

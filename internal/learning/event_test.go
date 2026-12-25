@@ -140,3 +140,57 @@ func TestWeeklyReportDeadlineAndCohort(t *testing.T) {
 		})
 	}
 }
+
+func TestWeeklyMinutes(t *testing.T) {
+	c := testEvent("confirm", 1, Confirmed, instant(14, 9))
+	c.DueDate, c.PlannedMinutes = "2026-12-14", 20
+	d := testEvent("done", 2, Completed, instant(14, 10))
+	d.ActualMinutes = 31
+	undo := testEvent("undo", 3, Undone, instant(15, 9))
+	carry := testEvent("carry", 4, Carried, instant(16, 9))
+	carry.Next, carry.DueDate = &StepRef{PlanID: "next-week", Step: 3}, "2026-12-21"
+	redone := testEvent("redone", 5, Completed, instant(21, 9))
+	redone.Step, redone.ActualMinutes = *carry.Next, 16
+	redone.RecordedAt = instant(21, 11)
+	legacy := testEvent("old", 6, Confirmed, instant(14, 9))
+	legacy.DueDate = c.DueDate
+	legacy.Step.Step, legacy.Root.Step = 2, 2
+	untimed := testEvent("untimed", 7, Completed, instant(14, 10))
+	untimed.Step, untimed.Root = legacy.Step, legacy.Root
+	events := []Event{redone, d, c, d, carry, undo, legacy, untimed}
+	for _, tc := range []struct {
+		at     time.Time
+		actual int
+		msg    string
+	}{
+		{instant(15, 0), 31, "实际用时已记录 31 分钟（1/2 项，其余未知）"},
+		{instant(15, 9), 0, "实际用时未知"},
+		{instant(21, 10), 0, "实际用时未知"},
+		{instant(21, 11), 16, "实际用时已记录 16 分钟（1/2 项，其余未知）"},
+	} {
+		r, err := WeeklyReport(events, testScope, instant(14, 9), tc.at)
+		if err != nil || r.PlannedCount != 1 || r.PlannedMinutes != 20 || r.ActualMinutes != tc.actual ||
+			r.TimedCount != min(tc.actual, 1) || !strings.Contains(r.String(), tc.msg) ||
+			!strings.Contains(r.String(), "计划用时已记录 20 分钟（1/2 项，其余未知）") {
+			t.Fatalf("as of %s: %+v, err=%v", tc.at, r, err)
+		}
+	}
+	otherWeek, err := WeeklyReport(events, testScope, instant(21, 9), instant(23, 9))
+	if err != nil || otherWeek.PlannedCount != 0 || otherWeek.TimedCount != 0 {
+		t.Fatal(otherWeek, err)
+	}
+	for _, invalid := range []struct {
+		event           Event
+		planned, actual int
+	}{
+		{c, -1, 0}, {c, 241, 0}, {c, 20, 12},
+		{d, 20, 0}, {d, 0, -1}, {d, 0, MaxActualMinutes + 1}, {undo, 0, 9},
+	} {
+		input := []Event{c, d, undo}
+		bad := &input[invalid.event.Sequence-1]
+		bad.PlannedMinutes, bad.ActualMinutes = invalid.planned, invalid.actual
+		if _, err := Replay(input, testScope, instant(16, 0)); err == nil {
+			t.Errorf("accepted invalid event %+v", *bad)
+		}
+	}
+}

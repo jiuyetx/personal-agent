@@ -74,6 +74,7 @@ type Planner interface {
 }
 
 type Result struct {
+	Trace       []TraceStep
 	Mode        Mode
 	At          time.Time
 	Progress    learning.Report
@@ -100,12 +101,15 @@ func New(data Data, finder EvidenceFinder, planner Planner) *Engine {
 }
 
 type observed[T any] struct {
-	data    T
-	err     error
-	invoked bool
+	data     T
+	err      error
+	invoked  bool
+	duration time.Duration
 }
 
-func read[T any](ctx context.Context, e *Engine, budget time.Duration, f func(context.Context) (T, error)) observed[T] {
+func read[T any](ctx context.Context, e *Engine, budget time.Duration, f func(context.Context) (T, error)) (result observed[T]) {
+	start := time.Now()
+	defer func() { result.duration = time.Since(start) }()
 	sub, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	select {
@@ -138,7 +142,7 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 		progress = read(ctx, e, e.readTimeout, func(sub context.Context) (learning.Report, error) {
 			report, err := e.data.LearningReport(sub, r.Scope, r.At, r.At)
 			if err == nil && report.Scope != r.Scope {
-				err = fmt.Errorf("进度范围异常")
+				err = errScope
 			}
 			return report, err
 		})
@@ -147,7 +151,7 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 		mistake = read(ctx, e, e.readTimeout, func(sub context.Context) (Mistake, error) {
 			m, err := e.data.LatestStudyMistake(sub, r.Scope, r.At)
 			if err == nil && m.ID != "" && m.Scope != r.Scope {
-				err = fmt.Errorf("测验范围异常")
+				err = errScope
 			}
 			return m, err
 		})
@@ -166,9 +170,10 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 		readProgress()
 		readMistakeAndEvidence()
 	}
-	if parent.Err() != nil {
-		return Result{}, parent.Err()
-	}
+	// Merge observations after joining both readers. The parallel branches
+	// never append to a shared slice.
+	res.Trace = []TraceStep{progress.trace("progress"), mistake.trace("quiz")}
+	res.Trace = append(res.Trace, NoteTrace(evidence.trace("notes"), evidence.data)...)
 	for _, item := range []struct {
 		name   string
 		called bool
@@ -188,12 +193,20 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 	}
 	if mistake.err == nil {
 		res.Mistake = mistake.data
+		if res.Mistake.ID == "" {
+			res.Trace[1].Outcome = "empty"
+		} else {
+			res.Trace[1].Evidence = []string{res.Mistake.ID}
+		}
 	}
-	if evidence.err == nil {
+	if evidence.err == nil && evidence.invoked {
 		res.Evidence = evidence.data
 	}
 	if evidence.invoked && evidence.data.Retried {
 		res.Calls++
+	}
+	if parent.Err() != nil {
+		return Result{Trace: res.Trace, Calls: res.Calls}, parent.Err()
 	}
 	// All inputs are immutable observations when they reach the planner.
 	required, reason := Recall, "no_confirmed_gap"
@@ -216,20 +229,36 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 		cards = append(cards, Review)
 	}
 	input := PlannerInput{Minutes: r.Minutes, Cards: cards, Required: required, Reason: reason}
-	res.Steps = fixedPlan(input)
+	fixed := func(outcome string) {
+		start := time.Now()
+		res.Steps = fixedPlan(input)
+		res.Trace = append(res.Trace, TraceStep{Name: "fixed", Outcome: outcome, Duration: time.Since(start)})
+	}
 	if r.Mode == Fixed {
+		fixed("ok")
 		return res, nil
 	}
-	if e.planner != nil && ctx.Err() == nil {
+	if e.planner == nil || ctx.Err() != nil {
+		outcome := "not_configured"
+		if ctx.Err() != nil {
+			outcome = TraceOutcome(ctx.Err())
+		}
+		res.Trace = append(res.Trace, TraceStep{Name: "schedule", Outcome: outcome})
+	} else {
 		for attempt := 0; attempt < 2; attempt++ {
 			input.Retry = attempt > 0
 			got := read(ctx, e, e.planTimeout, func(sub context.Context) ([]Step, error) { return e.planner.Plan(sub, input) })
+			name := "schedule"
+			if input.Retry {
+				name = "schedule_retry"
+			}
+			res.Trace = append(res.Trace, got.trace(name))
 			if got.invoked {
 				res.Calls++
 				res.Replanned = input.Retry
 			}
 			if parent.Err() != nil {
-				return Result{}, parent.Err()
+				return Result{Trace: res.Trace, Calls: res.Calls}, parent.Err()
 			}
 			if got.err != nil {
 				break
@@ -238,12 +267,14 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 				res.Steps = got.data
 				return res, nil
 			}
+			res.Trace[len(res.Trace)-1].Outcome = "invalid"
 			if ctx.Err() != nil {
 				break
 			}
 		}
 	}
 	res.Fallback = true
+	fixed("fallback")
 	return res, nil
 }
 
@@ -329,7 +360,7 @@ func (f IndexFinder) Find(ctx context.Context, s learning.Scope, at time.Time, m
 	}
 	r, err := f.Engine.Run(ctx, s.Project, at, g, reviewrag.Agentic)
 	if err == nil && len(r.Revisions) > 0 && !f.Engine.Index.Current(s.Project, r.Revisions, time.Now()) {
-		return reviewrag.Result{Retried: r.Retried}, fmt.Errorf("笔记版本已变化")
+		return reviewrag.Result{Retried: r.Retried, FirstDuration: r.FirstDuration}, errStale
 	}
 	return r, err
 }

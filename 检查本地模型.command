@@ -1,6 +1,6 @@
 #!/bin/zsh
 set -eu
-ssh -F "$HOME/.config/personal-agent/ssh.conf" osaka-db 'sudo -H -u personal-agent python3 -' <<'PY'
+ssh -F "$HOME/.config/personal-agent/ssh.conf" "${PA_DB_SSH_HOST:-$(cat "$HOME/.config/personal-agent/db-host")}" 'sudo -H -u personal-agent python3 -' <<'PY'
 from pathlib import Path
 import urllib.request as u, json
 folder=Path.home()/'.config/personal-agent'

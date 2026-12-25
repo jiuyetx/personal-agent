@@ -34,14 +34,24 @@ func displayQR(path string) {
 
 type delivery struct {
 	Review          *reviewCitationGuard `json:",omitempty"`
+	CoachID         string               `json:",omitempty"`
+	CoachLast       bool                 `json:",omitempty"`
+	TrialID         string               `json:",omitempty"`
 	ID, Text, Token string
 	Attempts        int
 	Next            time.Time
 }
 type state struct {
-	LearningPollAt         time.Time `json:",omitzero"`
+	CoachSettings          map[string]coachSetting `json:",omitempty"`
+	CoachTraces            map[string]coachTrace   `json:",omitempty"`
+	LearningPollAt         time.Time               `json:",omitzero"`
 	DataOps                dataOpsSettings
-	LearningQuery          *analytics.Conversation `json:",omitempty"`
+	CoachProposals         map[string]coachProposal `json:",omitempty"`
+	CoachUsage             map[string]*coachUsage   `json:",omitempty"`
+	Trials                 map[string]*projectTrial `json:",omitempty"`
+	Retests                map[string]retestCycle   `json:",omitempty"`
+	MistakeDrafts          map[string]mistakeDraft  `json:",omitempty"`
+	LearningQuery          *analytics.Conversation  `json:",omitempty"`
 	Digest                 digestSettings
 	Plans                  []planner.Run
 	Jobs                   []job
@@ -206,14 +216,27 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 		return nil
 	}
 	key := fmt.Sprintf("pa:seen:%x", sha256.Sum256([]byte(id)))
-	cmd := strings.Fields(line)[0]
+	if b.learningTools != nil {
+		line = b.learningShortcut(line, now)
+	}
+	fields := strings.Fields(line)
+	cmd := fields[0]
 	switch cmd {
-	case "/quiz", "/answer":
+	case "/mistake":
+		return b.mistakeCommand(ctx, id, key, line, m.Token, now)
+	case "/quiz", "/answer", "/retest":
 		if !isQuizExplain(line) {
 			return b.quizCommand(ctx, id, key, line, m.Token, now)
 		}
 	case "/approve", "/done", "/undo", "/carry":
 		if b.db != nil {
+			return b.applyLearning(ctx, id, key, line, m.Token, now, messageSourceTime(m.CreatedMS, now))
+		}
+	case "/coach":
+		if len(fields) >= 2 && fields[1] == "review" {
+			return b.quizCommand(ctx, id, key, line, m.Token, now)
+		}
+		if b.db != nil && (isCoachChoice(line) || isCoachSkip(line)) {
 			return b.applyLearning(ctx, id, key, line, m.Token, now, messageSourceTime(m.CreatedMS, now))
 		}
 	}
@@ -230,6 +253,16 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 	}
 
 	b.markSeen(id, m.Token)
+	if cmd == "/coach" && len(fields) == 2 {
+		if reply, handled := b.coachControl(fields[1]); handled {
+			b.queueGuarded(reply, m.Token, &reviewCitationGuard{Project: b.Project})
+			return b.save()
+		}
+	}
+	if cmd == "/trial" {
+		b.runTrial(ctx, line, m.Token, now)
+		return b.save()
+	}
 	if cmd == "/dataops" {
 		b.queue(b.dataOpsCommand(ctx, line, now), m.Token)
 		return b.save()
@@ -254,6 +287,10 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 	if isCoach(line) {
 		if _, _, ok := parseCoach(line); !ok {
 			b.queue(coachHelp, m.Token)
+			return b.save()
+		}
+		if b.CoachSettings[b.Project].Disabled {
+			b.queueGuarded("教练已关闭，使用原推荐。\n"+b.recommend(now), m.Token, &reviewCitationGuard{Project: b.Project})
 			return b.save()
 		}
 		if b.cloud != nil {
@@ -291,7 +328,7 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 	if b.cloud != nil {
 		defer func() { b.cloud.cache.Set(ctx, key, "1", 24*time.Hour) }()
 		if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") || strings.HasPrefix(line, "/plan ") || isQuizExplain(line) || isCoach(line) {
-			b.Jobs = append(b.Jobs, job{ID: id, Line: line, Project: b.Project, Token: m.Token, Created: now})
+			b.Jobs = append(b.Jobs, job{ID: id, Line: line, Project: b.Project, Token: m.Token, Created: now, CoachEpoch: b.CoachSettings[b.Project].Epoch})
 			if e := b.save(); e != nil {
 				return e
 			}
@@ -307,8 +344,8 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 		}
 	}
 	if isCoach(line) {
-		reply, guard := b.coach(ctx, line, now)
-		b.queueReview(reply, m.Token, guard, now)
+		reply, guard, proposal := b.coach(ctx, line, now)
+		b.queueCoach(reply, m.Token, guard, proposal, now)
 		return b.save()
 	}
 	if isQuizExplain(line) {
@@ -328,7 +365,7 @@ func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
 	cmd, _, _ := strings.Cut(line, " ")
 	switch cmd {
 	case "/help":
-		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/learn week [日期] 查询周报，/learn notes 关键词 查笔记，/learn quiz [考点] 查测验\n/learn ask 上周完成率，接着 /learn ask 按主题拆开\n/quiz [考点] 领题，/answer 题号 答案，/quiz history 查看答卷，/quiz explain 题号 查错题的原理和反例\n/coach 45 按学习进度、错题和笔记建议复习安排\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/dataops 查数据水位，/dataops on 开启异常预警\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
+		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 [实际分钟] 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/learn week [日期] 查询周报，/learn notes 关键词 查笔记，/learn quiz [考点] 查测验\n/learn ask 上周完成率，接着 /learn ask 按主题拆开\n/quiz [考点] 领题，/quiz diagnose 计划编号 [考点] 做首次诊断，/quiz code go 练习代码题，/answer 题号 答案，/quiz history 查看答卷，/quiz explain 题号 查错题的原理和反例\n/coach 45 查归因和复习草稿，/coach 45 recap 加看近两周顺延和隔周错题；选方案后用 /approve 确认，/coach 45 multi 查看笔记复习建议，/coach stats 查看采纳率\n/coach review 汇总试用、正式采纳和七天复测\n/coach trace 查看运行步骤，/coach on 或 /coach off 切换当前项目教练\n/trial guide 体验 Go 并发四轮对照，/trial stats 查进度，/trial review 复盘配对\n/retest 查看七天复测；/mistake 校对由本机截图识别生成的错题\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/dataops 查数据水位，/dataops on 开启异常预警\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
 	case "/remind", "/daily", "/reminders", "/cancel":
 		return b.schedule(line, now)
 	case "/search", "/read", "/ask", "/agent", "/recall", "/project", "/history", "/reset", "/remember", "/memories", "/pending":
@@ -359,6 +396,7 @@ func (b *bot) flush(ctx context.Context, now time.Time) error {
 			break
 		}
 		b.checkReview(d, now)
+		b.checkTrial(d, now)
 		msg := object{"from_user_id": "", "to_user_id": b.Account.Owner, "client_id": d.ID, "message_type": 2, "message_state": 2, "item_list": []object{{"type": 1, "text_item": object{"text": d.Text}}}}
 		if d.Token != "" {
 			msg["context_token"] = d.Token
@@ -379,6 +417,8 @@ func (b *bot) flush(ctx context.Context, now time.Time) error {
 			}
 			fmt.Fprintln(os.Stderr, "微信发送失败，已达五次上限，放弃本段", e)
 		}
+		b.recordCoachDelivery(d, now, e == nil)
+		b.recordTrialDelivery(d, e == nil)
 		b.Pending = b.Pending[1:]
 		if e = b.save(); e != nil {
 			return e

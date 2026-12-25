@@ -23,14 +23,16 @@ import (
 
 type cloudConfig struct{ Redis, Rabbit, Broker, URL string }
 type job struct {
+	CoachEpoch               uint64 `json:",omitempty"`
 	ID, Line, Project, Token string
 	Created                  time.Time
 }
 type response struct {
-	plan   *planner.Run
-	msg    amqp.Delivery
-	answer string
-	review *reviewCitationGuard
+	plan     *planner.Run
+	msg      amqp.Delivery
+	answer   string
+	review   *reviewCitationGuard
+	proposal *coachProposal
 }
 type cloud struct {
 	db     *postgres.Store
@@ -221,15 +223,20 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 			continue
 		}
 		c := b.cloud
+		if isCoach(j.Line) && !b.coachEpochValid(j.Project, j.CoachEpoch) {
+			return b.finish(response{msg: m, answer: coachDisabled})
+		}
 		c.busy = true
 		app := *b.app
 		worker := bot{app: &app, db: c.db, studyCoach: b.studyCoach, qualityEnabled: b.qualityEnabled, state: state{Project: j.Project}}
+		// The worker only sees a value snapshot, never the event loop's map.
+		worker.CoachSettings = map[string]coachSetting{j.Project: {Epoch: j.CoachEpoch}}
 		app.Project = j.Project
 		app.Session.Project = j.Project
 		go func() {
 			if isCoach(j.Line) {
-				answer, guard := worker.coach(ctx, j.Line, time.Now())
-				c.done <- response{msg: m, answer: answer, review: guard}
+				answer, guard, proposal := worker.coach(ctx, j.Line, time.Now())
+				c.done <- response{msg: m, answer: answer, review: guard, proposal: proposal}
 				return
 			}
 			if isQuizExplain(j.Line) {
@@ -261,7 +268,7 @@ func (b *bot) finish(r response) error {
 		if r.plan != nil {
 			b.record(*r.plan, time.Now())
 		}
-		b.queueReview(r.answer, j.Token, r.review, time.Now())
+		b.queueCoach(r.answer, j.Token, r.review, r.proposal, time.Now())
 		b.Jobs = append(b.Jobs[:i], b.Jobs[i+1:]...)
 		if e := b.save(); e != nil {
 			return e

@@ -37,3 +37,28 @@ func TestBoundedGapDrivenRetry(t *testing.T) {
 		t.Fatal("reused review guide for unknown quiz version")
 	}
 }
+
+func TestRetestAndCapacityGuides(t *testing.T) {
+	for key, original := range guides {
+		retest, ok := ForQuiz("retest-"+key, "1")
+		if !ok || retest.Query != original.Query {
+			t.Fatal("missing alternate guide", key)
+		}
+		if _, ok := ForQuiz("retest-"+key, "2"); ok {
+			t.Fatal("unreviewed alternate version", key)
+		}
+	}
+	g, ok := ForQuiz("go-capacity", "1")
+	if !ok {
+		t.Fatal("missing code-question guide")
+	}
+	hits := []knowledge.Hit{
+		{ID: "other", Snippet: "队列的上限使用 limit 表示。"},
+		{ID: "principle", Snippet: "有界队列仅在 used < limit 时允许入队。"},
+		{ID: "counter", Snippet: "队列已满时，使用 used <= limit 仍允许入队。"},
+	}
+	selected, missing := selectSources(hits, g, true)
+	if missing != 0 || len(selected) != 2 || selected[0].Hit.ID != "principle" || selected[1].Hit.ID != "counter" {
+		t.Fatal(selected, missing)
+	}
+}

@@ -160,25 +160,48 @@ func snippet(body string, words []string) string {
 }
 
 func (i Index) Search(query, project string, limit int) ([]Hit, error) {
-	return i.search(query, project, limit, project == "")
+	notes, err := i.Load()
+	if err != nil {
+		return nil, err
+	}
+	return searchNotes(notes, query, project, limit, project == "")
 }
 
 // SearchProject is always project-scoped, including the empty default project.
 func (i Index) SearchProject(query, project string, limit int) ([]Hit, error) {
-	return i.search(query, project, limit, false)
+	hits, _, err := i.SearchProjectAt(query, project, limit, time.Now())
+	return hits, err
 }
 
-func (i Index) search(query, project string, limit int, allProjects bool) ([]Hit, error) {
+// SearchProjectAt binds every excerpt to the exact snapshot searched, so
+// a later edit cannot accidentally authorize an earlier excerpt.
+func (i Index) SearchProjectAt(query, project string, limit int, at time.Time) ([]Hit, []Revision, error) {
+	snap, err := i.ReviewSnapshot(project, at)
+	if err != nil {
+		return nil, nil, err
+	}
+	hits, err := searchNotes(snap.notes, query, project, limit, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	var revisions []Revision
+	for _, hit := range hits {
+		ref, ok := snap.Revision(hit.ID)
+		if !ok {
+			return nil, nil, fmt.Errorf("未能核对笔记版本")
+		}
+		revisions = append(revisions, ref)
+	}
+	return hits, revisions, nil
+}
+
+func searchNotes(notes []Note, query, project string, limit int, allProjects bool) ([]Hit, error) {
 	words := terms(query)
 	if len(words) == 0 || len(words) > 32 || len(query) > 2048 {
 		return nil, fmt.Errorf("请输入 1 到 32 个关键词，多个词用空格隔开")
 	}
 	if limit < 1 || limit > 20 {
 		return nil, fmt.Errorf("返回数量应为 1 到 20")
-	}
-	notes, err := i.Load()
-	if err != nil {
-		return nil, err
 	}
 	var hits []Hit
 	for _, n := range notes {

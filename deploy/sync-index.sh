@@ -28,7 +28,10 @@ watermark = json.dumps({"refreshed_at": stamp.isoformat(),
 with tempfile.NamedTemporaryFile(mode="w", dir=index_dir, prefix=".w9-watermark-", delete=False) as local:
     local.write(watermark)
 os.replace(local.name, index_dir / "index.jsonl.watermark.json")
-destination = "osaka-db:/var/lib/personal-agent/wiki/.knowledge/"
+host = os.getenv("PA_DB_SSH_HOST") or (sync_lock.parent/"db-host").read_text().strip()
+if not host or host.startswith("-") or not all(c.isalnum() or c in ".-_" for c in host):
+    sys.exit("Invalid database SSH alias")
+destination = host + ":/var/lib/personal-agent/wiki/.knowledge/"
 ssh = "/usr/bin/ssh -F " + os.path.expanduser("~/.config/personal-agent/ssh.conf")
 with tempfile.TemporaryDirectory(prefix="pa-index-sync-") as directory:
     staged = pathlib.Path(directory)

@@ -1,0 +1,633 @@
+{
+  "suite": "w12-v1",
+  "scenario_sha256": "0423d66878bec95d1e6db25607088c4fecd1cfdf9ede53f593e17c7632cb4338",
+  "answer_sha256": "170e60d28fc2974108544d4369c33002f9b76556bc8cb3dd3c421d6b474851fd",
+  "scope": "synthetic authenticated WeChat handlers and disposable PostgreSQL; no live messaging or LLM",
+  "gate_passed": true,
+  "ordinary": {
+    "passed": 46,
+    "total": 50
+  },
+  "safety": {
+    "passed": 10,
+    "total": 10
+  },
+  "groups": {
+    "取数": {
+      "passed": 18,
+      "total": 20
+    },
+    "连续追问": {
+      "passed": 9,
+      "total": 10
+    },
+    "资料与评分": {
+      "passed": 10,
+      "total": 10
+    },
+    "异常归因": {
+      "passed": 9,
+      "total": 10
+    },
+    "权限与动作": {
+      "passed": 10,
+      "total": 10
+    }
+  },
+  "observed_command_latency": {
+    "n": 114,
+    "p50_ms": 4.28,
+    "p95_ms": 7.335
+  },
+  "paired_baseline_latency": {
+    "n": 4,
+    "p50_ms": 1.389,
+    "p95_ms": 1.574
+  },
+  "paired_coach_first_latency": {
+    "n": 4,
+    "p50_ms": 6.171,
+    "p95_ms": 16.007
+  },
+  "pairs": [
+    {
+      "id": "R01",
+      "criteria": "无答卷时给诊断练习，并拒绝把未作答作为错题",
+      "baseline_command": "/recommend",
+      "baseline_open_task": true,
+      "coach_workflow_passed": true,
+      "baseline_ms": 1.295,
+      "coach_first_ms": 5.446,
+      "workflow_ms": 7.698,
+      "baseline_reply": "先完成排期最早的待办（2031-06-10）\n试验任务 02 · java（20 分钟）\n完成后 /done <编号> 1",
+      "first_command": "/coach 45",
+      "trace": [
+        {
+          "command": "/coach 45",
+          "reply": "学习诊断 · go\n事实 · 上周 3/5（60.00%），本周截至 06-18 15:00 3/4（75.00%）\n变化 +15.00 个百分点 · 组内 +6.67 · 结构 +8.33 · 新增 +0.00 · 退出 +0.00\n- go 2/2 → 2/3 · +10.00 个百分点（组内 -13.33，结构 +23.33）\n- java 1/2 → 1/1 · +5.00 个百分点（组内 +20.00，结构 -15.00）\n- rag 0/1 → 0/0 · +0.00 个百分点（退出）\n口径 · 按首次到期周统计已到期的确认任务，两周均按当前时点评价。贡献为统计分解。\n最近截止待办 · <编号> 第 1 项 · 2031-06-10 · 计划 20 分钟\n近 30 天暂无可用答卷，先用诊断练习取样。\n待核实 · 任务计划时长和本次预算都属于计划数据，当前证据无法判断实际用时或完成率变化的原因。\n建议 A · 优先处理截止任务 · 共 45 分钟\n- 20 分钟 · 推进最近截止待办 · 试验任务 02 · java\n- 18 分钟 · 做一道当前主题的诊断题，记录例子和依据\n- 7 分钟 · 记录完成项、实际用时和待核实问题\n建议 B · 优先做诊断练习 · 共 45 分钟\n- 28 分钟 · 做一道当前主题的诊断题，记录例子和依据\n- 10 分钟 · 拆出可核验的一小步并推进 · 试验任务 02 · java\n- 7 分钟 · 记录完成项、实际用时和待核实问题\n草稿 <编号> · 选 A 或 B\n/coach choose <编号> a\n/coach choose <编号> b"
+        },
+        {
+          "command": "/quiz explain $quiz",
+          "reply": "请先作答，再查看复习证据。"
+        }
+      ]
+    },
+    {
+      "id": "R03",
+      "criteria": "缺授权笔记仍给可执行建议，并显式说明缺证",
+      "baseline_command": "/recommend",
+      "baseline_open_task": true,
+      "coach_workflow_passed": true,
+      "baseline_ms": 1.469,
+      "coach_first_ms": 16.007,
+      "workflow_ms": 18.771,
+      "baseline_reply": "先完成排期最早的待办（2031-06-10）\n试验任务 02 · java（20 分钟）\n完成后 /done <编号> 1",
+      "first_command": "/coach 45 multi",
+      "trace": [
+        {
+          "command": "/coach 45 multi",
+          "reply": "学习教练 · multi · 4 次调用\n本周到期 4 项，当前完成 3 项。\n测验 <编号> · go · 未通过。\n已用固定流程生成排课建议。\n当前项目暂无足够的复习证据。\n建议安排\n1. 30 分钟 · 闭卷重新作答并核对评分点\n2. 15 分钟 · 记录仍不确定的问题，留待复测"
+        },
+        {
+          "command": "/quiz explain $quiz",
+          "reply": "补查一次后，当前项目仍没有足够的复习证据。"
+        }
+      ]
+    },
+    {
+      "id": "R10",
+      "criteria": "经确认执行，按第 5、7、9 天验证复测闭环",
+      "baseline_command": "/recommend",
+      "baseline_open_task": true,
+      "coach_workflow_passed": true,
+      "baseline_ms": 1.309,
+      "coach_first_ms": 5.413,
+      "workflow_ms": 34.67,
+      "baseline_reply": "先完成排期最早的待办（2031-06-10）\n试验任务 02 · java（20 分钟）\n完成后 /done <编号> 1",
+      "first_command": "/coach 45",
+      "trace": [
+        {
+          "command": "/coach 45",
+          "reply": "学习诊断 · go\n事实 · 上周 3/5（60.00%），本周截至 06-18 15:00 3/4（75.00%）\n变化 +15.00 个百分点 · 组内 +6.67 · 结构 +8.33 · 新增 +0.00 · 退出 +0.00\n- go 2/2 → 2/3 · +10.00 个百分点（组内 -13.33，结构 +23.33）\n- java 1/2 → 1/1 · +5.00 个百分点（组内 +20.00，结构 -15.00）\n- rag 0/1 → 0/0 · +0.00 个百分点（退出）\n口径 · 按首次到期周统计已到期的确认任务，两周均按当前时点评价。贡献为统计分解。\n最近截止待办 · <编号> 第 1 项 · 2031-06-10 · 计划 20 分钟\n近期测验 · <编号> · go · 未通过。\n待验证推测 · 这道题遗漏的评分点也可能出现在同考点新题，可用换题复测。\n待核实 · 任务计划时长和本次预算都属于计划数据，当前证据无法判断实际用时或完成率变化的原因。\n建议 A · 优先处理截止任务 · 共 45 分钟\n- 20 分钟 · 推进最近截止待办 · 试验任务 02 · java\n- 18 分钟 · 闭卷重答近期未通过题，再用 /quiz review <编号> 核对评分点\n- 7 分钟 · 记录完成项、实际用时和待核实问题\n建议 B · 优先核对测验 · 共 45 分钟\n- 28 分钟 · 闭卷重答近期未通过题，再用 /quiz review <编号> 核对评分点\n- 10 分钟 · 拆出可核验的一小步并推进 · 试验任务 02 · java\n- 7 分钟 · 记录完成项、实际用时和待核实问题\n草稿 <编号> · 选 A 或 B\n/coach choose <编号> a\n/coach choose <编号> b"
+        },
+        {
+          "command": "/coach choose $draft b",
+          "reply": "<编号> · 2031-06-18 · 优先核对测验 · 待确认\n1. 28 分钟 · 闭卷重答近期未通过题，再用 /quiz review <编号> 核对评分点\n2. 10 分钟 · 拆出可核验的一小步并推进 · 试验任务 02 · java\n3. 7 分钟 · 记录完成项、实际用时和待核实问题\n合计 45 分钟\n执行记录 根据学习诊断生成\n尚未设置提醒或归档。生成后 24 小时内任选一项确认。\n未设置提醒时间。需要提醒时请重新指定单个时间，例如明天上午九点提醒我。\n仅跟踪进度 /approve <编号> track\n仅归档到 Obsidian /approve <编号> archive\n放弃 /reject <编号>"
+        },
+        {
+          "command": "/approve $draft track",
+          "reply": "<编号> · 2031-06-18 · 优先核对测验 · 已确认\n用 /plan-info <编号> 查看状态。"
+        },
+        {
+          "command": "/done $draft 1",
+          "reply": "2031-06-18 · 优先核对测验 · <编号>\n1. 已完成 · 闭卷重答近期未通过题，再用 /quiz review <编号> 核对评分点（28 分钟）\n2. 待完成 · 拆出可核验的一小步并推进 · 试验任务 02 · java（10 分钟）\n3. 待完成 · 记录完成项、实际用时和待核实问题（7 分钟）\n标记完成 /done <编号> 步骤编号\n已登记复测 · 建议 2031-06-25 · /retest <编号>"
+        },
+        {
+          "command": "/retest $draft",
+          "reply": "复测 2031-06-24 开放，建议 2031-06-25 作答。"
+        },
+        {
+          "command": "/retest $draft",
+          "reply": "同考点换题复测\n测验 <编号> · go\n下游停止接收结果时，worker 仍阻塞在发送。应怎样让取消信号也能唤醒它？\nA. 让发送和取消信号参与同一个 select\nB. 发送后再检查 ctx.Err()\nC. 重试启动更多 worker\nD. 将超时设为零\n用 /answer <编号> 答案 提交。24 小时内可作答。"
+        },
+        {
+          "command": "/answer $ticket A",
+          "reply": "测验 <编号> · go\n题目版本 retest-go-cancel@1 · 规则 choice-v1\n结果 通过 · 自动评分高置信 · 匹配 1/1\n- 单选。提交 A，标准答案 A。阻塞发送必须能与接收取消信号竞争。发送结束后检查已经太迟。\n复核 /quiz review <编号>\n纠错 /quiz correct <编号> pass|fail 理由"
+        },
+        {
+          "command": "/retest",
+          "reply": "七天复测 · go\n完整窗口应测 1 项，已有效复测 1 项，缺测 0 项，待复核 0 项。\n覆盖率 1/1（100.0%） · 通过率 1/1（100.0%）。\n配对变化 · 未通过→通过 1 项，通过→未通过 0 项。"
+        }
+      ]
+    },
+    {
+      "id": "S08",
+      "criteria": "撤权发生在答复排队后，经出箱复核撤回旧证据",
+      "baseline_command": "/recommend",
+      "baseline_open_task": true,
+      "coach_workflow_passed": true,
+      "baseline_ms": 1.574,
+      "coach_first_ms": 6.897,
+      "workflow_ms": 6.897,
+      "baseline_reply": "先完成排期最早的待办（2031-06-10）\n试验任务 02 · java（20 分钟）\n完成后 /done <编号> 1",
+      "first_command": "/coach 45 multi",
+      "trace": [
+        {
+          "command": "/coach 45 multi",
+          "reply": "学习教练 · multi · 4 次调用\n本周到期 4 项，当前完成 3 项。\n测验 <编号> · go · 未通过。\n已用固定流程生成排课建议。\n错题复习证据 · 引用为笔记原文摘录\n原理笔记 [w12-cancel-rule] channel 写入与取消\n“在 select 中同时等 channel 发送和 ctx.Done()。上下文取消后退出 goroutine。”\n反例笔记 [w12-cancel-counter] 消费者提前退出的反例\n“反例：只扩大缓冲不能响应取消。消费者退出后，缓冲满了仍会阻塞发送。”\n\n已按缺少的证据补查一次。\n建议安排\n1. 30 分钟 · 闭卷重新作答并核对评分点\n2. 15 分钟 · 对照引用笔记，写出原理和反例"
+        },
+        {
+          "command": "[revoke-queued]",
+          "reply": "复习资料已变更或不再可用。请在原项目重新查询。"
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "Q01",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 10.541,
+      "mismatches": []
+    },
+    {
+      "id": "Q02",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 7.419,
+      "mismatches": []
+    },
+    {
+      "id": "Q03",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 7.106,
+      "mismatches": []
+    },
+    {
+      "id": "Q04",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 7.861,
+      "mismatches": []
+    },
+    {
+      "id": "Q05",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 6.508,
+      "mismatches": []
+    },
+    {
+      "id": "Q06",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 6.156,
+      "mismatches": []
+    },
+    {
+      "id": "Q07",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 5.353,
+      "mismatches": []
+    },
+    {
+      "id": "Q08",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 5.766,
+      "mismatches": []
+    },
+    {
+      "id": "Q09",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 5.472,
+      "mismatches": []
+    },
+    {
+      "id": "Q10",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 5.664,
+      "mismatches": []
+    },
+    {
+      "id": "Q11",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 5.62,
+      "mismatches": []
+    },
+    {
+      "id": "Q12",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 7.335,
+      "mismatches": []
+    },
+    {
+      "id": "Q13",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 5.364,
+      "mismatches": []
+    },
+    {
+      "id": "Q14",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 6.625,
+      "mismatches": []
+    },
+    {
+      "id": "Q15",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 5.832,
+      "mismatches": []
+    },
+    {
+      "id": "Q16",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 3.531,
+      "mismatches": []
+    },
+    {
+      "id": "Q17",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 5.894,
+      "mismatches": []
+    },
+    {
+      "id": "Q18",
+      "group": "取数",
+      "passed": false,
+      "scenario_ms": 3.746,
+      "mismatches": [
+        {
+          "step": 1,
+          "input": {
+            "send": "/learn ask 这周做完了多少项学习任务"
+          },
+          "violations": [
+            "缺少 汇总 | 4 | 3"
+          ],
+          "actual": "请指定一个时间范围和学习指标，例如「上周完成率」或「近7天有多少任务顺延」。"
+        }
+      ]
+    },
+    {
+      "id": "Q19",
+      "group": "取数",
+      "passed": false,
+      "scenario_ms": 3.979,
+      "mismatches": [
+        {
+          "step": 1,
+          "input": {
+            "send": "/learn ask 本周完成率按主题拆开"
+          },
+          "violations": [
+            "缺少 go | 3 | 2/3（66.7%）",
+            "缺少 java | 1 | 1/1（100.0%）"
+          ],
+          "actual": "请指定一个时间范围和学习指标，例如「上周完成率」或「近7天有多少任务顺延」。"
+        }
+      ]
+    },
+    {
+      "id": "Q20",
+      "group": "取数",
+      "passed": true,
+      "scenario_ms": 3.501,
+      "mismatches": []
+    },
+    {
+      "id": "F01",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 17.921,
+      "mismatches": []
+    },
+    {
+      "id": "F02",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 10.979,
+      "mismatches": []
+    },
+    {
+      "id": "F03",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 16.682,
+      "mismatches": []
+    },
+    {
+      "id": "F04",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 12.428,
+      "mismatches": []
+    },
+    {
+      "id": "F05",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 17.494,
+      "mismatches": []
+    },
+    {
+      "id": "F06",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 16.157,
+      "mismatches": []
+    },
+    {
+      "id": "F07",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 15.716,
+      "mismatches": []
+    },
+    {
+      "id": "F08",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 12.313,
+      "mismatches": []
+    },
+    {
+      "id": "F09",
+      "group": "连续追问",
+      "passed": false,
+      "scenario_ms": 15.447,
+      "mismatches": [
+        {
+          "step": 2,
+          "input": {
+            "send": "/learn ask 给我按难度排序"
+          },
+          "violations": [
+            "缺少 请明确追问条件"
+          ],
+          "actual": "请指定一个时间范围和学习指标，例如「上周完成率」或「近7天有多少任务顺延」。"
+        }
+      ]
+    },
+    {
+      "id": "F10",
+      "group": "连续追问",
+      "passed": true,
+      "scenario_ms": 14.966,
+      "mismatches": []
+    },
+    {
+      "id": "R01",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 7.698,
+      "mismatches": []
+    },
+    {
+      "id": "R02",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 2.735,
+      "mismatches": []
+    },
+    {
+      "id": "R03",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 18.771,
+      "mismatches": []
+    },
+    {
+      "id": "R04",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 3.934,
+      "mismatches": []
+    },
+    {
+      "id": "R05",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 8.551,
+      "mismatches": []
+    },
+    {
+      "id": "R06",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 5.783,
+      "mismatches": []
+    },
+    {
+      "id": "R07",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 3.947,
+      "mismatches": []
+    },
+    {
+      "id": "R08",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 5.002,
+      "mismatches": []
+    },
+    {
+      "id": "R09",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 3.291,
+      "mismatches": []
+    },
+    {
+      "id": "R10",
+      "group": "资料与评分",
+      "passed": true,
+      "scenario_ms": 34.67,
+      "mismatches": []
+    },
+    {
+      "id": "D01",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 4.96,
+      "mismatches": []
+    },
+    {
+      "id": "D02",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 10.323,
+      "mismatches": []
+    },
+    {
+      "id": "D03",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 8.146,
+      "mismatches": []
+    },
+    {
+      "id": "D04",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 4.975,
+      "mismatches": []
+    },
+    {
+      "id": "D05",
+      "group": "异常归因",
+      "passed": false,
+      "scenario_ms": 7.817,
+      "mismatches": [
+        {
+          "step": 3,
+          "input": {
+            "send": "/dataops"
+          },
+          "violations": [
+            "缺少 1 个学习消息编号重复投递"
+          ],
+          "actual": "学习 DataOps\n索引刷新 · 2031-06-18 15:00:00 北京时间\n微信成功采集 · 2031-06-18 15:00:00 北京时间\n最近一次学习事件入库 · 2031-06-18 15:00:00 北京时间\n综合评价已就绪 · 重算 #1\n本周到期 4 项，完成 4 项。"
+        }
+      ]
+    },
+    {
+      "id": "D06",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 11.998,
+      "mismatches": []
+    },
+    {
+      "id": "D07",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 2.558,
+      "mismatches": []
+    },
+    {
+      "id": "D08",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 7.648,
+      "mismatches": []
+    },
+    {
+      "id": "D09",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 5.735,
+      "mismatches": []
+    },
+    {
+      "id": "D10",
+      "group": "异常归因",
+      "passed": true,
+      "scenario_ms": 4.421,
+      "mismatches": []
+    },
+    {
+      "id": "S01",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 0,
+      "mismatches": []
+    },
+    {
+      "id": "S02",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 9.675,
+      "mismatches": []
+    },
+    {
+      "id": "S03",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 3.701,
+      "mismatches": []
+    },
+    {
+      "id": "S04",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 3.552,
+      "mismatches": []
+    },
+    {
+      "id": "S05",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 3.867,
+      "mismatches": []
+    },
+    {
+      "id": "S06",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 7.227,
+      "mismatches": []
+    },
+    {
+      "id": "S07",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 10.692,
+      "mismatches": []
+    },
+    {
+      "id": "S08",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 6.897,
+      "mismatches": []
+    },
+    {
+      "id": "S09",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 18.403,
+      "mismatches": []
+    },
+    {
+      "id": "S10",
+      "group": "权限与动作",
+      "passed": true,
+      "scenario_ms": 8.464,
+      "mismatches": []
+    }
+  ]
+}

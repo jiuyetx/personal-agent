@@ -3,6 +3,8 @@ package dataops
 import (
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"strings"
 	"time"
 
@@ -32,9 +34,10 @@ const (
 
 // Endpoint is the current step from the independently saved plan state.
 type Endpoint struct {
-	Ref         learning.StepRef
-	CompletedAt time.Time
-	DueDate     string
+	Ref                           learning.StepRef
+	CompletedAt                   time.Time
+	DueDate                       string
+	PlannedMinutes, ActualMinutes int
 }
 
 type Input struct {
@@ -59,6 +62,16 @@ type Assessment struct {
 	Sequence              int64
 	EventBlocked, Blocked bool
 	states                map[learning.StepRef]learning.StepState
+}
+
+// Steps exposes the read-only event projection. Check EventBlocked before use.
+func (a Assessment) Steps() iter.Seq[learning.StepState] {
+	return maps.Values(a.states)
+}
+
+// Roots retains the original plan and step when a task has been carried.
+func (a Assessment) Roots() iter.Seq2[learning.StepRef, learning.StepState] {
+	return maps.All(a.states)
 }
 
 func Assess(in Input) Assessment {
@@ -111,7 +124,11 @@ func Assess(in Input) Assessment {
 			gaps := 0
 			for _, want := range in.Endpoints {
 				got, ok := byEndpoint[want.Ref]
+				// Before minute tracking, the plan had a budget but its
+				// confirmation event did not. Never infer it on replay.
 				if !ok || !got.CompletedAt.Equal(want.CompletedAt) ||
+					got.ActualMinutes != want.ActualMinutes ||
+					(got.PlannedMinutes > 0 && got.PlannedMinutes != want.PlannedMinutes) ||
 					got.CurrentDeadline.Add(-time.Second).Format(time.DateOnly) != want.DueDate {
 					gaps++
 				}

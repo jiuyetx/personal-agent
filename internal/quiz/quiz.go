@@ -26,6 +26,7 @@ type Criterion struct {
 }
 
 type Question struct {
+	OriginalID                       string `json:",omitempty"`
 	Key, Topic, Version, RuleVersion string
 	Prompt                           string
 	Options                          []string
@@ -72,6 +73,13 @@ type Record struct {
 	Ticket
 	Attempt *Attempt
 	Review  *Review
+}
+
+// Judgment supplies only grading and pairing metadata for a report.
+type Judgment struct {
+	Decision                        Decision
+	Topic, Key, Version, OriginalID string
+	SubmittedAt                     time.Time
 }
 
 type Entry struct {
@@ -157,6 +165,8 @@ type VersionedGrader struct{}
 func (VersionedGrader) Score(q Question, answer string) (Grade, error) {
 	g := Grade{Status: Pending, Confidence: "low", RuleVersion: q.RuleVersion}
 	switch q.RuleVersion {
+	case CapacityV1:
+		return scoreCapacity(q, answer)
 	case ChoiceV1:
 		g.Max = 1
 		input := strings.ToUpper(strings.TrimSpace(answer))
@@ -225,7 +235,12 @@ func (t Ticket) Display() string {
 	for i, option := range t.Spec.Options {
 		fmt.Fprintf(&b, "%c. %s\n", 'A'+i, option)
 	}
-	fmt.Fprintf(&b, "用 /answer %s 答案 提交。24 小时内可作答。", t.ID)
+	fmt.Fprintf(&b, "用 /answer %s 答案 提交。", t.ID)
+	if t.ExpiresAt.Sub(t.IssuedAt) < 24*time.Hour {
+		fmt.Fprintf(&b, "请在北京时间 %s 前作答。", t.ExpiresAt.In(time.FixedZone("CST", 8*3600)).Format("01-02 15:04"))
+	} else {
+		b.WriteString("24 小时内可作答。")
+	}
 	return b.String()
 }
 

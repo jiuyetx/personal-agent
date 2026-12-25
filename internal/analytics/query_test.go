@@ -29,8 +29,8 @@ func TestParseRejectsUnsafeOrUnsupportedQueries(t *testing.T) {
 		{"2030-04-31完成率", ErrQuery},
 		{"2030-04-07至2030-04-05学习进度", ErrQuery},
 		{"2030-04-01至2030-05-02学习进度", ErrQuery},
-		{"上周我实际学了多少小时", ErrTimeSpent},
-		{"昨天我学习了多久", ErrTimeSpent},
+		{"上周我实际学了多少小时和顺延次数", ErrQuestion},
+		{"昨天我学习了多久;SELECT", ErrQuestion},
 		{strings.Repeat("甲", 129), ErrQuestion},
 	} {
 		t.Run(tc.question, func(t *testing.T) {
@@ -76,5 +76,23 @@ func TestFormatZeroDenominator(t *testing.T) {
 	q := Query{Metric: CompletionRate, Start: "2030-04-08", End: "2030-04-15"}
 	if output := q.FormatTable(Table{}); strings.Contains(output, "%") || !strings.Contains(output, "暂无") {
 		t.Fatal(output)
+	}
+}
+
+func TestReportedDuration(t *testing.T) {
+	at := time.Date(2030, 4, 17, 10, 0, 0, 0, time.UTC)
+	for _, input := range []string{"昨天我学习了多久", "上周我实际学了多少小时", "近7天学习时长"} {
+		q, err := Parse(input, at)
+		if err != nil || q.Metric != ActualMinutes {
+			t.Fatal(q, err)
+		}
+		unknown := Table{Rows: []Row{{Label: "汇总", Counts: Counts{Due: 3, Completed: 2, PlannedMinutes: 45, PlannedCount: 3}}}}
+		if got := q.FormatTable(unknown); !strings.Contains(got, "未知") || strings.Contains(got, "45 分钟") {
+			t.Fatal(got)
+		}
+		unknown.Rows[0].TimedCount, unknown.Rows[0].ActualMinutes = 1, 17
+		if got := q.FormatTable(unknown); !strings.Contains(got, "17 分钟（已计时 1/2") {
+			t.Fatal(got)
+		}
 	}
 }

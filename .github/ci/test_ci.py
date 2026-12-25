@@ -1,9 +1,9 @@
 import os
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
 
 import edge
+import examples
 import privacy
 import review
 
@@ -37,15 +37,25 @@ class Checks(unittest.TestCase):
         self.assertNotIn("时间边界", result[3][0])
         self.assertFalse(review.plan("new.go", source, {4}, [(3, 4, 1, 2)])[3])
 
-
     def test_review(self):
         result = review.plan("view.js", ["node.innerHTML = data"], {1}, [])
         self.assertIn("view.js:1", result[2][0])
 
-    @patch.dict(os.environ, {"GH_MODELS_TOKEN": "synthetic"}, clear=True)
-    def test_model_fallback(self):
-        with patch("review.urllib.request.urlopen", side_effect=HTTPError("", 429, "", {}, None)):
-            self.assertIn("429", review.model_review(["diff"]))
+    def test_examples_only_for_changed_functions(self):
+        source = ["func small(n int) bool {", "    return n < 10", "}", "// comment"]
+        generate = lambda changed: list(examples.examples("limit.go", source, changed))
+        self.assertFalse(generate({4}))
+        draft, = generate({2})
+        for value in ("9: true", "10: false", "11: false", "small(input)"):
+            self.assertIn(value, draft)
+        self.assertFalse(examples.samples("n", "int", "return other(n)"))
+        self.assertFalse(examples.samples("n", "int", "return n < 123; f()"))
+
+    def test_command_examples(self):
+        body = 'a := strings.Fields(text)\nreturn len(a) >= 2 && a[0] == "/demo" && a[1] == "go"'
+        cases = dict(examples.samples("text", "string", body))
+        self.assertTrue(cases["/demo\tgo"])
+        self.assertFalse(cases["/demo gox"])
 
     def test_edge(self):
         with self.assertRaises(ValueError):

@@ -44,6 +44,23 @@ jobs:
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$(go env GOPATH)/bin/actionlint"
 
+  staticcheck:
+    name: Go static analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Review Go correctness
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          "$(go env GOPATH)/bin/staticcheck" -checks='SA*' ./...
+
   build:
     name: Go tests and builds
     runs-on: ubuntu-24.04
@@ -100,9 +117,6 @@ jobs:
     needs: [checks, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
-      models: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,7 +129,6 @@ jobs:
       - name: Generate review and unit test suggestions
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-          GH_MODELS_TOKEN: ${{ github.token }}
         run: |
           touch coverage.out
           python3 .github/ci/review.py "$BASE" coverage.out
@@ -184,7 +197,7 @@ jobs:
 
   edge:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'edge' && inputs.mode == 'deploy'
-    needs: [checks, build, postgres, web]
+    needs: [checks, staticcheck, build, postgres, web]
     environment: oracle-cloud
     concurrency: edge-release
     runs-on: ubuntu-24.04
@@ -218,7 +231,7 @@ jobs:
 
   release:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.target == 'agent' || inputs.target == 'webchat')
-    needs: [checks, build, postgres, web]
+    needs: [checks, staticcheck, build, postgres, web]
     environment: oracle-cloud
     concurrency:
       group: oracle-cloud

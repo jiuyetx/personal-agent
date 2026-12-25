@@ -245,8 +245,7 @@ func TestChatIsolationAndTraces(t *testing.T) {
 
 func TestTraceRetentionAndInterruptedRequest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "traces")
-	j, err := openJournal(dir)
-	if err != nil {
+	if _, err := openJournal(dir); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
@@ -255,7 +254,7 @@ func TestTraceRetentionAndInterruptedRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	j, err = openJournal(dir)
+	j, err := openJournal(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

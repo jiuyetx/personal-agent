@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"personal-agent/internal/memory"
+	"personal-agent/internal/observe"
 )
 
 type Turn struct {
+	at       time.Time
 	Project  string `json:"-"`
 	Question string `json:"question"`
 	Answer   string `json:"answer"`
@@ -60,7 +63,7 @@ type Session struct {
 	Model   Model
 	Store   Store
 	ID      string
-	history []Turn
+	temp    map[string]Snapshot
 }
 
 // Keep the original unscoped IDs. Never carry a previous project's dialogue into this one.
@@ -73,14 +76,17 @@ func (s *Session) storageID() string {
 
 func (s *Session) Load(ctx context.Context) (Snapshot, error) {
 	if s.Store == nil {
-		return Snapshot{History: s.history}, nil
+		return s.temp[s.storageID()], nil
 	}
 	return s.Store.Load(ctx, s.storageID())
 }
 
 func (s *Session) Reset(ctx context.Context) error {
 	if s.Store == nil {
-		s.history = nil
+		id := s.storageID()
+		if s.temp != nil {
+			s.temp[id] = Snapshot{Revision: s.temp[id].Revision + 1}
+		}
 		return nil
 	}
 	snap, err := s.Load(ctx)
@@ -101,7 +107,7 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 	var revision int64
 	// A knowledge question is isolated so snippets don't enter later chat turns.
 	if len(sources) == 0 {
-		snap, err := s.Load(ctx)
+		snap, err := observe.Measure(ctx, "history", func() (Snapshot, error) { return s.Load(ctx) })
 		if err != nil {
 			return "", err
 		}
@@ -109,13 +115,15 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 		req.Summary = s.conversationSummary(ctx, snap.Revision)
 		revision = snap.Revision
 		if s.Memory != nil {
+			before := time.Now()
 			req.Memories, err = s.Memory.Context(ctx, s.Project, question)
+			observe.Step(ctx, "memory", before, err, len(req.Memories))
 			if err != nil {
 				return "", fmt.Errorf("读取长期记忆失败：%w", err)
 			}
 		}
 	}
-	answer, err := s.Model.Complete(ctx, req)
+	answer, err := observe.Measure(ctx, "model", func() (string, error) { return s.Model.Complete(ctx, req) })
 	if err != nil {
 		return "", err
 	}
@@ -125,7 +133,9 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 	}
 	if len(sources) == 0 {
 		if s.Store != nil {
+			before := time.Now()
 			err := s.Store.Commit(ctx, s.storageID(), revision, &Turn{Question: question, Answer: answer, Project: s.Project})
+			observe.Step(ctx, "commit", before, err, 0)
 			if err != nil {
 				return "", fmt.Errorf("无法确认会话保存结果，请先用 /history 检查：%w", err)
 			}
@@ -136,10 +146,21 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 			}
 			return answer, nil
 		}
-		s.history = append(s.history, Turn{Question: question, Answer: answer})
-		if len(s.history) > MaxTurns {
-			s.history = s.history[len(s.history)-MaxTurns:]
-		}
+		s.appendTemporary(question, answer)
 	}
 	return answer, nil
+}
+
+func (s *Session) appendTemporary(question, answer string) {
+	if s.temp == nil {
+		s.temp = make(map[string]Snapshot)
+	}
+	id := s.storageID()
+	snap := s.temp[id]
+	snap.Revision++
+	snap.History = append(snap.History, Turn{Question: question, Answer: answer, at: time.Now()})
+	if len(snap.History) > MaxTurns {
+		snap.History = snap.History[len(snap.History)-MaxTurns:]
+	}
+	s.temp[id] = snap
 }

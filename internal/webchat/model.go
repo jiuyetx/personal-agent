@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"personal-agent/internal/observe"
 )
 
 // Direct, stateless Ollama chat only. Never forward browser headers or accept
@@ -25,7 +27,7 @@ type message struct {
 
 var errModel = errors.New("model unavailable")
 
-func (m ollama) complete(ctx context.Context, history []turn, question string, emit func(string) error) (string, error) {
+func promptMessages(history []turn, question string) []message {
 	messages := []message{{"system", "You are a chat assistant. You have no tools or access to files, notes, accounts or other conversations."}}
 	// Include only complete, recent turns within a separate prompt budget.
 	budget := 32 << 10
@@ -42,10 +44,10 @@ func (m ollama) complete(ctx context.Context, history []turn, question string, e
 		messages = append(messages, message{"user", t.Question}, message{"assistant", t.Answer})
 	}
 	messages = append(messages, message{"user", question})
-	body, err := json.Marshal(map[string]any{"model": m.model, "messages": messages, "stream": emit != nil, "think": false, "options": map[string]int{"num_predict": 2048}})
-	if err != nil {
-		return "", errModel
-	}
+	return messages
+}
+
+func (m ollama) complete(ctx context.Context, body []byte, emit func(string) error) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", m.endpoint+"/api/chat", bytes.NewReader(body))
 	if err != nil {
 		return "", errModel
@@ -57,10 +59,16 @@ func (m ollama) complete(ctx context.Context, history []turn, question string, e
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == 429 {
+			observe.Failure(ctx, "busy")
+			return "", errBusy
+		} else if resp.StatusCode == 404 {
+			observe.Failure(ctx, "not_ready")
+		}
 		return "", errModel
 	}
 	if emit != nil {
-		return streamModel(resp.Body, emit)
+		return streamModel(ctx, resp.Body, emit)
 	}
 	var result modelChunk
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
@@ -68,29 +76,36 @@ func (m ollama) complete(ctx context.Context, history []turn, question string, e
 		strings.TrimSpace(result.Message.Content) == "" || len(result.Message.Content) > 32<<10 {
 		return "", errModel
 	}
+	observe.Usage(ctx, result.Prompt, result.Completion)
 	return result.Message.Content, nil
 }
 
 type modelChunk struct {
-	Message message `json:"message"`
-	Done    bool    `json:"done"`
-	Error   string  `json:"error"`
+	Prompt     int     `json:"prompt_eval_count"`
+	Completion int     `json:"eval_count"`
+	Message    message `json:"message"`
+	Done       bool    `json:"done"`
+	Error      string  `json:"error"`
 }
 
 // Ollama uses NDJSON. A clean EOF without its completion marker still means
 // the reply was interrupted. Only assistant content can reach the browser.
-func streamModel(reader io.Reader, emit func(string) error) (string, error) {
+func streamModel(ctx context.Context, reader io.Reader, emit func(string) error) (string, error) {
 	dec := json.NewDecoder(io.LimitReader(reader, 2<<20))
 	var answer strings.Builder
 	for {
 		var part modelChunk
 		if dec.Decode(&part) != nil || part.Error != "" || part.Message.Role != "assistant" {
+			if answer.Len() > 0 {
+				observe.Failure(ctx, "interrupted")
+			}
 			return "", errModel
 		}
 		if text := part.Message.Content; text != "" {
 			if answer.Len()+len(text) > 32<<10 {
 				return "", errModel
 			}
+			observe.Delta(ctx, len(text))
 			if err := emit(text); err != nil {
 				return "", err
 			}
@@ -100,6 +115,7 @@ func streamModel(reader io.Reader, emit func(string) error) (string, error) {
 			if strings.TrimSpace(answer.String()) == "" {
 				return "", errModel
 			}
+			observe.Usage(ctx, part.Prompt, part.Completion)
 			return answer.String(), nil
 		}
 	}

@@ -36,6 +36,7 @@ func main() {
 }
 
 type relay struct {
+	fast   string
 	model  string
 	client *http.Client
 	slots  chan struct{}
@@ -43,7 +44,7 @@ type relay struct {
 
 func newRelay(model string) *relay {
 	return &relay{
-		model: model, slots: make(chan struct{}, 2),
+		model: model, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), slots: make(chan struct{}, 2),
 		client: &http.Client{
 			Timeout:       88 * time.Second,
 			Transport:     &http.Transport{DisableCompression: true, IdleConnTimeout: time.Minute},
@@ -90,11 +91,11 @@ func object(raw []byte, fields map[string]any) bool {
 	return err == nil && token == json.Delim('}') && len(fields) == 0 && d.Decode(new(any)) == io.EOF
 }
 
-func (in *input) valid(raw []byte, model string) bool {
+func (in *input) valid(raw []byte, model string, fast ...string) bool {
 	var options json.RawMessage
 	var messages []json.RawMessage
 	if !object(raw, map[string]any{"model": &in.Model, "messages": &messages, "stream": &in.Stream, "think": &in.Think, "options": &options}) ||
-		in.Model != model || in.Think || !object(options, map[string]any{"num_predict": &in.Options.NumPredict}) || in.Options.NumPredict != 2048 {
+		(in.Model != model && (len(fast) != 1 || fast[0] == "" || in.Model != fast[0])) || in.Think || !object(options, map[string]any{"num_predict": &in.Options.NumPredict}) || in.Options.NumPredict != 2048 {
 		return false
 	}
 	// Exactly one system instruction, up to 20 complete turns, one question.
@@ -151,7 +152,7 @@ func (p *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Worst case for a JSON-escaped 32 KiB history and 8 KiB question.
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
 	var in input
-	if err != nil || !in.valid(raw, p.model) {
+	if err != nil || !in.valid(raw, p.model, p.fast) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -175,6 +176,11 @@ func (p *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusNotFound {
+		// Preserve only the status signal needed for admission and routing.
+		w.WriteHeader(resp.StatusCode)
+		return
+	}
 	if resp.StatusCode != http.StatusOK {
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -197,9 +203,11 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) {
 	sent, total := false, 0
 	for {
 		var chunk struct {
-			Message message `json:"message"`
-			Done    bool    `json:"done"`
-			Error   string  `json:"error,omitempty"`
+			Prompt     int     `json:"prompt_eval_count,omitempty"`
+			Completion int     `json:"eval_count,omitempty"`
+			Message    message `json:"message"`
+			Done       bool    `json:"done"`
+			Error      string  `json:"error,omitempty"`
 		}
 		err := dec.Decode(&chunk)
 		total += len(chunk.Message.Content)
@@ -208,6 +216,10 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) {
 				w.WriteHeader(http.StatusBadGateway)
 			}
 			return
+		}
+		if !chunk.Done || chunk.Prompt <= 0 || chunk.Completion <= 0 || chunk.Prompt > 10000000 || chunk.Completion > 10000000 {
+			chunk.Prompt = 0
+			chunk.Completion = 0
 		}
 		if enc.Encode(chunk) != nil {
 			return

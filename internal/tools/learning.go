@@ -1,13 +1,10 @@
-// Package tools governs read tools offered by the learning coach.
+// Package tools governs personal actions and read-only learning tools.
 package tools
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 	"unicode"
@@ -16,6 +13,7 @@ import (
 	"personal-agent/internal/dataops"
 	"personal-agent/internal/knowledge"
 	"personal-agent/internal/learning"
+	"personal-agent/internal/policy"
 	"personal-agent/internal/quiz"
 )
 
@@ -155,14 +153,20 @@ func (r *Registry) InvokeWithLearningContext(ctx context.Context, scope learning
 
 	var result Result
 	var reason string
-	switch {
-	case !trusted:
-		result, reason = Result{Outcome: Denied, Text: "无权查询该学习空间。"}, "identity"
-	case !known:
-		result, reason = Result{Outcome: Denied, Text: "该学习工具未注册。可用 week、notes、quiz、ask。"}, "unknown_tool"
-	case access != Read:
-		result, reason = Result{Outcome: Denied, Text: "学习工具只允许查询。"}, "access"
-	default:
+	verdict := policy.Evaluate(ctx, policy.Request{
+		Channel: policy.Personal, Subject: scope.Owner, Owner: r.owner, Tool: tool,
+		Risk: policy.Risk(access), Mode: policy.On,
+	})
+	if verdict.Effect != policy.Allow {
+		reason = verdict.Reason
+		result = Result{Outcome: Denied, Text: "学习工具只允许查询。"}
+		switch reason {
+		case "identity":
+			result.Text = "无权查询该学习空间。"
+		case "unknown_tool":
+			result.Text = "该学习工具未注册。可用 week、notes、quiz、ask。"
+		}
+	} else {
 		result, reason = action(ctx, scope, call.Arguments, at, previous)
 	}
 	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -173,38 +177,12 @@ func (r *Registry) InvokeWithLearningContext(ctx context.Context, scope learning
 	return result, nil
 }
 
-// arguments accepts an object containing zero or one named string. Reject
-// repeated keys as well as unknown fields, nulls and trailing values.
 func argument(raw []byte, key string) (string, bool) {
 	if len(raw) > 2048 {
 		return "", false
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	first, err := d.Token()
-	if err != nil || first != json.Delim('{') {
-		return "", false
-	}
-	var value string
-	if d.More() {
-		field, err := d.Token()
-		if err != nil || field != key {
-			return "", false
-		}
-		var v *string
-		if d.Decode(&v) != nil || v == nil || d.More() {
-			return "", false
-		}
-		value = strings.TrimSpace(*v)
-		if strings.ContainsFunc(value, unicode.IsControl) || len([]rune(value)) > 128 {
-			return "", false
-		}
-	}
-	end, err := d.Token()
-	if err != nil || end != json.Delim('}') {
-		return "", false
-	}
-	_, err = d.Token()
-	return value, err == io.EOF
+	values, ok := parseArguments(raw, map[string]Field{key: {MaxRunes: 128, Optional: true}})
+	return values[key], ok
 }
 
 func progressTool(reader ProgressReader) handler {

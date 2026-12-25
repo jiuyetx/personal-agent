@@ -239,7 +239,7 @@ func TestEvalPlanner(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			e := planner.Engine{Index: index, Model: model(func(r chat.Request) (string, error) {
+			e := planner.Engine{Owner: "fixture", Index: index, Model: model(func(r chat.Request) (string, error) {
 				calls++
 				if r.Stage == "compose" {
 					return tc.compose, nil

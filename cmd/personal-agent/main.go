@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"personal-agent/internal/observe"
 	"personal-agent/internal/wechat"
 	"strings"
 	"syscall"
@@ -53,7 +54,7 @@ func run() error {
 	project := flag.String("project", "", "会话、记忆及检索项目代号")
 	limit := flag.Int("limit", 5, "检索条数 1–20")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "personal-agent [选项] [chat | vectors | wechat login | wechat serve | sync | learn week [日期] | screenshot 图片 | search 关键词 | read ID | ask '关键词 | 问题']")
+		fmt.Fprintln(os.Stderr, "personal-agent [选项] [chat | trace [cli|wechat|google] [stats|ID] | google help | vectors | wechat login | wechat serve | sync | learn week [日期] | screenshot 图片 | search 关键词 | read ID | ask '关键词 | 问题']")
 		flag.PrintDefaults()
 	}
 	session := flag.String("session", "default", "会话名称，重启时使用相同名称")
@@ -62,6 +63,9 @@ func run() error {
 	learningEvents := flag.String("learning-events", "", "学习事件 JSONL 文件")
 	learningOwner := flag.String("learning-owner", "local", "离线事件的所有者代号")
 	flag.Parse()
+	if flag.Arg(0) == "google" {
+		return runGoogle(flag.Args()[1:], *project)
+	}
 	if flag.Arg(0) == "learn" {
 		return runLearningWeek(os.Stdout, flag.Args()[1:], *learningEvents, *learningOwner, *project, time.Now())
 	}
@@ -93,6 +97,29 @@ func run() error {
 		return fmt.Errorf("-limit 取值为 1–20")
 	}
 	ctx := context.Background()
+	if !*temporary || flag.Arg(0) == "trace" {
+		dir, e := configDir()
+		if e != nil {
+			return e
+		}
+		source := "cli"
+		args := flag.Args()
+		if flag.Arg(0) == "wechat" {
+			source = "wechat"
+		}
+		if flag.Arg(0) == "trace" && len(args) > 1 && (args[1] == "wechat" || args[1] == "google" || args[1] == "cli") {
+			source = args[1]
+			args = args[1:]
+		}
+		ctx, e = observe.WithJournal(ctx, filepath.Join(dir, "traces", source))
+		if e != nil {
+			return e
+		}
+		if flag.Arg(0) == "trace" {
+			fmt.Println(observe.Query(ctx, strings.Join(args[1:], " ")))
+			return nil
+		}
+	}
 	app := cli.App{Index: knowledge.Index{File: path}, Session: chat.Session{Model: chat.Codex{}}, Out: os.Stdout, Project: *project, Limit: *limit}
 	switch flag.Arg(0) {
 	case "", "chat", "sync", "wechat", "vectors":

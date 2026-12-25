@@ -167,7 +167,7 @@ func TestResearchVectorTimeoutPreservesAnswerBudget(t *testing.T) {
 			Out:     &out,
 			Index:   knowledge.Index{File: "../../testdata/sample.ndjson"},
 			Project: "demo",
-			Session: chat.Session{Model: answer, Store: researchScoringStore{score: score}},
+			Session: chat.Session{Model: answer, ID: "fixture", Store: researchScoringStore{score: score}},
 		}
 		if err := app.Execute(t.Context(), "/agent 茶会"); err != nil {
 			t.Fatal(err)
@@ -190,7 +190,7 @@ func TestResearchVectorParentCancellation(t *testing.T) {
 	app := App{
 		Out:     &out,
 		Index:   knowledge.Index{File: "../../testdata/sample.ndjson"},
-		Session: chat.Session{Model: model, Store: researchScoringStore{score: score}},
+		Session: chat.Session{Model: model, ID: "fixture", Store: researchScoringStore{score: score}},
 	}
 	if err := app.Execute(ctx, "/agent 茶会"); !errors.Is(err, context.Canceled) || out.Len() != 0 || len(model.requests) != 0 {
 		t.Fatalf("err=%v output=%q answer calls=%d", err, out.String(), len(model.requests))

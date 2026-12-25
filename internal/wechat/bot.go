@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -19,11 +20,15 @@ import (
 	"personal-agent/internal/analytics"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
+	"personal-agent/internal/episode"
+	"personal-agent/internal/google"
 	"personal-agent/internal/learning"
+	"personal-agent/internal/observe"
 	"personal-agent/internal/orchestrator"
 	"personal-agent/internal/planner"
 	"personal-agent/internal/postgres"
 	"personal-agent/internal/tools"
+	"personal-agent/internal/workflow"
 )
 
 func displayQR(path string) {
@@ -33,6 +38,10 @@ func displayQR(path string) {
 }
 
 type delivery struct {
+	Trace           *observe.Record      `json:",omitempty"`
+	TraceID         string               `json:",omitempty"`
+	WorkflowID      string               `json:",omitempty"`
+	Google          []byte               `json:",omitempty"`
 	Review          *reviewCitationGuard `json:",omitempty"`
 	CoachID         string               `json:",omitempty"`
 	CoachLast       bool                 `json:",omitempty"`
@@ -42,6 +51,9 @@ type delivery struct {
 	Next            time.Time
 }
 type state struct {
+	Workflows              []workflow.Run          `json:",omitempty"`
+	GoogleJobs             []googleJob             `json:",omitempty"`
+	Actions                tools.Ledger            `json:",omitzero"`
 	CoachSettings          map[string]coachSetting `json:",omitempty"`
 	CoachTraces            map[string]coachTrace   `json:",omitempty"`
 	LearningPollAt         time.Time               `json:",omitzero"`
@@ -63,6 +75,9 @@ type state struct {
 	Serial                 int
 }
 type bot struct {
+	// Only the event loop sets this while accepting a synchronous reply.
+	inboundTrace    context.Context
+	googleWorker    googleWorker
 	qualityEnabled  bool
 	nextQualityScan time.Time
 	learningTools   *tools.Registry
@@ -178,11 +193,17 @@ func Run(ctx context.Context, dir string, app *cli.App) error {
 }
 
 func (b *bot) queue(s, token string) {
+	first := len(b.Pending)
 	chars := []rune(strings.TrimSpace(s))
 	for len(chars) > 0 {
 		n := min(1000, len(chars))
 		b.Pending = append(b.Pending, delivery{ID: "pa-" + rand.Text(), Text: string(chars[:n]), Token: token})
 		chars = chars[n:]
+	}
+	// Persist a checkpoint with the original outbox write even if the process
+	// stops before advancing its poll cursor.
+	if first < len(b.Pending) && b.inboundTrace != nil {
+		b.attachTrace(first, checkpoint(b.inboundTrace))
 	}
 }
 
@@ -201,7 +222,7 @@ func (b *bot) accept(ctx context.Context, m message) error {
 }
 
 func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
-	if m.Kind != 1 || m.From != b.Account.Owner || m.Group != "" || (m.To != "" && m.To != b.Account.Bot) || m.State == 1 || len(m.Items) != 1 || m.Items[0].Type != 1 {
+	if b.Account.Owner == "" || b.Account.Bot == "" || m.Kind != 1 || m.From != b.Account.Owner || m.Group != "" || (m.To != "" && m.To != b.Account.Bot) || m.State == 1 || len(m.Items) != 1 || m.Items[0].Type != 1 {
 		return nil
 	}
 	line := strings.TrimSpace(m.Items[0].Text.Text)
@@ -215,8 +236,35 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 	if id == "" {
 		return nil
 	}
-	key := fmt.Sprintf("pa:seen:%x", sha256.Sum256([]byte(id)))
-	if b.learningTools != nil {
+	if slices.Contains(b.Seen, id) {
+		// Count an existing receipt without routing the command a second time.
+		if b.db != nil {
+			return b.db.RecordWechatRedelivery(ctx, b.app.Session.ID, messageKey(id), now)
+		}
+		return nil
+	}
+	return b.traceCommand(ctx, m, id, line, now)
+}
+
+func messageKey(id string) string {
+	return fmt.Sprintf("pa:seen:%x", sha256.Sum256([]byte(id)))
+}
+
+func (b *bot) routeMessage(ctx context.Context, m message, id, line string, now time.Time) error {
+	key := messageKey(id)
+	if strings.Fields(line)[0] == "/task" {
+		return b.workflowMessage(ctx, id, key, line, m.Token, now)
+	}
+	if cmd, ok := google.Command(line); ok && (b.googleWorker.service != nil || strings.HasPrefix(line, "/")) {
+		return b.googleInput(ctx, id, cmd, m.Token, now)
+	}
+	if action, ok := actionLine(line, now); ok {
+		return b.applyTool(ctx, id, key, action, m.Token, now)
+	}
+	episodic, isEpisode := episode.Command(line)
+	if isEpisode {
+		line = episodic
+	} else if b.learningTools != nil {
 		line = b.learningShortcut(line, now)
 	}
 	fields := strings.Fields(line)
@@ -246,13 +294,11 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 	if b.cloud != nil && b.cloud.cache.Get(ctx, key).Val() == "1" {
 		return nil
 	}
-	for _, v := range b.Seen {
-		if id == v {
-			return nil
-		}
-	}
 
 	b.markSeen(id, m.Token)
+	if isEpisode {
+		return b.recallEpisode(ctx, id, line, m.Token, now)
+	}
 	if cmd == "/coach" && len(fields) == 2 {
 		if reply, handled := b.coachControl(fields[1]); handled {
 			b.queueGuarded(reply, m.Token, &reviewCitationGuard{Project: b.Project})
@@ -322,24 +368,18 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 			b.queue(answer, m.Token)
 			return b.save()
 		}
-	} else if parsed, ok := reminderTool(line, now); ok {
-		line = parsed
 	}
 	if b.cloud != nil {
 		defer func() { b.cloud.cache.Set(ctx, key, "1", 24*time.Hour) }()
 		if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") || strings.HasPrefix(line, "/plan ") || isQuizExplain(line) || isCoach(line) {
-			b.Jobs = append(b.Jobs, job{ID: id, Line: line, Project: b.Project, Token: m.Token, Created: now, CoachEpoch: b.CoachSettings[b.Project].Epoch})
+			b.Jobs = append(b.Jobs, job{Trace: enqueueTrace(ctx), ID: id, Line: line, Project: b.Project, Token: m.Token, Created: now, CoachEpoch: b.CoachSettings[b.Project].Epoch})
 			if e := b.save(); e != nil {
 				return e
 			}
 			return b.cloud.publish(ctx, id)
 		}
-		if line == "/reset" && len(b.Jobs) > 0 {
+		if cmd == "/reset" && len(b.Jobs) > 0 {
 			b.queue("对话处理中，稍后再重置", m.Token)
-			return b.save()
-		}
-		if strings.HasPrefix(line, "/remind ") || strings.HasPrefix(line, "/daily ") || strings.HasPrefix(line, "/cancel ") {
-			b.queue(b.schedule(line, time.Now()), m.Token)
 			return b.save()
 		}
 	}
@@ -365,9 +405,7 @@ func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
 	cmd, _, _ := strings.Cut(line, " ")
 	switch cmd {
 	case "/help":
-		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 [实际分钟] 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/learn week [日期] 查询周报，/learn notes 关键词 查笔记，/learn quiz [考点] 查测验\n/learn ask 上周完成率，接着 /learn ask 按主题拆开\n/quiz [考点] 领题，/quiz diagnose 计划编号 [考点] 做首次诊断，/quiz code go 练习代码题，/answer 题号 答案，/quiz history 查看答卷，/quiz explain 题号 查错题的原理和反例\n/coach 45 查归因和复习草稿，/coach 45 recap 加看近两周顺延和隔周错题；选方案后用 /approve 确认，/coach 45 multi 查看笔记复习建议，/coach stats 查看采纳率\n/coach review 汇总试用、正式采纳和七天复测\n/coach trace 查看运行步骤，/coach on 或 /coach off 切换当前项目教练\n/trial guide 体验 Go 并发四轮对照，/trial stats 查进度，/trial review 复盘配对\n/retest 查看七天复测；/mistake 校对由本机截图识别生成的错题\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/dataops 查数据水位，/dataops on 开启异常预警\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
-	case "/remind", "/daily", "/reminders", "/cancel":
-		return b.schedule(line, now)
+		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n" + episode.Help + "\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 [实际分钟] 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/learn week [日期] 查询周报，/learn notes 关键词 查笔记，/learn quiz [考点] 查测验\n/learn ask 上周完成率，接着 /learn ask 按主题拆开\n/quiz [考点] 领题，/quiz diagnose 计划编号 [考点] 做首次诊断，/quiz code go 练习代码题，/answer 题号 答案，/quiz history 查看答卷，/quiz explain 题号 查错题的原理和反例\n/coach 45 查归因和复习草稿，/coach 45 recap 加看近两周顺延和隔周错题；选方案后用 /approve 确认，/coach 45 multi 查看笔记复习建议，/coach stats 查看采纳率\n/coach review 汇总试用、正式采纳和七天复测\n/coach trace 查看运行步骤，/coach on 或 /coach off 切换当前项目教练\n/trial guide 体验 Go 并发四轮对照，/trial stats 查进度，/trial review 复盘配对\n/retest 查看七天复测；/mistake 校对由本机截图识别生成的错题\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/dataops 查数据水位，/dataops on 开启异常预警\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n/trace [stats 或编号] 查看脱敏链路\n/google help 查看个人日历和邮件命令\n/task 后台复习、监控笔记、暂停或继续任务\n/tools 查看工具和权限，/tools pending 查看待审批操作，/tools audit 查记录\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
 	case "/search", "/read", "/ask", "/agent", "/recall", "/project", "/history", "/reset", "/remember", "/memories", "/pending":
 	default:
 		if strings.HasPrefix(line, "/") {
@@ -379,10 +417,16 @@ func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
 	b.app.Project = b.Project
 	b.app.Session.Project = b.Project
 	if e := b.app.Execute(ctx, line); e != nil {
-		if errors.Is(e, chat.Offline) || errors.Is(e, chat.NotReady) || errors.Is(e, chat.Busy) {
+		observe.Fail(ctx)
+		if errors.Is(e, chat.Offline) || errors.Is(e, chat.NotReady) || errors.Is(e, chat.Busy) || errors.Is(e, observe.ErrBudget) {
 			return e.Error()
 		}
 		return "处理失败，请检查命令格式或本机服务。输入 /help 查看用法。"
+	}
+	if cmd == "/reset" {
+		b.Pending = slices.DeleteFunc(b.Pending, func(d delivery) bool {
+			return d.Review != nil && d.Review.Episode && d.Review.Project == b.Project
+		})
 	}
 	b.setProject(b.app.Project)
 	s := strings.Replace(out.String(), "正在等待 Codex…\n", "", 1)
@@ -397,11 +441,13 @@ func (b *bot) flush(ctx context.Context, now time.Time) error {
 		}
 		b.checkReview(d, now)
 		b.checkTrial(d, now)
-		msg := object{"from_user_id": "", "to_user_id": b.Account.Owner, "client_id": d.ID, "message_type": 2, "message_state": 2, "item_list": []object{{"type": 1, "text_item": object{"text": d.Text}}}}
+		msg := object{"from_user_id": "", "to_user_id": b.Account.Owner, "client_id": d.ID, "message_type": 2, "message_state": 2, "item_list": []object{{"type": 1, "text_item": object{"text": b.googleText(ctx, d, now)}}}}
 		if d.Token != "" {
 			msg["context_token"] = d.Token
 		}
+		started := time.Now()
 		_, e := b.Account.call(ctx, "sendmessage", object{"msg": msg})
+		b.traceDelivery(ctx, d, started, e, errors.Is(e, expired) || ctx.Err() != nil || (e != nil && d.Attempts < 4))
 		if errors.Is(e, expired) {
 			return e
 		}
@@ -430,6 +476,17 @@ func (b *bot) flush(ctx context.Context, now time.Time) error {
 func (b *bot) serve(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	stopGoogle, err := b.startGoogle(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cancel()
+		if b.googleWorker.busy {
+			<-b.googleWorker.done
+		}
+		stopGoogle()
+	}()
 	// Only the event loop mutates state. Polling never blocks the reminder clock.
 	updates := make(chan result, 1)
 	failures := make(chan error, 1)
@@ -475,12 +532,22 @@ func (b *bot) serve(ctx context.Context) error {
 			<-auditResults
 		}
 	}()
+	flows := newFlowWorkers()
 	var retry <-chan time.Time
 	delay := time.Second
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case reply := <-b.googleWorker.done:
+			if err := b.googleFinish(ctx, reply); err != nil {
+				return err
+			}
+		case reply := <-flows.done:
+			flows.stop(reply.claim)
+			if err := b.finishWorkflow(ctx, reply, time.Now()); err != nil {
+				return err
+			}
 		case result := <-auditResults:
 			auditing = false
 			now := time.Now()
@@ -565,12 +632,17 @@ func (b *bot) serve(ctx context.Context) error {
 				auditResults <- result
 			}()
 		}
+		b.googleNext(ctx, now)
 		qualityChecked := b.sweepDataOps(ctx, now)
 		changed := b.due(now)
-		if b.digestDue(now) || changed || qualityChecked {
+		expiredTools := b.Actions.Expire(now)
+		if b.digestDue(now) || changed || qualityChecked || expiredTools {
 			if e := b.save(); e != nil {
 				return e
 			}
+		}
+		if err := flows.advance(ctx, b, now); err != nil {
+			return err
 		}
 		if !writing {
 			if doc, ok := b.nextArchive(now); ok {

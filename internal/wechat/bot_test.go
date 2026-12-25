@@ -71,8 +71,8 @@ func TestOwnerAndReplay(t *testing.T) {
 func TestSchedule(t *testing.T) {
 	b := fixture(t)
 	now := time.Date(2026, 12, 22, 8, 29, 0, 0, china)
-	b.schedule("/daily 08:30 阅读 Go", now)
-	b.schedule("/remind 1m 吃饭", now)
+	b.toolCommand("/daily 08:30 阅读 Go", now)
+	b.toolCommand("/remind 1m 吃饭", now)
 	if b.due(now) || !b.due(now.Add(49*time.Hour)) || len(b.Pending) != 2 || len(b.Tasks) != 1 {
 		t.Fatal(b.Tasks)
 	}
@@ -83,7 +83,7 @@ func TestSchedule(t *testing.T) {
 	if b.due(now.Add(49*time.Hour)) || b.Tasks[0].At.Day() != 25 {
 		t.Fatal(b.Tasks)
 	}
-	b.schedule("/cancel 1", now)
+	b.toolCommand("/cancel 1", now)
 	if len(b.Tasks) != 0 {
 		t.Fatal("cancel")
 	}

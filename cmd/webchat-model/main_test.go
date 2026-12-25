@@ -145,6 +145,8 @@ func TestRelayNoUpstreamErrorDetails(t *testing.T) {
 		want int
 	}{
 		{500, "private", 502},
+		{429, "private", 429},
+		{404, "private", 404},
 		{200, `{"error":"private"}`, 502},
 		{200, `{"message":{"role":"assistant","content":"ok"},"done":false}{"error":"private"}`, 200},
 	} {

@@ -9,9 +9,33 @@ import (
 	"time"
 
 	"personal-agent/internal/memory"
+	"personal-agent/internal/observe"
+	"personal-agent/internal/policy"
 )
 
-func (a *App) memoryCommand(ctx context.Context, cmd, arg string) error {
+func (a *App) memoryCommand(ctx context.Context, cmd, arg string) (err error) {
+	start := time.Now()
+	defer func() { observe.Step(ctx, "memory", start, err, 0) }()
+	tool, risk := "", policy.Write
+	switch cmd {
+	case "/recall":
+		tool, risk = "search_memory", policy.Read
+	case "/memories", "/pending":
+		tool, risk = "memory.list", policy.Read
+	case "/merge":
+		tool = "memory.merge"
+	case "/remember":
+		tool = "memory.save"
+	case "/forget":
+		tool = "memory.forget"
+	case "/confirm":
+		tool = "memory.confirm"
+	case "/sync":
+		tool = "memory.sync"
+	}
+	if err := a.authorize(ctx, tool, risk); err != nil {
+		return err
+	}
 	s := a.Session.Memory
 	if s == nil {
 		return errors.New("临时模式不读写长期记忆")

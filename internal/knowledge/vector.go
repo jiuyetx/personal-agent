@@ -6,7 +6,9 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
+	"personal-agent/internal/observe"
 	"personal-agent/internal/semantic"
 )
 
@@ -107,11 +109,15 @@ func validScores(values []float64, count int) bool {
 }
 
 func (i Index) Hybrid(ctx context.Context, s semantic.Scorer, question, keywords, project string) ([]Hit, error) {
+	before := time.Now()
 	notes, err := i.Load()
 	if err != nil {
+		observe.Step(ctx, "knowledge", before, err, 0)
 		return nil, err
 	}
-	return rank(ctx, s, question, keywords, notes, project, 3)
+	hits, e := rank(ctx, s, question, keywords, notes, project, 3)
+	observe.Step(ctx, "knowledge", before, e, len(hits))
+	return hits, e
 }
 
 func rank(ctx context.Context, s semantic.Scorer, question, keywords string, notes []Note, project string, limit int) ([]Hit, error) {
@@ -125,7 +131,13 @@ func rank(ctx context.Context, s semantic.Scorer, question, keywords string, not
 
 	var dense []float64
 	if s != nil {
-		if values, err := s.Scores(ctx, question, docs); err == nil && validScores(values, len(docs)) {
+		before := time.Now()
+		values, err := s.Scores(ctx, question, docs)
+		if err == nil && !validScores(values, len(docs)) {
+			err = fmt.Errorf("invalid score count")
+		}
+		observe.Step(ctx, "vector", before, err, len(values))
+		if err == nil {
 			dense = values
 		}
 	}

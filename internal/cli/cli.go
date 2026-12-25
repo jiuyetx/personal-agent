@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"personal-agent/internal/chat"
+	"personal-agent/internal/episode"
 	"personal-agent/internal/knowledge"
 	"personal-agent/internal/memory"
+	"personal-agent/internal/observe"
+	"personal-agent/internal/policy"
 )
 
 const Help = `直接输入问题进行多轮对话，模型使用最近 6 轮普通问答。
@@ -29,6 +32,8 @@ const Help = `直接输入问题进行多轮对话，模型使用最近 6 轮普
 /confirm ID                确认候选并替换同主题记录
 /forget ID                 停用该条记忆，聊天记录仍保留
 /sync                      从专用 Obsidian 收件箱导入候选并刷新展示页
+` + episode.Help + `
+/trace [stats|ID]          查看脱敏链路和用量统计
 /history                   查看当前可续聊的最近 6 轮
 /reset                     开启新上下文，数据库历史保留
 /help                      查看帮助
@@ -84,7 +89,44 @@ func (a *App) Run(ctx context.Context, in io.Reader) error {
 	}
 }
 
-func (a *App) Execute(ctx context.Context, line string) error {
+func (a *App) Execute(ctx context.Context, line string) (err error) {
+	if cmd, arg, _ := strings.Cut(strings.TrimSpace(line), " "); cmd == "/trace" {
+		fmt.Fprintln(a.Out, observe.Query(ctx, arg))
+		return nil
+	}
+	if !observe.Active(ctx) && !observe.Enabled(ctx) && observe.Limit("PA_MAX_MODEL_CALLS") != 0 {
+		// Temporary chat still enforces the request limit without a disk journal.
+		ctx = observe.New(ctx, "cli", "", time.Now())
+	}
+	if !observe.Active(ctx) && observe.Enabled(ctx) {
+		now := time.Now()
+		ctx = observe.Start(ctx, "cli", "", now)
+		defer func() { observe.Step(ctx, "command", now, err, 0); observe.End(ctx, err) }()
+	}
+	if cmd, ok := episode.Command(line); ok {
+		if err := a.authorize(ctx, "episode.recall", policy.Read); err != nil {
+			return err
+		}
+		q, err := episode.Parse(cmd, time.Now())
+		if err != nil {
+			return err
+		}
+		a.Session.Project = a.Project
+		msg, id, err := a.Session.Recall(ctx, q, nil)
+		if err != nil {
+			return err
+		}
+		if id != "" {
+			sub, cancel := context.WithTimeout(ctx, 90*time.Second)
+			defer cancel()
+			msg, err = a.Session.Continue(sub, id, q.Prompt)
+			if err != nil {
+				return err
+			}
+		}
+		fmt.Fprintln(a.Out, msg)
+		return nil
+	}
 	cmd, arg, _ := strings.Cut(strings.TrimSpace(line), " ")
 	arg = strings.TrimSpace(arg)
 	switch cmd {
@@ -95,6 +137,9 @@ func (a *App) Execute(ctx context.Context, line string) error {
 	case "/help":
 		fmt.Fprintln(a.Out, Help)
 	case "/history":
+		if err := a.authorize(ctx, "history.read", policy.Read); err != nil {
+			return err
+		}
 		snap, err := a.Session.Load(ctx)
 		if err != nil {
 			return err
@@ -106,6 +151,9 @@ func (a *App) Execute(ctx context.Context, line string) error {
 			fmt.Fprintf(a.Out, "你 > %s\n助手 > %s\n", turn.Question, turn.Answer)
 		}
 	case "/reset":
+		if err := a.authorize(ctx, "history.reset", policy.Write); err != nil {
+			return err
+		}
 		if err := a.Session.Reset(ctx); err != nil {
 			return err
 		}
@@ -127,6 +175,9 @@ func (a *App) Execute(ctx context.Context, line string) error {
 		}
 		fmt.Fprintln(a.Out, "当前项目：", name)
 	case "/read":
+		if err := a.authorize(ctx, "notes.read", policy.Read); err != nil {
+			return err
+		}
 		n, err := a.Index.Read(arg)
 		if err != nil {
 			return err
@@ -138,6 +189,9 @@ func (a *App) Execute(ctx context.Context, line string) error {
 	case "/agent":
 		return a.research(ctx, arg)
 	case "/search", "/ask":
+		if err := a.authorize(ctx, "search_notes", policy.Read); err != nil {
+			return err
+		}
 		query, question, split := strings.Cut(arg, "|")
 		if !split {
 			question = query
@@ -149,7 +203,9 @@ func (a *App) Execute(ctx context.Context, line string) error {
 		if cmd == "/ask" {
 			limit = min(limit, 3)
 		}
+		before := time.Now()
 		hits, err := a.Index.Search(query, a.Project, limit)
+		observe.Step(ctx, "knowledge", before, err, len(hits))
 		if err != nil {
 			return err
 		}

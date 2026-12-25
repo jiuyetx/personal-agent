@@ -14,6 +14,9 @@ import (
 )
 
 type reviewCitationGuard struct {
+	Episode    bool                     `json:",omitempty"`
+	ToolTicket string                   `json:",omitempty"`
+	ReadTool   string                   `json:",omitempty"`
 	ObservedAt time.Time                `json:"-"`
 	Recommend  bool                     `json:"-"`
 	CoachEpoch *uint64                  `json:",omitempty"`
@@ -94,6 +97,10 @@ func (b *bot) checkReview(d *delivery, at time.Time) {
 	}
 	if b.app == nil || b.Project != g.Project || len(g.Sources) > 0 && !b.app.Index.Current(g.Project, g.Sources, at) {
 		d.Text, d.Review = staleReview, nil
+		return
+	}
+	if !b.toolDeliveryValid(g, at) {
+		d.Text, d.Review = "操作已处理、过期或权限已变化，请查看 /tools pending。", nil
 		return
 	}
 	if g.CoachEpoch != nil && !b.coachEpochValid(g.Project, *g.CoachEpoch) {

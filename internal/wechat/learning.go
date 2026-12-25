@@ -123,7 +123,7 @@ func (b *bot) recordLearning(e learning.Event, at time.Time) {
 func (b *bot) applyLearning(ctx context.Context, id, key, line, token string, now, sourceAt time.Time) error {
 	allowed := b.coachChangesAllowed(ctx, line, now)
 	raw, err := b.db.ApplyWechatLearning(ctx, b.app.Session.ID, key, now, func(previous []byte) ([]byte, []learning.Event, error) {
-		draft := bot{app: b.app}
+		draft := bot{app: b.app, state: state{Account: b.Account}, inboundTrace: ctx}
 		if err := draft.restoreDatabaseState(previous); err != nil {
 			return nil, nil, err
 		}

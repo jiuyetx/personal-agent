@@ -25,9 +25,10 @@ type conversation struct {
 }
 
 type turn struct {
-	Revision int64  `json:"revision"`
-	Question string `json:"question"`
-	Answer   string `json:"answer"`
+	Feedback *feedbackRef `json:"feedback,omitempty"`
+	Revision int64        `json:"revision"`
+	Question string       `json:"question"`
+	Answer   string       `json:"answer"`
 }
 
 type storage interface {
@@ -72,8 +73,9 @@ func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
             AND NOT has_database_privilege(current_database(), 'CREATE')
             AND NOT has_schema_privilege('webchat','CREATE')
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = r.oid)
-            AND (SELECT count(*)=2 FROM pg_class
-                 WHERE oid IN ('webchat.conversations'::regclass, 'webchat.turns'::regclass)
+            AND (SELECT count(*)=4 FROM pg_class
+                 WHERE oid IN ('webchat.conversations'::regclass, 'webchat.turns'::regclass,
+                    'webchat.grants'::regclass, 'webchat.tasks'::regclass)
                  AND relrowsecurity AND relforcerowsecurity AND relowner <> r.oid)
         FROM pg_roles r WHERE rolname=current_user`).Scan(&isolated)
 	if err != nil || !isolated {
@@ -159,40 +161,47 @@ func binding(owner int64, id string, rev int64) []byte {
 func (s *store) history(ctx context.Context, owner int64, id string, before int64) ([]turn, error) {
 	result := []turn{}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT revision,payload FROM (
+		var err error
+		result, err = s.historyTx(ctx, tx, owner, id, before)
+		return err
+	})
+	return result, err
+}
+
+func (s *store) historyTx(ctx context.Context, tx pgx.Tx, owner int64, id string, before int64) ([]turn, error) {
+	result := []turn{}
+	rows, err := tx.Query(ctx, `SELECT revision,payload FROM (
             SELECT revision,payload FROM webchat.turns WHERE owner_id=$1 AND conversation_id=$2
             AND ($3::bigint=0 OR revision<$3) ORDER BY revision DESC LIMIT 20
             ) recent ORDER BY revision`, owner, id, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rev int64
+		var data []byte
+		if err := rows.Scan(&rev, &data); err != nil {
+			return nil, err
+		}
+		plain, err := s.aead.Open(nil, nil, data, binding(owner, id, rev))
 		if err != nil {
-			return err
+			return nil, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var rev int64
-			var data []byte
-			if err := rows.Scan(&rev, &data); err != nil {
-				return err
-			}
-			plain, err := s.aead.Open(nil, nil, data, binding(owner, id, rev))
-			if err != nil {
-				return err
-			}
-			var t turn
-			if err := json.Unmarshal(plain, &t); err != nil {
-				return err
-			}
-			t.Revision = rev
-			result = append(result, t)
+		var t turn
+		if err := json.Unmarshal(plain, &t); err != nil {
+			return nil, err
 		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		if len(result) == 0 {
-			return errMissing
-		}
-		return nil
-	})
-	return result, err
+		t.Revision = rev
+		result = append(result, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(result) == 0 {
+		return nil, errMissing
+	}
+	return result, nil
 }
 
 // No transaction is held during inference. A concurrent append or delete

@@ -12,7 +12,9 @@ import (
 	"personal-agent/internal/analytics"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/learning"
+	"personal-agent/internal/observe"
 	"personal-agent/internal/planner"
+	"personal-agent/internal/tools"
 )
 
 // Explicit planning requests take priority over single reminder parsing.
@@ -135,6 +137,7 @@ func (b *bot) generate(ctx context.Context, goal string, now time.Time) (planner
 	r, e := b.app.Plan(ctx, goal, now)
 	r.Topic = topic
 	if e != nil {
+		observe.Fail(ctx)
 		msg := "规划失败，未创建提醒或笔记，请检查模型和检索服务。"
 		if errors.Is(e, chat.Offline) || errors.Is(e, chat.NotReady) {
 			msg = e.Error()
@@ -257,6 +260,9 @@ func (b *bot) planCommand(line string, now time.Time) (string, bool) {
 			}
 		}
 		if remind {
+			if b.Actions.Mode(createReminder) == tools.Off {
+				return "提醒创建工具已停用，未执行。可以仅跟踪进度或归档。", true
+			}
 			if !r.Reminder.After(now) {
 				return "未指定时间或提醒已过期，未执行。可以仅归档或重新生成。", true
 			}

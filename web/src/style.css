@@ -215,3 +215,7 @@ a { color: inherit }
   .pa-welcome h1 { margin: 0; font-size: 20px }
 }
 @media (prefers-reduced-motion: reduce) { .pa-spin { animation: none } }
+
+.pa-feedback { display: inline-flex; align-items: center; font-size: 12px; gap: 3px; flex-wrap: wrap; }
+.pa-actions .pa-feedback button { min-width: 34px; }
+.pa-actions .pa-feedback button[aria-pressed=true] { background: #e2f2eb; color: var(--accent); }

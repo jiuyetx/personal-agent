@@ -17,6 +17,9 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"personal-agent/internal/observe"
+	"personal-agent/internal/workflow"
 )
 
 func randomID() string {
@@ -37,11 +40,17 @@ type span struct {
 }
 
 type trace struct {
-	ID       string    `json:"trace_id"`
-	Start    time.Time `json:"start"`
-	Status   int       `json:"status"` // 0 is a durable admission record without a result yet.
-	Duration int64     `json:"duration_us"`
-	Spans    []span    `json:"spans"`
+	Experiment *exposure        `json:"experiment,omitempty"`
+	Decisions  []webDecision    `json:"policy_decisions,omitempty"`
+	Events     []workflow.Event `json:"task_events,omitempty"`
+	Action     string           `json:"task_action,omitempty"`
+	TaskStatus string           `json:"task_status,omitempty"`
+	Calls      []observe.Call   `json:"model_calls,omitempty"`
+	ID         string           `json:"trace_id"`
+	Start      time.Time        `json:"start"`
+	Status     int              `json:"status"` // 0 is a durable admission record without a result yet.
+	Duration   int64            `json:"duration_us"`
+	Spans      []span           `json:"spans"`
 }
 
 func (t *trace) step(stage string, run func() error) (err error) {
@@ -101,6 +110,9 @@ func (j *journal) prune(now time.Time) error {
 			continue
 		}
 		date, err := time.Parse(traceFile, file.Name())
+		if err != nil {
+			date, err = time.Parse(ratingFile, file.Name())
+		}
 		if err == nil && !date.After(now.AddDate(0, 0, -retentionDays)) {
 			if err := os.Remove(filepath.Join(j.dir, file.Name())); err != nil {
 				return err

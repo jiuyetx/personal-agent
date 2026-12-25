@@ -16,6 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
+	"personal-agent/internal/observe"
 	"personal-agent/internal/planner"
 	"personal-agent/internal/postgres"
 	"personal-agent/internal/semantic"
@@ -23,11 +24,14 @@ import (
 
 type cloudConfig struct{ Redis, Rabbit, Broker, URL string }
 type job struct {
-	CoachEpoch               uint64 `json:",omitempty"`
+	Trace                    *observe.Record `json:",omitempty"`
+	CoachEpoch               uint64          `json:",omitempty"`
 	ID, Line, Project, Token string
 	Created                  time.Time
 }
 type response struct {
+	traceCtx context.Context
+	started  time.Time
 	plan     *planner.Run
 	msg      amqp.Delivery
 	answer   string
@@ -223,8 +227,10 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 			continue
 		}
 		c := b.cloud
+		ctx = dequeue(ctx, j.Trace, j.Created)
+		started := time.Now()
 		if isCoach(j.Line) && !b.coachEpochValid(j.Project, j.CoachEpoch) {
-			return b.finish(response{msg: m, answer: coachDisabled})
+			return b.finish(response{traceCtx: ctx, started: started, msg: m, answer: coachDisabled})
 		}
 		c.busy = true
 		app := *b.app
@@ -236,17 +242,17 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 		go func() {
 			if strings.HasPrefix(j.Line, "/resume ") {
 				answer := worker.continueEpisode(ctx, j.Line)
-				c.done <- response{msg: m, answer: answer, review: &reviewCitationGuard{Project: j.Project, Episode: true}}
+				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: &reviewCitationGuard{Project: j.Project, Episode: true}}
 				return
 			}
 			if isCoach(j.Line) {
 				answer, guard, proposal := worker.coach(ctx, j.Line, time.Now())
-				c.done <- response{msg: m, answer: answer, review: guard, proposal: proposal}
+				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: guard, proposal: proposal}
 				return
 			}
 			if isQuizExplain(j.Line) {
 				answer, guard := worker.explainQuiz(ctx, j.Line, time.Now())
-				c.done <- response{msg: m, answer: answer, review: guard}
+				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: guard}
 				return
 			}
 			if goal, ok := planRequest(j.Line); ok {
@@ -255,10 +261,10 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 					at = time.Now()
 				}
 				r, answer := worker.generate(ctx, goal, at)
-				c.done <- response{msg: m, answer: answer, plan: &r}
+				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, plan: &r}
 				return
 			}
-			c.done <- response{msg: m, answer: worker.handle(ctx, j.Line, time.Now())}
+			c.done <- response{traceCtx: ctx, started: started, msg: m, answer: worker.handle(ctx, j.Line, time.Now())}
 		}()
 		return nil
 	}
@@ -270,12 +276,24 @@ func (b *bot) finish(r response) error {
 		if j.ID != string(r.msg.Body) {
 			continue
 		}
+		if r.traceCtx != nil {
+			stage := "command"
+			if r.plan != nil {
+				stage = "plan"
+			}
+			observe.Step(r.traceCtx, stage, r.started, nil, 0)
+		}
+		first := len(b.Pending)
 		if r.plan != nil {
 			b.record(*r.plan, time.Now())
 		}
 		b.queueCoach(r.answer, j.Token, r.review, r.proposal, time.Now())
+		b.traceReply(r.traceCtx, first, nil)
 		b.Jobs = append(b.Jobs[:i], b.Jobs[i+1:]...)
 		if e := b.save(); e != nil {
+			if r.traceCtx != nil {
+				observe.End(r.traceCtx, e)
+			}
 			return e
 		}
 		break

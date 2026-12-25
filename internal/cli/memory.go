@@ -9,9 +9,12 @@ import (
 	"time"
 
 	"personal-agent/internal/memory"
+	"personal-agent/internal/observe"
 )
 
-func (a *App) memoryCommand(ctx context.Context, cmd, arg string) error {
+func (a *App) memoryCommand(ctx context.Context, cmd, arg string) (err error) {
+	start := time.Now()
+	defer func() { observe.Step(ctx, "memory", start, err, 0) }()
 	s := a.Session.Memory
 	if s == nil {
 		return errors.New("临时模式不读写长期记忆")

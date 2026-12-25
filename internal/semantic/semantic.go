@@ -10,6 +10,8 @@ import (
 	"math"
 	"net/http"
 	"time"
+
+	"personal-agent/internal/observe"
 )
 
 const Model = "qwen3-embedding:0.6b"
@@ -28,7 +30,9 @@ type Client struct{ URL, Key string }
 var httpClient = &http.Client{Transport: &http.Transport{IdleConnTimeout: time.Minute}, Timeout: 25 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 var unavailable = errors.New("向量服务未就绪或返回格式异常")
 
-func (c Client) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+func (c Client) Embed(ctx context.Context, texts []string) (out [][]float32, err error) {
+	now := time.Now()
+	defer func() { observe.Step(ctx, "embedding", now, err, len(texts)) }()
 	if len(texts) == 0 || len(texts) > Batch {
 		return nil, unavailable
 	}

@@ -24,6 +24,11 @@ time,p{color:#56697a}b{color:#03675f}.bad{color:#b63523}
 {{$total := .Duration}}{{range .Spans}}
 <div class="row {{if not .OK}}bad{{end}}"><span>{{.Stage}}</span>
 <div class="track" title="开始于 +{{printf "%.3f" (ms .Offset)}} ms"><div class="bar" style="margin-left:{{pct .Offset $total}}%;width:{{pct .Duration $total}}%"></div></div>
-<strong>{{printf "%.3f" (ms .Duration)}} ms</strong></div>{{end}}</details>
+<strong>{{printf "%.3f" (ms .Duration)}} ms</strong></div>{{end}}
+{{range .Calls}}<p>{{.Tier}} / {{.Reason}} {{if .Fallback}}回退{{end}}
+{{if not .OK}}<span class="bad">{{.Failure}}</span>{{end}}
+· {{printf "%.2f" (ms .Duration)}} ms {{if .TTFT}}· 首字 {{printf "%.2f" (ms .TTFT)}} ms{{end}}
+· 输入 {{.Input}} / 输出 {{.Output}} Token {{if .Estimated}}（估算）{{end}}
+{{with .Cost}}· 约 ¥{{.}}{{end}}</p>{{end}}</details>
 {{else}}<p>未找到链路。</p>{{end}}
 </html>

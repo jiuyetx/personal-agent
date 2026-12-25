@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"personal-agent/internal/chat"
+	"personal-agent/internal/observe"
 	"personal-agent/internal/semantic"
 )
 
@@ -98,6 +99,7 @@ func (a *App) research(ctx context.Context, q string) error {
 	if e != nil {
 		return e
 	}
+	started := time.Now()
 	citations := citation.FindAllStringSubmatch(answer, -1)
 	if len(citations) == 0 {
 		answer = ""
@@ -108,6 +110,11 @@ func (a *App) research(ctx context.Context, q string) error {
 			break
 		}
 	}
+	var validation error
+	if answer == "" {
+		validation = fmt.Errorf("citation mismatch")
+	}
+	observe.Step(ctx, "citations", started, validation, len(citations))
 	if answer == "" {
 		fmt.Fprintln(a.Out, "资料不足或引用无法核对。可用 /read 查看以下候选笔记。")
 	} else {

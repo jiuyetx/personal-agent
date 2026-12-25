@@ -10,6 +10,7 @@ import (
 
 	"personal-agent/internal/knowledge"
 	"personal-agent/internal/learning"
+	"personal-agent/internal/observe"
 	"personal-agent/internal/quiz"
 	"personal-agent/internal/reviewrag"
 )
@@ -140,7 +141,7 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 	var evidence observed[reviewrag.Result]
 	readProgress := func() {
 		progress = read(ctx, e, e.readTimeout, func(sub context.Context) (learning.Report, error) {
-			report, err := e.data.LearningReport(sub, r.Scope, r.At, r.At)
+			report, err := observe.Measure(sub, "coach.progress", func() (learning.Report, error) { return e.data.LearningReport(sub, r.Scope, r.At, r.At) })
 			if err == nil && report.Scope != r.Scope {
 				err = errScope
 			}
@@ -149,7 +150,7 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 	}
 	readMistakeAndEvidence := func() {
 		mistake = read(ctx, e, e.readTimeout, func(sub context.Context) (Mistake, error) {
-			m, err := e.data.LatestStudyMistake(sub, r.Scope, r.At)
+			m, err := observe.Measure(sub, "coach.quiz", func() (Mistake, error) { return e.data.LatestStudyMistake(sub, r.Scope, r.At) })
 			if err == nil && m.ID != "" && m.Scope != r.Scope {
 				err = errScope
 			}
@@ -157,7 +158,7 @@ func (e *Engine) Run(parent context.Context, r Request) (Result, error) {
 		})
 		if mistake.err == nil && mistake.data.ID != "" {
 			evidence = read(ctx, e, e.evidenceTimeout, func(sub context.Context) (reviewrag.Result, error) {
-				return e.finder.Find(sub, r.Scope, r.At, mistake.data)
+				return observe.Measure(sub, "coach.notes", func() (reviewrag.Result, error) { return e.finder.Find(sub, r.Scope, r.At, mistake.data) })
 			})
 		}
 	}

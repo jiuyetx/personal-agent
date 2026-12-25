@@ -89,6 +89,8 @@ func natural(line string, now time.Time) (string, bool) {
 	return "/remind " + at.Sub(now).String() + " " + p[5], true
 }
 
+var moveRE = regexp.MustCompile(`^(?:请)?把提醒\s*#?([1-9][0-9]{0,8})\s*改到\s*(今天|明天|后天|[0-9]{4}-[0-9]{2}-[0-9]{2})\s*([0-9]{2}:[0-9]{2})[。]?$`)
+
 var cancelRE = regexp.MustCompile(`^取消提醒\s*#?([1-9][0-9]{0,8})[。]?$`)
 
 // Only the authenticated user's original text may mutate the reminder list.
@@ -98,6 +100,13 @@ func reminderTool(line string, now time.Time) (string, bool) {
 	switch strings.TrimRight(q, "？?。") {
 	case "查看提醒", "我的提醒", "提醒列表", "我有哪些提醒", "列出提醒":
 		return "/reminders", true
+	}
+	if m := moveRE.FindStringSubmatch(q); m != nil {
+		date := m[2]
+		if offset, ok := map[string]int{"今天": 0, "明天": 1, "后天": 2}[date]; ok {
+			date = now.In(china).AddDate(0, 0, offset).Format(time.DateOnly)
+		}
+		return fmt.Sprintf(`/tool reminder.move {"id":"%s","at":"%s %s"}`, m[1], date, m[3]), true
 	}
 	if m := cancelRE.FindStringSubmatch(q); m != nil {
 		return "/cancel " + m[1], true

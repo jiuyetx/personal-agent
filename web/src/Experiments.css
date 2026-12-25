@@ -1,0 +1,26 @@
+.ab-view { background: white; border: 1px solid var(--tr-edge); border-radius: 14px; margin-bottom: 16px; overflow: hidden; }
+.ab-view > button { justify-content: start; width: 100%; font-weight: 600; padding: 13px 18px; color: var(--tr-green); }
+.ab-view > button svg:last-child { margin-left: auto; }
+.ab-view > button[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.ab-toolbar { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 18px 12px; color: var(--tr-muted); font-size: 12px; }
+.ab-toolbar select { background: white; border: 1px solid var(--tr-edge); border-radius: 6px; color: #202a2b; font: inherit; max-width: 100%; padding: 6px; }
+.ab-view table { table-layout: fixed; width: 100%; border-collapse: collapse; text-align: left; }
+.ab-view :is(td,th) { padding: 9px 18px; border-top: 1px solid var(--tr-edge); overflow-wrap: anywhere; }
+.ab-view th:first-child { width: 27%; }
+.ab-view thead { color: var(--tr-green); background: #f2f7f4; }
+.ab-view tbody th, .ab-view small, .ab-view p { font-size: 12px; font-weight: 400; color: var(--tr-muted); }
+.ab-view td { font-weight: 600; }
+.ab-view small { display: block; }
+.ab-view p { padding: 5px 18px; }
+.ab-view p:last-child { padding-bottom: 14px; }
+.ab-assignment { margin-bottom: 14px; font-size: 13px; color: var(--tr-green); overflow-wrap: anywhere; }
+@media (max-width: 610px) {
+  .ab-view :is(th,td) { padding: 8px 6px; font-size: 12px; }
+  .ab-view small { font-size: 11px; }
+  .ab-toolbar, .ab-view p { padding-inline: 10px; }
+}
+
+.ab-delta { display: inline-block; margin-left: 9px; color: #425a62; background: #eef3f5; border-radius: 5px; padding: 1px 6px; font-size: 11px; font-weight: 500; }
+@media (max-width: 610px) {
+  .ab-delta { display: block; width: fit-content; margin: 2px 0; padding: 1px 4px; }
+}

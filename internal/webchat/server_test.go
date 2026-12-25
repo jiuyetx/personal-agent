@@ -133,7 +133,7 @@ func (f *fakeStore) history(_ context.Context, owner int64, id string, before in
 	if owner != 1001 {
 		return nil, errMissing
 	}
-	return []turn{{1, "first-private", "reply-private"}}, nil
+	return []turn{{Revision: 1, Question: "first-private", Answer: "reply-private"}}, nil
 }
 func (f *fakeStore) appendTurn(_ context.Context, owner int64, id string, v turn) error {
 	if f.fail != nil {

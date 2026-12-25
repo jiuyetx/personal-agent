@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"personal-agent/internal/observe"
+	"personal-agent/internal/policy"
 )
 
 type Config struct {
@@ -24,6 +27,10 @@ type Config struct {
 }
 
 type server struct {
+	experiment *experiment
+	fast       string
+	dailyLimit int
+	meter      dailyUsage
 	operatorID int64
 	auth       *auth
 	store      storage
@@ -48,6 +55,15 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || c.OllamaURL != "http://"+u.Host || strings.TrimSpace(c.Model) == "" {
 		return nil, nil, errors.New("expected loopback Ollama origin and model")
 	}
+	limit := observe.Limit("WEBCHAT_DAILY_TOKENS")
+	if limit < 0 {
+		return nil, nil, errors.New("invalid WEBCHAT_DAILY_TOKENS")
+	}
+	fast := strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL"))
+	experiment, err := loadExperiment(os.Getenv("WEBCHAT_EXPERIMENT_FILE"), c.Model, fast)
+	if err != nil {
+		return nil, nil, err
+	}
 	j, err := openJournal(c.TraceDir)
 	if err != nil {
 		return nil, nil, err
@@ -57,9 +73,9 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		return nil, nil, err
 	}
 	s := &server{
-		operatorID: c.OperatorID,
-		auth:       &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
-		store:      db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL},
+		operatorID: c.OperatorID, fast: fast, experiment: experiment, dailyLimit: limit,
+		auth:  &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
+		store: db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL},
 		journal: j, active: make(map[int64]bool),
 	}
 	return s.routes(), db.db.Close, nil
@@ -74,8 +90,13 @@ func privateHeaders(w http.ResponseWriter) {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	for _, route := range []string{"GET /v1/tasks", "POST /v1/grants", "POST /v1/tasks", "GET /v1/tasks/{id}", "POST /v1/tasks/{id}", "DELETE /v1/tasks/{id}"} {
+		mux.HandleFunc(route, s.tasks)
+	}
 	mux.HandleFunc("GET /v1/session", s.sessionInfo)
 	mux.HandleFunc("GET /v1/traces", s.traces)
+	mux.HandleFunc("GET /v1/experiments", s.experiments)
+	mux.HandleFunc("POST /v1/feedback", s.feedback)
 	mux.HandleFunc("GET /auth/github", s.auth.login)
 	mux.HandleFunc("GET "+callback, s.auth.finish)
 	mux.HandleFunc("POST /v1/chat", s.chat)
@@ -115,13 +136,13 @@ func status(err error) int {
 		return 400
 	case errors.Is(err, errUnauthenticated):
 		return 401
-	case errors.Is(err, errOrigin):
+	case errors.Is(err, errOrigin), errors.Is(err, errDenied):
 		return 403
 	case errors.Is(err, errMissing):
 		return 404
 	case errors.Is(err, errConflict):
 		return 409
-	case errors.Is(err, errBusy):
+	case errors.Is(err, errBusy), errors.Is(err, observe.ErrBudget):
 		return 429
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return 504
@@ -176,7 +197,12 @@ func (s *server) manage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		data, err = s.store.history(ctx, owner, id, before)
+		var rows []turn
+		rows, err = s.store.history(ctx, owner, id, before)
+		if err == nil {
+			s.journal.hydrateRatings(rows)
+		}
+		data = rows
 	}
 	reply(w, status(err), data)
 }
@@ -244,6 +270,7 @@ func readQuestion(w http.ResponseWriter, r *http.Request, q *question) error {
 }
 
 type chatResult struct {
+	CanRate  bool   `json:"can_rate,omitempty"`
 	ID       string `json:"conversation_id"`
 	Revision int64  `json:"revision"`
 	Answer   string `json:"answer,omitempty"`
@@ -271,6 +298,10 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		delete(s.active, owner)
 		s.mu.Unlock()
 	}()
+
+	if t.decide(ctx, owner, "chat.reply", policy.On, false) != policy.Allow {
+		return nil, errDenied
+	}
 
 	var history []turn
 	revision := int64(1)
@@ -302,7 +333,7 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	var answer string
 	if err := t.step("ollama.chat", func() error {
 		var err error
-		answer, err = s.model.complete(ctx, history, q.Message, emit)
+		answer, err = s.infer(ctx, t, owner, history, q.Message, emit)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -314,9 +345,13 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return s.store.appendTurn(ctx, owner, q.ID, turn{revision, q.Message, answer})
+		v := turn{Revision: revision, Question: q.Message, Answer: answer}
+		if t.Experiment != nil {
+			v.Feedback = &feedbackRef{ID: t.ID, Day: t.Start.UTC().Format(time.DateOnly)}
+		}
+		return s.store.appendTurn(ctx, owner, q.ID, v)
 	}); err != nil {
 		return nil, err
 	}
-	return &chatResult{ID: q.ID, Revision: revision, Answer: answer, TraceID: t.ID}, nil
+	return &chatResult{CanRate: t.Experiment != nil, ID: q.ID, Revision: revision, Answer: answer, TraceID: t.ID}, nil
 }

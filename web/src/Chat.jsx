@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { request, streamChat, explain } from './api'
 import Message from './Message'
+import Feedback from './Feedback'
 
 const suggestions = [
   [Lightbulb, '探索新知识', '用生活中的例子，帮我理解'],
@@ -38,7 +39,7 @@ function Copy({ text, children }) {
   </button>
 }
 
-function Turn({ item, operator, retry }) {
+function Turn({ item, operator, retry, session, conversation, onUnauthorized }) {
   return (
     <article className="pa-turn">
       <div className="pa-question"><Message text={item.question}/></div>
@@ -54,6 +55,7 @@ function Turn({ item, operator, retry }) {
             {item.answer && <Copy text={item.answer}>复制</Copy>}
             {item.trace && <Copy text={item.trace}>Trace ID · {item.trace.slice(0,8)}</Copy>}
             {operator && item.trace && <a href={'/trace?id=' + encodeURIComponent(item.trace)}><Activity size={14}/>查看链路</a>}
+            {item.feedback && <Feedback session={session} conversation={conversation} item={item} onUnauthorized={onUnauthorized}/>}
             {item.error && <button onClick={retry}><RotateCcw size={14}/>重新发送</button>}
           </div>}
         </div>
@@ -227,7 +229,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
         setPendingTurn(turn)
       })
       if (ctrl.signal.aborted) return
-      setTurns(prev => [...prev, {...turn, revision:done.revision, pending:false}])
+      setTurns(prev => [...prev, {...turn, revision:done.revision, pending:false, feedback:done.can_rate ? {rating:0} : undefined}])
       setPendingTurn(null)
       setActive(done.conversation_id)
       refresh()
@@ -290,7 +292,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
             <div className="pa-column">
               {turns[0]?.revision > 1 && <button className="pa-more" disabled={busy} onClick={() => load(active, turns[0].revision)}>加载更早的消息</button>}
               {phase === 'loading' && <div className="pa-thinking"><LoaderCircle className="pa-spin" size={16}/>正在读取对话</div>}
-              {turns.map(item => <Turn key={item.revision} item={item} operator={session.operator}/>)}
+              {turns.map(item => <Turn key={item.revision} item={item} operator={session.operator} session={session} conversation={active} onUnauthorized={onUnauthorized}/>)}
               {pendingTurn && <Turn item={pendingTurn} operator={session.operator} retry={() => send(pendingTurn.question)}/>}
             </div>
           </div>}

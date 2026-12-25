@@ -39,3 +39,18 @@ test('chat preserves streaming response and bypasses caches', async t => {
   })
   assert.equal(await worker.fetch(new Request(origin + '/v1/chat', { method: 'POST' }), env), response)
 })
+
+test('experiment reports and feedback use distinct methods and bypass caches', async t => {
+  t.mock.method(globalThis, 'fetch', async (request, options) => {
+    assert.equal(options.cache, 'no-store')
+    return new Response(null, {status:204})
+  })
+  for (const [path, method, status] of [
+    ['/v1/experiments','GET',204], ['/v1/feedback','POST',204],
+    ['/v1/experiments','POST',405], ['/v1/feedback','GET',405],
+    ['/v1/experiments/private','GET',404],
+  ]) {
+    const res = await worker.fetch(new Request(origin + path, {method}), env)
+    assert.equal(res.status,status)
+  }
+})

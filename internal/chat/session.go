@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"personal-agent/internal/memory"
-	"personal-agent/internal/observe"
 )
 
 type Turn struct {
@@ -106,52 +105,37 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 	if len([]rune(question)) > 8000 {
 		return "", fmt.Errorf("问题超过 8000 字")
 	}
-	req := Request{Question: question, Sources: sources}
-	var revision int64
-	// A knowledge question is isolated so snippets don't enter later chat turns.
-	if len(sources) == 0 {
-		snap, err := observe.Measure(ctx, "history", func() (Snapshot, error) { return s.Load(ctx) })
-		if err != nil {
-			return "", err
-		}
-		req.History = snap.History
-		req.Summary = s.conversationSummary(ctx, snap.Revision)
-		revision = snap.Revision
-		if s.Memory != nil {
-			before := time.Now()
-			req.Memories, err = s.Memory.Context(ctx, s.Project, question)
-			observe.Step(ctx, "memory", before, err, len(req.Memories))
-			if err != nil {
-				return "", fmt.Errorf("读取长期记忆失败：%w", err)
-			}
-		}
-	}
-	answer, err := observe.Measure(ctx, "model", func() (string, error) { return s.Model.Complete(ctx, req) })
-	if err != nil {
-		return "", err
-	}
-	answer = strings.TrimSpace(answer)
-	if answer == "" {
-		return "", fmt.Errorf("模型返回空内容")
-	}
-	if len(sources) == 0 {
-		if s.Store != nil {
-			before := time.Now()
-			err := s.Store.Commit(ctx, s.storageID(), revision, &Turn{Question: question, Answer: answer, Project: s.Project})
-			observe.Step(ctx, "commit", before, err, 0)
-			if err != nil {
-				return "", fmt.Errorf("无法确认会话保存结果，请先用 /history 检查：%w", err)
-			}
+	svc := &Service{
+		Store:   s.Store,
+		ID:      s.storageID(),
+		Project: s.Project,
+		Model:   s.Model,
+		Summarize: func(ctx context.Context, revision int64) string {
+			return s.conversationSummary(ctx, revision)
+		},
+		AfterCommit: func(ctx context.Context, q string) {
 			if s.Memory != nil {
-				if _, ok := memory.Extract(question, s.Project); ok {
+				if _, ok := memory.Extract(q, s.Project); ok {
 					s.Memory.Wake()
 				}
 			}
-			return answer, nil
-		}
-		s.appendTemporary(question, answer)
+		},
 	}
-	return answer, nil
+	if s.Memory != nil {
+		svc.Memories = func(ctx context.Context, q string) ([]string, error) {
+			return s.Memory.Context(ctx, s.Project, q)
+		}
+	}
+	if s.Store == nil {
+		// Share the session's temporary map so Load/Reset/recorded see the
+		// same history the service commits.
+		if s.temp == nil {
+			s.temp = make(map[string]Snapshot)
+		}
+		svc.Temp = s.temp
+	}
+	answer, _, err := svc.Reply(ctx, question, sources)
+	return answer, err
 }
 
 func (s *Session) appendTemporary(question, answer string) {

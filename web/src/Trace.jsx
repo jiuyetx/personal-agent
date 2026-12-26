@@ -112,7 +112,13 @@ function ModelCalls({ calls }) {
   </section>
 }
 
-function Detail({ trace }) {
+function ownerLabel(owners, id) {
+  if (!id) return ''
+  const hit = owners.find(o => o.id === id)
+  return hit?.login ? '@' + hit.login : '#' + id
+}
+
+function Detail({ trace, owners }) {
   const { trace_id: id, start, duration_us: total, status } = trace
   const [view, setView] = useState('map')
   const usage = usageFor([trace])
@@ -127,6 +133,7 @@ function Detail({ trace }) {
     <div className="tr-summary">
       <div><span>总耗时</span><strong>{status ? elapsed(total) : '—'}</strong></div>
       <div><span>已记录阶段</span><strong>{spans.length}</strong></div>
+      {trace.owner ? <div><span>用户</span><strong>{ownerLabel(owners, trace.owner)}</strong></div> : null}
       {failed && <div className="tr-failed"><span>失败阶段</span><strong>{stages[failed.stage] ?? failed.stage}</strong></div>}
     </div>
     <Usage usage={usage}/>
@@ -174,11 +181,21 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const [input, setInput] = useState(query)
   const [selected, setSelected] = useState(query)
   const [filter, setFilter] = useState('')
+  const [ownerFilter, setOwnerFilter] = useState('')
+  const [owners, setOwners] = useState([])
   const [rows, setRows] = useState([])
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(true)
   const [reload, setReload] = useState(0)
   const detail = useRef(null)
+  useEffect(() => {
+    const control = new AbortController()
+    request('/v1/traces/owners', session, { signal: control.signal })
+      .then(r => r.ok ? r.json() : [])
+      .then(data => { if (Array.isArray(data) && !control.signal.aborted) setOwners(data) })
+      .catch(() => {})
+    return () => control.abort()
+  }, [session])
   useEffect(() => {
     if (query && !validID.test(query)) {
       setBusy(false)
@@ -190,7 +207,8 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
       setBusy(true)
       setError('')
       try {
-        const response = await request('/v1/traces' + (query ? '?id=' + query : ''), session, {
+        const suffix = (query ? '?id=' + query : '') + (ownerFilter ? (query ? '&' : '?') + 'owner=' + ownerFilter : '')
+        const response = await request('/v1/traces' + suffix, session, {
           referrerPolicy: 'no-referrer', signal: control.signal,
         })
         const data = (await response.json()) ?? []
@@ -207,7 +225,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     }
     refresh()
     return () => control.abort()
-  }, [query, reload, session, onUnauthorized])
+  }, [query, ownerFilter, reload, session, onUnauthorized])
 
   function search(id) {
     setSelected(id)
@@ -274,6 +292,14 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
                 <option value="fallback">发生回退</option>
                 <option value="budget">预算拦截</option>
               </select>}
+            {!query && owners.length > 0 &&
+              <select aria-label="按用户筛选" value={ownerFilter}
+                onChange={e => { setOwnerFilter(e.target.value); setSelected(''); setRows([]) }}>
+                <option value="">全部用户</option>
+                {owners.map(o => <option key={o.id} value={o.id}>
+                  {o.login ? '@' + o.login : '#' + o.id}（{o.traces}）
+                </option>)}
+              </select>}
             <span>近 7 天 · {query ? '' : '最近 '}{list.length} 条</span>
           </div>
           <div className="tr-list">
@@ -288,6 +314,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
                   <code>{row.trace_id.slice(0, 8)}…{row.trace_id.slice(-4)}</code>
                   <time dateTime={row.start}>{formatTime.format(new Date(row.start)).slice(5)} UTC</time>
                 </span>
+                {row.owner ? <span className="tr-owner">{ownerLabel(owners, row.owner)}</span> : null}
                 <span className="tr-list-usage">{usage.total == null ? 'Token 未记录' :
                   (usage.estimated ? '≈ ' : '') + count(usage.total) + ' Token'}</span>
               </button>
@@ -295,7 +322,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
           </div>
         </section>
         <div className="tr-panel" ref={detail}>
-          {current ? <Detail trace={current} /> :
+          {current ? <Detail trace={current} owners={owners} /> :
             <p className="tr-empty" role="status">{empty}</p>}
         </div>
       </div>

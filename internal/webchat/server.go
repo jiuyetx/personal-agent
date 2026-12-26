@@ -44,6 +44,7 @@ type server struct {
 	limiter    *budget.Limiter
 	mu         sync.Mutex
 	active     map[int64]bool
+	logins     map[int64]string
 }
 
 // No environment proxy, cookie jar or cross-origin redirect for either client.
@@ -97,6 +98,7 @@ func (s *server) routes() http.Handler {
 	}
 	mux.HandleFunc("GET /v1/session", s.sessionInfo)
 	mux.HandleFunc("GET /v1/traces", s.traces)
+	mux.HandleFunc("GET /v1/traces/owners", s.traceOwners)
 	mux.HandleFunc("GET /auth/github", s.auth.login)
 	mux.HandleFunc("GET "+callback, s.auth.finish)
 	mux.HandleFunc("POST /v1/chat", s.chat)
@@ -291,6 +293,7 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	}); err != nil {
 		return nil, err
 	}
+	t.Owner = owner
 	var q question
 	if err := t.step("validate", func() error { return readQuestion(w, r, &q) }); err != nil {
 		return nil, err

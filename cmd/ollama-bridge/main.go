@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"personal-agent/internal/chat"
+	"personal-agent/internal/observe"
 	"personal-agent/internal/planner"
 	"personal-agent/internal/semantic"
 	"strconv"
@@ -114,11 +115,16 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 		for _, t := range input.History {
 			messages = append(messages, message{"user", t.Question}, message{"assistant", t.Answer})
 		}
+		model, tier := c.Model, "primary"
+		if fast := strings.TrimSpace(os.Getenv("PA_FAST_MODEL")); fast != "" && fast != model && observe.Fast(input.Reason()) && r.Header.Get("X-PA-Primary") != "1" {
+			model, tier = fast, "fast"
+		}
+		w.Header().Set("X-PA-Tier", tier)
 		oldHistory := input.History
 		input.History = nil
 		question, _ := json.Marshal(input)
 		messages = append(messages, message{"user", string(question)})
-		params := map[string]any{"model": c.Model, "messages": messages, "stream": false, "think": false, "options": map[string]int{"num_ctx": 16384, "num_predict": 1600, "temperature": 0}}
+		params := map[string]any{"model": model, "messages": messages, "stream": false, "think": false, "options": map[string]int{"num_ctx": 16384, "num_predict": 1600, "temperature": 0}}
 		tool := "search_notes"
 		target := "精选笔记"
 		if input.PlanMemory {
@@ -152,7 +158,7 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 				w.WriteHeader(400)
 				return
 			}
-			params = planner.Parameters(input, c.Model)
+			params = planner.Parameters(input, model)
 		}
 		payload, _ := json.Marshal(params)
 		req, e := http.NewRequestWithContext(r.Context(), "POST", local+"/api/chat", bytes.NewReader(payload))
@@ -167,14 +173,19 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 			return
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 		if resp.StatusCode == 404 {
 			w.WriteHeader(424)
 			return
 		}
 		var answer struct {
-			PromptEvalCount int `json:"prompt_eval_count"`
-			EvalCount       int `json:"eval_count"`
-			Message         struct {
+			Prompt     int    `json:"prompt_eval_count"`
+			Completion int    `json:"eval_count"`
+			Error      string `json:"error"`
+			Message    struct {
 				Content string
 				Calls   []struct {
 					Function struct {
@@ -184,9 +195,13 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 				} `json:"tool_calls"`
 			}
 		}
-		if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&answer) != nil {
+		if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&answer) != nil || answer.Error != "" {
 			w.WriteHeader(502)
 			return
+		}
+		if answer.Prompt > 0 && answer.Completion > 0 {
+			w.Header().Set("X-PA-Input", strconv.Itoa(answer.Prompt))
+			w.Header().Set("X-PA-Output", strconv.Itoa(answer.Completion))
 		}
 		if input.PlanSearch || input.PlanMemory {
 			calls := answer.Message.Calls
@@ -204,10 +219,6 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 		if answer.Message.Content == "" {
 			w.WriteHeader(502)
 			return
-		}
-		if answer.PromptEvalCount > 0 && answer.EvalCount > 0 {
-			w.Header().Set("X-PA-Input", strconv.Itoa(answer.PromptEvalCount))
-			w.Header().Set("X-PA-Output", strconv.Itoa(answer.EvalCount))
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, answer.Message.Content)

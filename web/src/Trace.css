@@ -110,3 +110,31 @@
   .tr-stage { font-size: 12px; }
   .tr-stage svg { min-width: 0; }
 }
+
+.tr-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr 1fr 1fr 1fr;
+  gap: 16px;
+  padding: 18px 22px;
+  margin-bottom: 20px;
+  border: 1px solid var(--tr-edge);
+  border-radius: 14px;
+  background: white;
+  color: var(--tr-muted);
+  font-size: 12px;
+}
+.tr-metrics strong { display: block; margin: 4px 0; color: #202a2b; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
+.tr-metrics small { font-size: 11px; }
+.tr-calls h2 { margin: 22px 0 12px; font-size: 16px; font-weight: 600; }
+.tr-call { border-top: 1px solid var(--tr-edge); padding: 10px 0; color: var(--tr-muted); font-size: 12px; line-height: 1.8; }
+.tr-call b { color: #202a2b; font-weight: 600; font-size: 13px; }
+@media (max-width: 940px) {
+  .tr-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 620px) {
+  .tr-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 14px; margin-bottom: 14px; }
+  .tr-metrics > :nth-child(2) { order: 1; grid-column: 1/-1; }
+  .tr-metrics > :nth-child(2) strong { display: inline; margin: 0 8px; }
+  .tr-metrics strong { font-size: 17px; }
+  .tr-call .tr-pair { flex-wrap: wrap; gap: 2px 8px; }
+}

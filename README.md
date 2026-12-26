@@ -27,6 +27,8 @@ go run ./cmd/personal-agent -temporary -index testdata/sample.ndjson
 | 延续对话和管理记忆 | 用 `-session` 选择持久会话，用 `/recall` 查已确认的记忆。通过 `/project` 切换项目 |
 | [回顾与接着做](docs/episodic-memory.md) | 问「上次做到哪了？」或用 `/episodes 上周 老王 方案` 找记录，发 `/resume 编号` 接着做。微信还可查看计划与后台任务的下一步 |
 | 创建微信提醒 | 输入「明天上午九点提醒我读书」，用 `/reminders` 查看 |
+| 微信后台任务 | `/task watch 10m 24h 关键词` 监控笔记变化，`/task review 25m 关键词` 分阶段复习，`/task list` 查看任务。 [暂停、恢复与失败重试](docs/background-tasks.md) |
+| 微信工具和审批 | `/tools` 查看权限，`/tools pending` 查待审批操作，`/tools audit` 查记录。 [工具清单与审批示例](docs/tool-approvals.md) |
 | 制定与跟踪计划 | 微信用 `/plan` 生成草稿，核对后用 `/approve` 确认操作。用 `/progress` 查看进度，`/done 计划编号 步骤号 [实际分钟]` 打卡 |
 | 微信学习工具 | `/learn week [日期]` 查进度，`/learn notes 关键词` 查精选笔记，`/learn quiz [考点]` 查已提交测验的统计。 [权限与审计](docs/learning-tools.md) |
 | 微信测验 | `/quiz go` 领题，`/answer 题号 答案` 作答，`/quiz history` 查当前项目。 [题库、评分与复核](docs/learning-quiz.md) |

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"personal-agent/internal/budget"
+	"personal-agent/internal/observe"
+	"personal-agent/internal/policy"
 )
 
 type Config struct {
@@ -26,12 +28,15 @@ type Config struct {
 }
 
 type server struct {
+	fast       string
+	dailyLimit int
+	meter      dailyUsage
 	operatorID int64
 	auth       *auth
 	store      storage
 	model      ollama
-	limiter    *budget.Limiter
 	journal    *journal
+	limiter    *budget.Limiter
 	mu         sync.Mutex
 	active     map[int64]bool
 }
@@ -51,6 +56,10 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Port() == "" || c.OllamaURL != "http://"+u.Host || strings.TrimSpace(c.Model) == "" {
 		return nil, nil, errors.New("expected loopback Ollama origin and model")
 	}
+	limit := observe.Limit("WEBCHAT_DAILY_TOKENS")
+	if limit < 0 {
+		return nil, nil, errors.New("invalid WEBCHAT_DAILY_TOKENS")
+	}
 	j, err := openJournal(c.TraceDir)
 	if err != nil {
 		return nil, nil, err
@@ -60,9 +69,9 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		return nil, nil, err
 	}
 	s := &server{
-		operatorID: c.OperatorID,
-		auth:       &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
-		store:      db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
+		operatorID: c.OperatorID, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), dailyLimit: limit,
+		auth:  &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
+		store: db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool),
 	}
 	return s.routes(), db.db.Close, nil
@@ -77,6 +86,9 @@ func privateHeaders(w http.ResponseWriter) {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	for _, route := range []string{"GET /v1/tasks", "POST /v1/grants", "POST /v1/tasks", "GET /v1/tasks/{id}", "POST /v1/tasks/{id}", "DELETE /v1/tasks/{id}"} {
+		mux.HandleFunc(route, s.tasks)
+	}
 	mux.HandleFunc("GET /v1/session", s.sessionInfo)
 	mux.HandleFunc("GET /v1/traces", s.traces)
 	mux.HandleFunc("GET /auth/github", s.auth.login)
@@ -118,13 +130,13 @@ func status(err error) int {
 		return 400
 	case errors.Is(err, errUnauthenticated):
 		return 401
-	case errors.Is(err, errOrigin):
+	case errors.Is(err, errOrigin), errors.Is(err, errDenied):
 		return 403
 	case errors.Is(err, errMissing):
 		return 404
 	case errors.Is(err, errConflict):
 		return 409
-	case errors.Is(err, errBusy), errors.Is(err, budget.ErrBudget):
+	case errors.Is(err, errBusy), errors.Is(err, observe.ErrBudget), errors.Is(err, budget.ErrBudget):
 		return 429
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return 504
@@ -275,6 +287,10 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		s.mu.Unlock()
 	}()
 
+	if t.decide(ctx, owner, "chat.reply", policy.On, false) != policy.Allow {
+		return nil, errDenied
+	}
+
 	var history []turn
 	revision := int64(1)
 	if err := t.step("history", func() error {
@@ -293,7 +309,6 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	}
 
 	var emit func(string) error
-	streamed := 0
 	if wantsStream(r.Header.Get("Accept")) {
 		if err := stream.start(t.ID, q.ID); err != nil {
 			return nil, err
@@ -303,32 +318,10 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		defer stop()
 		emit = stream.delta
 	}
-	if emit != nil {
-		inner := emit
-		emit = func(delta string) error {
-			streamed += len(delta)
-			return inner(delta)
-		}
-	}
 	var answer string
 	if err := t.step("ollama.chat", func() error {
-		input := budget.Estimate(len(q.Message))
-		for _, turn := range history {
-			input += budget.Estimate(len(turn.Question) + len(turn.Answer))
-		}
-		settle, ok := s.limiter.Acquire(ctx, input)
-		if !ok {
-			return budget.ErrBudget
-		}
-		var used int
 		var err error
-		answer, used, err = s.model.complete(ctx, history, q.Message, emit)
-		if used <= 0 {
-			// Keep the estimate for interrupted streams: emitted tokens were
-			// still consumed even though no completion counters arrived.
-			used = input + budget.Estimate(max(len(answer), streamed))
-		}
-		settle(used)
+		answer, err = s.infer(ctx, t, owner, history, q.Message, emit)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

@@ -15,7 +15,7 @@ import (
 
 type Codex struct{}
 
-func (Codex) Complete(ctx context.Context, req Request) (string, error) {
+func runCodex(ctx context.Context, req Request, model string) (string, error) {
 	// Capture Ctrl+C only during an active call. At the prompt the terminal owns it.
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
 	defer stop()
@@ -43,6 +43,9 @@ func (Codex) Complete(ctx context.Context, req Request) (string, error) {
 		"--sandbox", "read-only", "--skip-git-repo-check", "--disable", "shell_tool",
 		"--disable", "apps", "--disable", "plugins", "--disable", "multi_agent", "--disable", "memories",
 		"-c", `web_search="disabled"`, "-c", `model_reasoning_effort="low"`, "-")
+	if model != "" {
+		cmd.Args = append(cmd.Args[:len(cmd.Args)-1], "--model", model, "-")
+	}
 	cmd.Dir = dir
 	cmd.Stdin = bytes.NewReader(append([]byte(instruction+"\n"), payload...))
 	cmd.WaitDelay = 2 * time.Second

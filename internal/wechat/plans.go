@@ -12,7 +12,9 @@ import (
 	"personal-agent/internal/analytics"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/learning"
+	"personal-agent/internal/observe"
 	"personal-agent/internal/planner"
+	"personal-agent/internal/policy"
 )
 
 // Explicit planning requests take priority over single reminder parsing.
@@ -135,6 +137,7 @@ func (b *bot) generate(ctx context.Context, goal string, now time.Time) (planner
 	r, e := b.app.Plan(ctx, goal, now)
 	r.Topic = topic
 	if e != nil {
+		observe.Fail(ctx)
 		msg := "规划失败，未创建提醒或笔记，请检查模型和检索服务。"
 		if errors.Is(e, chat.Offline) || errors.Is(e, chat.NotReady) {
 			msg = e.Error()
@@ -256,7 +259,15 @@ func (b *bot) planCommand(line string, now time.Time) (string, bool) {
 				return "原任务状态已更新，请重新发送 /carry。", true
 			}
 		}
+		// Check all capabilities before applying any part of a composite approval.
+		if !b.planAllowed("plan.track", policy.Confirm) ||
+			(archive && !b.planAllowed("plan.archive", policy.Confirm)) {
+			return "计划权限已变更，未执行。", true
+		}
 		if remind {
+			if !b.planAllowed(createReminder, policy.Write) {
+				return "提醒创建工具已停用，未执行。可以仅跟踪进度或归档。", true
+			}
 			if !r.Reminder.After(now) {
 				return "未指定时间或提醒已过期，未执行。可以仅归档或重新生成。", true
 			}
@@ -309,10 +320,24 @@ type receipt struct {
 	err error
 }
 
+// Only called for a validated /approve command or an approved outbox item.
+func (b *bot) planAllowed(tool string, risk policy.Risk) bool {
+	subject := b.toolScope().Owner
+	owner := b.Actions.Owner
+	if owner == "" {
+		// Older snapshots predate the ledger. Bind them to the authenticated bot.
+		owner = subject
+	}
+	return policy.Evaluate(b.inboundTrace, policy.Request{
+		Subject: subject, Owner: owner, Channel: policy.Personal, Tool: tool,
+		Risk: risk, Mode: b.Actions.Mode(tool), Approved: true,
+	}).Effect == policy.Allow
+}
+
 // Archive writes are dispatched only after the event loop has committed approval.
 func (b *bot) nextArchive(now time.Time) (planner.Document, bool) {
 	for _, r := range b.Plans {
-		if r.Status == planner.Approved && r.Archive == planner.Waiting && !r.Next.After(now) {
+		if r.Status == planner.Approved && r.Archive == planner.Waiting && !r.Next.After(now) && b.planAllowed("plan.archive", policy.Confirm) {
 			return r.Document, true
 		}
 	}

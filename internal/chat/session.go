@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"personal-agent/internal/memory"
+	"personal-agent/internal/observe"
 )
 
 type Turn struct {
@@ -106,7 +107,7 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 	var revision int64
 	// A knowledge question is isolated so snippets don't enter later chat turns.
 	if len(sources) == 0 {
-		snap, err := s.Load(ctx)
+		snap, err := observe.Measure(ctx, "history", func() (Snapshot, error) { return s.Load(ctx) })
 		if err != nil {
 			return "", err
 		}
@@ -114,13 +115,15 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 		req.Summary = s.conversationSummary(ctx, snap.Revision)
 		revision = snap.Revision
 		if s.Memory != nil {
+			before := time.Now()
 			req.Memories, err = s.Memory.Context(ctx, s.Project, question)
+			observe.Step(ctx, "memory", before, err, len(req.Memories))
 			if err != nil {
 				return "", fmt.Errorf("读取长期记忆失败：%w", err)
 			}
 		}
 	}
-	answer, err := s.Model.Complete(ctx, req)
+	answer, err := observe.Measure(ctx, "model", func() (string, error) { return s.Model.Complete(ctx, req) })
 	if err != nil {
 		return "", err
 	}
@@ -130,7 +133,9 @@ func (s *Session) Reply(ctx context.Context, question string, sources []Evidence
 	}
 	if len(sources) == 0 {
 		if s.Store != nil {
+			before := time.Now()
 			err := s.Store.Commit(ctx, s.storageID(), revision, &Turn{Question: question, Answer: answer, Project: s.Project})
+			observe.Step(ctx, "commit", before, err, 0)
 			if err != nil {
 				return "", fmt.Errorf("无法确认会话保存结果，请先用 /history 检查：%w", err)
 			}

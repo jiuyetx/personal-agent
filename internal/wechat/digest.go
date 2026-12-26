@@ -37,17 +37,12 @@ func (b *bot) digestCommand(line string, now time.Time) (string, bool) {
 	}
 	d := &b.Digest
 	if len(args) == 2 && args[1] == "off" {
+		b.Actions.Revoke(setDigest, now)
 		d.Morning, d.Evening = "", ""
 		return "已关闭晨报与晚间复盘。", true
 	}
 	if len(args) == 4 && args[1] == "on" {
-		morning, mOK := digestTime(args[2])
-		evening, eOK := digestTime(args[3])
-		if !mOK || !eOK || morning >= evening {
-			return "请输入从早到晚的两个北京时间，例如 /digest on 08:30 21:00。", true
-		}
-		d.Morning, d.Evening, d.Project = morning, evening, b.Project
-		return "微信推送已开启。北京时间 " + morning + " 晨报，" + evening + " 复盘。项目范围 " + digestScope(d.Project) + "。", true
+		return b.toolCommand(line, now), true
 	}
 	if len(args) == 1 || len(args) == 2 && args[1] == "status" {
 		if d.Morning != "" {

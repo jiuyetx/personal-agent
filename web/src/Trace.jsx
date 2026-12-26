@@ -1,30 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   Activity, ArrowLeft, ArrowRight, Check, CircleAlert, CircleCheck, Clock3,
-  Copy, LogOut, RefreshCw, Search, X,
+  Copy, LogOut, RefreshCw, Search, X, Network, ChartNoAxesGantt,
 } from 'lucide-react'
 import { request } from './api'
 import './Trace.css'
+import TraceMap, { Usage } from './TraceMap'
+import { callTokens, count, elapsed, stages, usageFor, usageLabel } from './traceUsage'
 
-const stages = {
-  session: '身份校验',
-  validate: '参数校验',
-  admission: '并发检查',
-  history: '会话准备',
-  'ollama.chat': '模型推理',
-  commit: '保存对话',
-}
 const validID = /^[0-9a-f]{32}$/
 const formatTime = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
   minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC',
 })
-
-function elapsed(us) {
-  if (us < 1000) return us + ' μs'
-  if (us < 1000000) return (us / 1000).toFixed(2) + ' ms'
-  return (us / 1000000).toFixed(3) + ' s'
-}
 
 function outcome(status) {
   if (!status) return 'pending'
@@ -64,8 +52,70 @@ function TraceID({ id }) {
   </div>
 }
 
+const reasons = { short: '简短首问', complex: '复杂问题', context: '多轮上下文' }
+const failures = {
+  budget: '预算拦截', busy: '服务繁忙', not_ready: '模型未就绪', upstream: '上游异常',
+  interrupted: '输出中断', timeout: '请求超时', cancelled: '请求取消',
+}
+const priced = call => Number.isFinite(call.cost_cny)
+const sum = (calls, get) => calls.reduce((total, call) => total + get(call), 0)
+
+function Metrics({ rows }) {
+  const completed = rows.filter(row => row.status)
+  const times = completed.map(row => row.duration_us).sort((a, b) => a - b)
+  const percentile = p => times.length ? elapsed(times[Math.ceil(times.length * p / 100) - 1]) : '—'
+  const success = completed.filter(row => outcome(row.status) === 'ok').length
+  const usage = usageFor(rows)
+  const { calls } = usage
+  const fast = calls.filter(call => call.tier === 'fast').length
+  const known = calls.filter(priced)
+  const tokensByTier = tier => {
+    const totals = calls.filter(c => c.tier === tier).map(callTokens).filter(n => n != null)
+    return totals.length ? count(totals.reduce((a,b) => a + b)) : '—'
+  }
+  return <section className="tr-metrics" aria-label="当前列表统计">
+    <div><span>成功率 · 已完成 {times.length} 条</span>
+      <strong>{times.length ? (100 * success / times.length).toFixed(1) + '%' : '—'}</strong>
+      <small>成功 {success} · 未完成 {rows.length - times.length}</small></div>
+    <div><span>端到端耗时 · P95</span><strong>{percentile(95)}</strong>
+      <small>P50 {percentile(50)} · P99 {percentile(99)}</small></div>
+    <div><span>模型调用 · 回退 {calls.filter(call => call.fallback).length} 次</span>
+      <strong>{calls.length || '—'}</strong><small>快速 {fast} · 主模型 {calls.length - fast}</small></div>
+    <div className="tr-total"><span>总消耗 · Token</span>
+      <strong>{count(usage.total)}</strong>
+      {usage.total != null && <small>输入 {count(usage.input)} · 输出 {count(usage.output)}</small>}
+      <small>{usageLabel(usage)}</small></div>
+    {known.length ? <div><span>已定价部分估算费用</span>
+      <strong>¥{sum(known, c => c.cost_cny).toFixed(6)}</strong>
+      <small>计价覆盖 {known.length} / {calls.length} 次</small></div> :
+      <div><span>模型用量 · Token</span>
+        <strong>{tokensByTier('fast')} / {tokensByTier('primary')}</strong>
+        <small>快速 / 主模型 · 无可用价格</small></div>}
+  </section>
+}
+
+function ModelCalls({ calls }) {
+  if (!calls?.length) return null
+  return <section className="tr-calls" aria-label="模型调用明细">
+    <h2>模型调用明细</h2>
+    {calls.map((call, index) => <div key={index} className="tr-call">
+      <div className="tr-pair">
+        <b>{call.tier === 'fast' ? '快速模型' : '主模型'} · {reasons[call.reason] ?? '默认路由'}
+          {call.fallback && ' · 回退'}</b>
+        <span className={call.ok ? 'tr-ok' : 'tr-failed'}>{call.ok ? '成功' : failures[call.failure] ?? '调用失败'}</span>
+      </div>
+      <div>+{elapsed(call.offset_us)} · 耗时 {elapsed(call.duration_us)}
+        {call.ttft_us > 0 && ' · 首字 ' + elapsed(call.ttft_us)}</div>
+      {call.failure !== 'budget' && <div>输入 {count(call.input_tokens)} / 输出 {count(call.output_tokens)} · 合计 {count(callTokens(call))} Token
+        {call.estimated && '（估算）'} · {priced(call) ? '约 ¥' + call.cost_cny.toFixed(6) : '未计价'}</div>}
+    </div>)}
+  </section>
+}
+
 function Detail({ trace }) {
   const { trace_id: id, start, duration_us: total, status } = trace
+  const [view, setView] = useState('map')
+  const usage = usageFor([trace])
   const spans = trace.spans ?? []
   const failed = spans.find(span => !span.ok)
   return <article className="tr-detail" aria-label="链路详情">
@@ -73,15 +123,21 @@ function Detail({ trace }) {
       <time dateTime={start}>{formatTime.format(new Date(start))} UTC</time>
       <Status status={status} />
     </div>
-    <TraceID id={id} />
+    <TraceID key={id} id={id} />
     <div className="tr-summary">
       <div><span>总耗时</span><strong>{status ? elapsed(total) : '—'}</strong></div>
       <div><span>已记录阶段</span><strong>{spans.length}</strong></div>
       {failed && <div className="tr-failed"><span>失败阶段</span><strong>{stages[failed.stage] ?? failed.stage}</strong></div>}
     </div>
-    {!status ? <p className="tr-note">暂时只有开始记录。请求仍在处理，或已中断。请稍后刷新。</p> :
+    <Usage usage={usage}/>
+    {!status && <p className="tr-note">暂时只有开始记录。请求仍在处理，或已中断。请稍后刷新。</p>}
+    <div className="tm-switch" role="group" aria-label="链路视图">
+      <button type="button" aria-pressed={view === 'map'} onClick={() => setView('map')}><Network size={15}/>架构图</button>
+      <button type="button" aria-pressed={view === 'time'} onClick={() => setView('time')}><ChartNoAxesGantt size={16}/>执行时间线</button>
+    </div>
+    {view === 'map' ? <TraceMap key={id} trace={trace} usage={usage}/> :
       <div className="tr-waterfall">
-        <h2>执行时间线</h2>
+        {!spans.length && <p className="tr-note">暂无阶段记录</p>}
         <div className="tr-grid tr-axis">
           <span>阶段</span>
           <span className="tr-pair"><span>0</span><span>{elapsed(total)}</span></span>
@@ -104,7 +160,8 @@ function Detail({ trace }) {
           </div>
         })}
       </div>}
-    <p className="tr-note">仅记录阶段、计时与执行结果，不含对话正文或用户身份。</p>
+    <ModelCalls calls={trace.model_calls} />
+    <p className="tr-note">仅展示阶段、计时、路由、用量与执行结果。旧记录可能缺少模型明细，费用以实际账单为准。</p>
   </article>
 }
 
@@ -176,7 +233,11 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     }
   }
 
-  const list = rows.filter(row => !filter || outcome(row.status) === filter)
+  const list = rows.filter(row => {
+    if (filter === 'fallback') return row.model_calls?.some(call => call.fallback)
+    if (filter === 'budget') return row.model_calls?.some(call => call.failure === 'budget')
+    return !filter || outcome(row.status) === filter
+  })
   const current = list.find(row => row.trace_id === selected) ?? list[0]
   const empty = error || (busy ? '正在读取链路…' : query ? '近 7 天没有这条记录。' : '暂无符合条件的链路。')
 
@@ -193,6 +254,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
           <RefreshCw size={15} />{busy ? '加载中' : '刷新'}
         </button>
       </div>
+      {list.length > 0 && <Metrics rows={list} />}
       <div className="tr-layout">
         <section className="tr-browser" aria-label="聊天链路列表" aria-busy={busy}>
           <form onSubmit={e => { e.preventDefault(); search(input.trim().toLowerCase()) }}>
@@ -209,24 +271,31 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
                 <option value="ok">成功</option>
                 <option value="failed">失败</option>
                 <option value="pending">未完成</option>
+                <option value="fallback">发生回退</option>
+                <option value="budget">预算拦截</option>
               </select>}
             <span>近 7 天 · {query ? '' : '最近 '}{list.length} 条</span>
           </div>
           <div className="tr-list">
-            {list.map(row => <button type="button" key={row.trace_id} aria-current={row === current}
-              onClick={() => choose(row.trace_id)} title={row.trace_id}>
-              <span className="tr-pair"><Status status={row.status} />
-                <b>{row.status ? elapsed(row.duration_us) : '—'}</b>
-              </span>
-              <span className="tr-pair">
-                <code>{row.trace_id.slice(0, 8)}…{row.trace_id.slice(-4)}</code>
-                <time dateTime={row.start}>{formatTime.format(new Date(row.start)).slice(5)} UTC</time>
-              </span>
-            </button>)}
+            {list.map(row => {
+              const usage = usageFor([row])
+              return <button type="button" key={row.trace_id} aria-current={row === current}
+                onClick={() => choose(row.trace_id)} title={row.trace_id}>
+                <span className="tr-pair"><Status status={row.status} />
+                  <b>{row.status ? elapsed(row.duration_us) : '—'}</b>
+                </span>
+                <span className="tr-pair">
+                  <code>{row.trace_id.slice(0, 8)}…{row.trace_id.slice(-4)}</code>
+                  <time dateTime={row.start}>{formatTime.format(new Date(row.start)).slice(5)} UTC</time>
+                </span>
+                <span className="tr-list-usage">{usage.total == null ? 'Token 未记录' :
+                  (usage.estimated ? '≈ ' : '') + count(usage.total) + ' Token'}</span>
+              </button>
+            })}
           </div>
         </section>
         <div className="tr-panel" ref={detail}>
-          {current ? <Detail key={current.trace_id} trace={current} /> :
+          {current ? <Detail trace={current} /> :
             <p className="tr-empty" role="status">{empty}</p>}
         </div>
       </div>

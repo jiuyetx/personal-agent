@@ -2,6 +2,7 @@ name: Oracle Cloud
 
 on:
   push:
+    # The main branch ruleset requires pull requests for updates.
     branches: [main]
   pull_request:
   workflow_dispatch:
@@ -101,7 +102,10 @@ jobs:
           GOOS=darwin go build -trimpath ./cmd/webchat-model ./cmd/ollama-bridge
           sha256sum agent webchat > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target != 'edge'
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' && (inputs.target == 'agent' || inputs.target == 'webchat')))
         with:
           name: linux-arm64
           path: |
@@ -230,7 +234,10 @@ jobs:
         run: python3 ../.github/ci/edge.py deploy
 
   release:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.target == 'agent' || inputs.target == 'webchat')
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && (inputs.target == 'agent' || inputs.target == 'webchat')))
     needs: [checks, staticcheck, build, postgres, web]
     environment: oracle-cloud
     concurrency:
@@ -249,8 +256,8 @@ jobs:
         run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
       - name: Transfer to restricted receiver
         env:
-          TARGET: ${{ inputs.target }}
-          MODE: ${{ inputs.mode }}
+          TARGET: ${{ github.event_name == 'push' && 'agent' || inputs.target }}
+          MODE: ${{ github.event_name == 'push' && 'deploy' || inputs.mode }}
           SSH_HOST: ${{ secrets.OCI_SSH_HOST }}
           SSH_KEY: ${{ secrets.OCI_DEPLOY_KEY }}
           HOST_KEY: ${{ secrets.OCI_HOST_KEY }}

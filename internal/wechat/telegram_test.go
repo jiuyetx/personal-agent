@@ -145,6 +145,57 @@ func TestTGAuthError(t *testing.T) {
 	}
 }
 
+func TestTGDraftStreamsAndStops(t *testing.T) {
+	var mu sync.Mutex
+	var drafts []string
+	var ids map[int64]bool
+	ids = map[int64]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/sendMessageDraft") {
+			t.Errorf("unexpected call %s", r.URL.Path)
+		}
+		var p struct {
+			ChatID  int64  `json:"chat_id"`
+			DraftID int64  `json:"draft_id"`
+			Text    string `json:"text"`
+		}
+		json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		ids[p.DraftID] = true
+		drafts = append(drafts, p.Text)
+		mu.Unlock()
+		fmt.Fprint(w, `{"ok":true,"result":true}`)
+	}))
+	defer srv.Close()
+	b := tgFixture(t, srv)
+	d := newTGDraft(t.Context(), b.tg, 42)
+	d.every = 15 * time.Millisecond
+	// No model output: stop before the first delta must not send anything.
+	idle := newTGDraft(t.Context(), b.tg, 43)
+	idle.every = 15 * time.Millisecond
+	idle.stop()
+	// Pushed fragments flush on the ticker; the last frame carries everything.
+	d.push("你")
+	d.push("好")
+	d.push("，世界")
+	time.Sleep(80 * time.Millisecond)
+	d.push("！")
+	d.stop()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ids) != 1 {
+		t.Fatal("draft id changed", ids)
+	}
+	if len(drafts) == 0 || drafts[len(drafts)-1] != "你好，世界！" {
+		t.Fatal(drafts)
+	}
+	for i := 1; i < len(drafts); i++ {
+		if !strings.HasPrefix(drafts[i], drafts[i-1]) {
+			t.Fatal("draft text must grow", drafts)
+		}
+	}
+}
+
 // TestTGServe runs the real poll loop against a scripted Bot API: bind on
 // /start, route a command through the shared pipeline, persist the offset.
 func TestTGServe(t *testing.T) {

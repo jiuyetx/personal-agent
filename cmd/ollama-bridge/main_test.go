@@ -48,6 +48,51 @@ func TestGateway(t *testing.T) {
 	}
 }
 
+func TestGatewayStream(t *testing.T) {
+	var streamed bool
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Stream bool `json:"stream"`
+		}
+		if json.NewDecoder(r.Body).Decode(&p) != nil {
+			t.Error("bad upstream request")
+		}
+		streamed = p.Stream
+		if !p.Stream {
+			w.Write([]byte(`{"message":{"content":"q","tool_calls":[{"function":{"name":"search_memory","arguments":{"query":"q"}}}]}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Write([]byte(`{"message":{"role":"assistant","content":"你"},"done":false}` + "\n" +
+			`{"message":{"role":"assistant","content":"好"},"done":false}` + "\n" +
+			`{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":9,"eval_count":3}` + "\n"))
+	}))
+	defer local.Close()
+	gate := httptest.NewServer(handler(config{Peer: "127.0.0.1", Key: "k", Model: "m"}, local.URL))
+	defer gate.Close()
+	b := chat.Bridge{URL: gate.URL, Key: "k"}
+	var deltas []string
+	ctx := chat.WithDelta(t.Context(), func(s string) { deltas = append(deltas, s) })
+	text, err := b.Complete(ctx, chat.Request{Question: "hi"})
+	if err != nil || text != "你好" {
+		t.Fatalf("%v %q", err, text)
+	}
+	if !streamed {
+		t.Fatal("stream not forwarded upstream")
+	}
+	if strings.Join(deltas, "") != "你好" {
+		t.Fatal(deltas)
+	}
+	// Structured stages never request a stream even with a sink attached.
+	streamed = false
+	if _, err = b.Complete(ctx, chat.Request{Question: "q", PlanMemory: true}); err != nil {
+		t.Fatal(err)
+	}
+	if streamed {
+		t.Fatal("plan stage streamed")
+	}
+}
+
 func TestOnlyOneSearchToolAllowed(t *testing.T) {
 	for _, tc := range []struct{ calls, want string }{
 		{`[{"function":{"name":"search_notes","arguments":{"query":"茶会"}}}]`, "茶会"},

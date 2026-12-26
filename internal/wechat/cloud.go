@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +39,7 @@ type response struct {
 	answer   string
 	review   *reviewCitationGuard
 	proposal *coachProposal
+	draft    *tgDraft
 }
 type cloud struct {
 	db     *postgres.Store
@@ -251,20 +253,30 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 		worker.CoachSettings = map[string]coachSetting{j.Project: {Epoch: j.CoachEpoch}}
 		app.Project = j.Project
 		app.Session.Project = j.Project
+		// Telegram previews stream through sendMessageDraft; the draft is
+		// ephemeral and the queued sendMessage still persists the reply.
+		var draft *tgDraft
+		streamCtx := ctx
+		if b.tg != nil && b.TG != nil {
+			if chatID, e := strconv.ParseInt(b.TG.ChatID, 10, 64); e == nil && chatID != 0 {
+				draft = newTGDraft(ctx, b.tg, chatID)
+				streamCtx = chat.WithDelta(ctx, draft.push)
+			}
+		}
 		go func() {
 			if strings.HasPrefix(j.Line, "/resume ") {
-				answer := worker.continueEpisode(ctx, j.Line)
-				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: &reviewCitationGuard{Project: j.Project, Episode: true}}
+				answer := worker.continueEpisode(streamCtx, j.Line)
+				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: &reviewCitationGuard{Project: j.Project, Episode: true}, draft: draft}
 				return
 			}
 			if isCoach(j.Line) {
-				answer, guard, proposal := worker.coach(ctx, j.Line, time.Now())
-				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: guard, proposal: proposal}
+				answer, guard, proposal := worker.coach(streamCtx, j.Line, time.Now())
+				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: guard, proposal: proposal, draft: draft}
 				return
 			}
 			if isQuizExplain(j.Line) {
-				answer, guard := worker.explainQuiz(ctx, j.Line, time.Now())
-				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: guard}
+				answer, guard := worker.explainQuiz(streamCtx, j.Line, time.Now())
+				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, review: guard, draft: draft}
 				return
 			}
 			if goal, ok := planRequest(j.Line); ok {
@@ -272,11 +284,11 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 				if at.IsZero() {
 					at = time.Now()
 				}
-				r, answer := worker.generate(ctx, goal, at)
-				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, plan: &r}
+				r, answer := worker.generate(streamCtx, goal, at)
+				c.done <- response{traceCtx: ctx, started: started, msg: m, answer: answer, plan: &r, draft: draft}
 				return
 			}
-			c.done <- response{traceCtx: ctx, started: started, msg: m, answer: worker.handle(ctx, j.Line, time.Now())}
+			c.done <- response{traceCtx: ctx, started: started, msg: m, answer: worker.handle(streamCtx, j.Line, time.Now()), draft: draft}
 		}()
 		return nil
 	}
@@ -284,6 +296,9 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 }
 func (b *bot) finish(r response) error {
 	b.cloud.busy = false
+	if r.draft != nil {
+		r.draft.stop()
+	}
 	for i, j := range b.Jobs {
 		if j.ID != string(r.msg.Body) {
 			continue

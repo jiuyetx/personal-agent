@@ -119,12 +119,16 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 		if fast := strings.TrimSpace(os.Getenv("PA_FAST_MODEL")); fast != "" && fast != model && observe.Fast(input.Reason()) && r.Header.Get("X-PA-Primary") != "1" {
 			model, tier = fast, "fast"
 		}
+		// Only the visible answer stage may stream; planning, tool-call and
+		// structured stages always take the one-shot path upstream.
+		stream := input.Stream && input.Stage == "" && !input.PlanSearch && !input.PlanMemory
 		w.Header().Set("X-PA-Tier", tier)
 		oldHistory := input.History
 		input.History = nil
+		input.Stream = false
 		question, _ := json.Marshal(input)
 		messages = append(messages, message{"user", string(question)})
-		params := map[string]any{"model": model, "messages": messages, "stream": false, "think": false, "options": map[string]int{"num_ctx": 16384, "num_predict": 1600, "temperature": 0}}
+		params := map[string]any{"model": model, "messages": messages, "stream": stream, "think": false, "options": map[string]int{"num_ctx": 16384, "num_predict": 1600, "temperature": 0}}
 		tool := "search_notes"
 		target := "精选笔记"
 		if input.PlanMemory {
@@ -180,6 +184,27 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 		if resp.StatusCode == 404 {
 			w.WriteHeader(424)
 			return
+		}
+		if stream && resp.StatusCode == 200 {
+			// Relay Ollama NDJSON verbatim: the caller re-assembles the answer
+			// and reads usage from the terminal frame, so no result headers.
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			body := io.LimitReader(resp.Body, 4<<20)
+			buf := make([]byte, 16<<10)
+			for {
+				n, er := body.Read(buf)
+				if n > 0 {
+					if _, we := w.Write(buf[:n]); we != nil {
+						return
+					}
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+				}
+				if er != nil {
+					return
+				}
+			}
 		}
 		var answer struct {
 			Prompt     int    `json:"prompt_eval_count"`

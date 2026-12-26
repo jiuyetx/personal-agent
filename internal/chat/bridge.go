@@ -3,6 +3,7 @@ package chat
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -94,6 +95,11 @@ func (b Bridge) request(ctx context.Context, r Request, raw []byte, primary bool
 		settle(0)
 		return "", Offline
 	}
+	// A gateway that predates streaming ignores the flag and answers with a
+	// plain body; only an NDJSON content type takes the delta path.
+	if r.Stream && strings.HasPrefix(resp.Header.Get("Content-Type"), "application/x-ndjson") {
+		return streamAnswer(ctx, resp.Body, settle, input)
+	}
 	data, e := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 	actual := input + budget.Estimate(len(data))
 	if in, out := parse("X-PA-Input"), parse("X-PA-Output"); in > 0 && out > 0 {
@@ -104,4 +110,62 @@ func (b Bridge) request(ctx context.Context, r Request, raw []byte, primary bool
 		return "", Offline
 	}
 	return string(data), nil
+}
+
+// streamChunk mirrors the Ollama NDJSON frame the bridge relays: assistant
+// content deltas plus a terminal frame carrying evaluation counters.
+type streamChunk struct {
+	Prompt     int    `json:"prompt_eval_count"`
+	Completion int    `json:"eval_count"`
+	Done       bool   `json:"done"`
+	Error      string `json:"error"`
+	Message    struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	} `json:"message"`
+}
+
+// streamAnswer consumes a relayed NDJSON reply, reports each fragment to the
+// context's delta sink and settles the budget with the final counters.
+func streamAnswer(ctx context.Context, body io.Reader, settle func(int), input int) (string, error) {
+	emit := deltaSink(ctx)
+	dec := json.NewDecoder(io.LimitReader(body, 4<<20))
+	var answer strings.Builder
+	var prompt, completion int
+	for {
+		var part streamChunk
+		if dec.Decode(&part) != nil || part.Error != "" || part.Message.Role != "assistant" {
+			// An interrupted stream still consumed tokens; settle the partial
+			// estimate instead of releasing the reservation for free.
+			settle(input + budget.Estimate(answer.Len()))
+			return "", Offline
+		}
+		if text := part.Message.Content; text != "" {
+			if answer.Len()+len(text) > 128<<10 {
+				settle(input + budget.Estimate(answer.Len()))
+				return "", Offline
+			}
+			observe.Delta(ctx, len(text))
+			if emit != nil {
+				emit(text)
+			}
+			answer.WriteString(text)
+		}
+		if part.Done {
+			prompt, completion = part.Prompt, part.Completion
+			break
+		}
+	}
+	text := answer.String()
+	if strings.TrimSpace(text) == "" {
+		settle(0)
+		return "", Offline
+	}
+	if prompt > 0 && completion > 0 {
+		observe.Usage(ctx, prompt, completion)
+		settle(prompt + completion)
+	} else {
+		settle(input + budget.Estimate(len(text)))
+	}
+	return text, nil
 }

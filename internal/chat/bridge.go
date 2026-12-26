@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"personal-agent/internal/budget"
 )
 
 var Offline = errors.New("Mac 或本地模型暂不可用，请稍后重试。提醒和 /search 仍可用")
@@ -19,6 +21,8 @@ var NotReady = errors.New("本地模型还未就绪，请等下载完成后重�
 
 type Bridge struct {
 	URL, Key string
+	// Budget shares the distributed token budget; nil leaves calls unlimited.
+	Budget *budget.Limiter `json:"-"`
 	// ObserveQueue receives gateway admission time only when reported.
 	// A missing header must not be treated as zero waiting time.
 	ObserveQueue func(time.Duration) `json:"-"`
@@ -30,19 +34,34 @@ func PrivateClient() *http.Client {
 
 var private = PrivateClient()
 
+func headerTokens(h http.Header, name string) int {
+	n, e := strconv.Atoi(h.Get(name))
+	if e != nil || n <= 0 || n > 10000000 {
+		return 0
+	}
+	return n
+}
+
 func (b Bridge) Complete(ctx context.Context, r Request) (string, error) {
 	raw, e := json.Marshal(r)
 	if e != nil {
 		return "", e
 	}
+	input := budget.Estimate(len(raw))
+	settle, ok := b.Budget.Acquire(ctx, input)
+	if !ok {
+		return "", budget.ErrBudget
+	}
 	req, e := http.NewRequestWithContext(ctx, "POST", b.URL+"/chat", bytes.NewReader(raw))
 	if e != nil {
+		settle(0)
 		return "", Offline
 	}
 	req.Header.Set("Authorization", "Bearer "+b.Key)
 	req.Header.Set("Content-Type", "application/json")
 	resp, e := private.Do(req)
 	if e != nil {
+		settle(0)
 		return "", Offline
 	}
 	defer resp.Body.Close()
@@ -52,18 +71,27 @@ func (b Bridge) Complete(ctx context.Context, r Request) (string, error) {
 		}
 	}
 	if resp.StatusCode == 422 && (r.PlanSearch || r.PlanMemory) {
+		settle(0)
 		return "", nil
 	}
 	if resp.StatusCode == 429 {
+		settle(0)
 		return "", Busy
 	}
 	if resp.StatusCode == 424 {
+		settle(0)
 		return "", NotReady
 	}
 	if resp.StatusCode != 200 {
+		settle(0)
 		return "", Offline
 	}
 	data, e := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	actual := input + budget.Estimate(len(data))
+	if in, out := headerTokens(resp.Header, "X-PA-Input"), headerTokens(resp.Header, "X-PA-Output"); in > 0 && out > 0 {
+		actual = in + out
+	}
+	settle(actual)
 	if e != nil || strings.TrimSpace(string(data)) == "" {
 		return "", Offline
 	}

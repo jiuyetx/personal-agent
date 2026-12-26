@@ -172,7 +172,9 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 			return
 		}
 		var answer struct {
-			Message struct {
+			PromptEvalCount int `json:"prompt_eval_count"`
+			EvalCount       int `json:"eval_count"`
+			Message         struct {
 				Content string
 				Calls   []struct {
 					Function struct {
@@ -202,6 +204,10 @@ func gatewayWithAdmission(c config, local, vault string, queue *admission) http.
 		if answer.Message.Content == "" {
 			w.WriteHeader(502)
 			return
+		}
+		if answer.PromptEvalCount > 0 && answer.EvalCount > 0 {
+			w.Header().Set("X-PA-Input", strconv.Itoa(answer.PromptEvalCount))
+			w.Header().Set("X-PA-Output", strconv.Itoa(answer.EvalCount))
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, answer.Message.Content)

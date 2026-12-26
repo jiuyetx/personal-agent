@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"personal-agent/internal/budget"
 )
 
 type Config struct {
@@ -28,6 +30,7 @@ type server struct {
 	auth       *auth
 	store      storage
 	model      ollama
+	limiter    *budget.Limiter
 	journal    *journal
 	mu         sync.Mutex
 	active     map[int64]bool
@@ -59,7 +62,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	s := &server{
 		operatorID: c.OperatorID,
 		auth:       &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
-		store:      db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL},
+		store:      db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool),
 	}
 	return s.routes(), db.db.Close, nil
@@ -121,7 +124,7 @@ func status(err error) int {
 		return 404
 	case errors.Is(err, errConflict):
 		return 409
-	case errors.Is(err, errBusy):
+	case errors.Is(err, errBusy), errors.Is(err, budget.ErrBudget):
 		return 429
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return 504
@@ -290,6 +293,7 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	}
 
 	var emit func(string) error
+	streamed := 0
 	if wantsStream(r.Header.Get("Accept")) {
 		if err := stream.start(t.ID, q.ID); err != nil {
 			return nil, err
@@ -299,10 +303,32 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		defer stop()
 		emit = stream.delta
 	}
+	if emit != nil {
+		inner := emit
+		emit = func(delta string) error {
+			streamed += len(delta)
+			return inner(delta)
+		}
+	}
 	var answer string
 	if err := t.step("ollama.chat", func() error {
+		input := budget.Estimate(len(q.Message))
+		for _, turn := range history {
+			input += budget.Estimate(len(turn.Question) + len(turn.Answer))
+		}
+		settle, ok := s.limiter.Acquire(ctx, input)
+		if !ok {
+			return budget.ErrBudget
+		}
+		var used int
 		var err error
-		answer, err = s.model.complete(ctx, history, q.Message, emit)
+		answer, used, err = s.model.complete(ctx, history, q.Message, emit)
+		if used <= 0 {
+			// Keep the estimate for interrupted streams: emitted tokens were
+			// still consumed even though no completion counters arrived.
+			used = input + budget.Estimate(max(len(answer), streamed))
+		}
+		settle(used)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

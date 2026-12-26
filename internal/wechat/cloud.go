@@ -327,3 +327,34 @@ func (b *bot) finish(r response) error {
 	}
 	return r.msg.Ack(false)
 }
+
+// cloudRoutes enqueues cloud-eligible lines as RabbitMQ jobs and guards
+// /reset while jobs are in flight. It only matches in cloud mode; the cache
+// write-back defer is armed by routeMessage before these handlers run.
+func cloudRoutes() []routeHandler {
+	return []routeHandler{
+		func(r *routeRequest) (bool, error) {
+			b := r.b
+			if b.cloud == nil {
+				return false, nil
+			}
+			line := r.line
+			if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") || strings.HasPrefix(line, "/plan ") || isQuizExplain(line) || isCoach(line) {
+				b.Jobs = append(b.Jobs, job{Trace: enqueueTrace(r.ctx), ID: r.id, Line: line, Project: b.Project, Token: r.in.Token, Created: r.now, CoachEpoch: b.CoachSettings[b.Project].Epoch})
+				if e := b.save(); e != nil {
+					return true, e
+				}
+				return true, b.cloud.publish(r.ctx, r.id)
+			}
+			return false, nil
+		},
+		func(r *routeRequest) (bool, error) {
+			b := r.b
+			if b.cloud == nil || r.cmd != "/reset" || len(b.Jobs) == 0 {
+				return false, nil
+			}
+			b.queue("对话处理中，稍后再重置", r.in.Token)
+			return true, b.save()
+		},
+	}
+}

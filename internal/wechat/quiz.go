@@ -73,3 +73,19 @@ func (b *bot) quizCommand(ctx context.Context, id, key, line, token string, now 
 	}
 	return b.restoreDatabaseState(raw)
 }
+
+// quizRoutes registers the quiz command family. /quiz explain is carved out
+// here so it falls through to the post-seen explain handler.
+func quizRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		switch r.cmd {
+		case "/quiz", "/answer", "/retest":
+		default:
+			return false, nil
+		}
+		if isQuizExplain(r.line) {
+			return false, nil
+		}
+		return true, r.b.quizCommand(r.ctx, r.id, r.key, r.line, r.in.Token, r.now)
+	}}
+}

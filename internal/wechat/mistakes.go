@@ -141,3 +141,14 @@ func mistakePreview(m postgres.MistakeRecord, draft bool) string {
 	}
 	return out.String()
 }
+
+// mistakeRoutes registers /mistake on the rewritten line, before the seen
+// mark; screenshot recognition state is committed inside mistakeCommand.
+func mistakeRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if r.cmd != "/mistake" {
+			return false, nil
+		}
+		return true, r.b.mistakeCommand(r.ctx, r.id, r.key, r.line, r.in.Token, r.now)
+	}}
+}

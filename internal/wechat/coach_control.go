@@ -139,3 +139,19 @@ func (b *bot) latestCoachTrace() string {
 	}
 	return out.String()
 }
+
+// coachControlRoutes answers two-field /coach control commands (on, off,
+// stats, trace, ...) after the seen mark.
+func coachControlRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if r.cmd != "/coach" || len(r.fields) != 2 {
+			return false, nil
+		}
+		reply, handled := r.b.coachControl(r.fields[1])
+		if !handled {
+			return false, nil
+		}
+		r.b.queueGuarded(reply, r.in.Token, &reviewCitationGuard{Project: r.b.Project})
+		return true, r.b.save()
+	}}
+}

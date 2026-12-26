@@ -205,3 +205,30 @@ func (b *bot) learn(ctx context.Context, id, key, line, token string, now time.T
 	b.queueReview(result.Text, token, &reviewCitationGuard{Project: scope.Project, Sources: result.Sources}, now)
 	return b.save()
 }
+
+// learningRoutes registers the learning decision commands. They only route
+// when a PostgreSQL repository is attached; otherwise the line falls through
+// to the generic handler.
+func learningRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		switch r.cmd {
+		case "/approve", "/done", "/undo", "/carry":
+		default:
+			return false, nil
+		}
+		if r.b.db == nil {
+			return false, nil
+		}
+		return true, r.b.applyLearning(r.ctx, r.id, r.key, r.line, r.in.Token, r.now, messageSourceTime(r.in.CreatedMS, r.now))
+	}}
+}
+
+// learnRoutes registers /learn lookups on the rewritten line.
+func learnRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if r.cmd != "/learn" {
+			return false, nil
+		}
+		return true, r.b.learn(r.ctx, r.id, r.key, r.line, r.in.Token, r.now)
+	}}
+}

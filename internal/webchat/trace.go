@@ -31,7 +31,9 @@ func randomID() string {
 var validID = regexp.MustCompile("^[a-f0-9]{32}$")
 
 // Only fixed stage names and computed metadata cross this boundary. Never
-// accept an error string, request, header, owner or conversation as an attribute.
+// accept an error string, request, header or conversation as an attribute.
+// Owner is recorded once at admission so the operator trace view can attribute
+// cost and latency per account; it never appears in span attributes.
 type span struct {
 	Stage    string `json:"stage"`
 	Offset   int64  `json:"offset_us"`
@@ -45,6 +47,7 @@ type trace struct {
 	Action     string             `json:"task_action,omitempty"`
 	TaskStatus string             `json:"task_status,omitempty"`
 	Calls      []observe.Call     `json:"model_calls,omitempty"`
+	Owner      int64              `json:"owner,omitempty"`
 	ID         string             `json:"trace_id"`
 	Start      time.Time          `json:"start"`
 	Status     int                `json:"status"` // 0 is a durable admission record without a result yet.

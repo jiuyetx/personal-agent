@@ -68,6 +68,7 @@
 .tr-list button[aria-current=true] { background: #eaf4ef; box-shadow: inset 3px 0 var(--tr-green); }
 .tr-list button .tr-pair + .tr-pair { color: var(--tr-muted); font-size: 11px; white-space: nowrap; }
 .tr-list b { font-weight: 600; font-size: 13px; }
+.tr-owner { color: var(--tr-muted); font-size: 11px; }
 .tr-status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; }
 .tr-ok { color: var(--tr-green); }
 .tr-failed { color: #b13c2d; }

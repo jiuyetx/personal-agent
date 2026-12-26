@@ -1,7 +1,7 @@
 // The route runs on the proxied tunnel hostname. Same-host fetch goes to its
 // origin. Never forward OAuth codes, cookies or prompts to the assets binding.
 const pages = new Set(['/', '/chat', '/chat/', '/trace', '/trace/'])
-const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|session|traces|conversations(?:\/[0-9a-f]{32})?))$/
+const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|session|traces(?:\/owners)?|conversations(?:\/(?:search|[0-9a-f]{32}))?|memories(?:\/[0-9a-f]{32})?|tasks(?:\/[0-9a-f]{32})?|grants))$/
 const staticFiles = /^\/(?:lake\.svg|mark\.svg|assets\/[\w.-]+\.(?:js|css|svg|woff2))$/
 
 function reject(status) {

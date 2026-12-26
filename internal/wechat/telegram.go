@@ -140,8 +140,9 @@ func (t *tgRuntime) getUpdates(ctx context.Context, offset int64) ([]tgUpdate, e
 	return out, json.Unmarshal(raw, &out)
 }
 
-// send paces deliveries near Telegram's one-message-per-second guidance and
-// honors retry_after on 429.
+// send reserves the next one-message-per-second slot without blocking the
+// event loop: when the slot is not free yet it returns tgRateLimit, which the
+// delivery loop already knows how to defer.
 func (t *tgRuntime) send(ctx context.Context, chatID, text string) error {
 	if chatID == "" {
 		return errors.New("Telegram 尚未绑定聊天")
@@ -153,11 +154,7 @@ func (t *tgRuntime) send(ctx context.Context, chatID, text string) error {
 		return ctx.Err()
 	}
 	if wait := time.Until(t.next); wait > 0 {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
-		}
+		return &tgRateLimit{After: wait}
 	}
 	t.next = time.Now().Add(1100 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -274,10 +271,9 @@ func (b *bot) handleTGUpdate(ctx context.Context, u tgUpdate) error {
 	if b.TG.ChatID == "" {
 		if msg.Chat.Type == "private" && text == "/start" {
 			b.TG.ChatID = chatID
-			if e := b.save(); e != nil {
-				return e
-			}
-			return b.tg.send(ctx, chatID, "已绑定 Telegram 个人助手。发送 /help 查看命令。")
+			// Queue the greeting so pacing and retries share the outbox path.
+			b.queue("已绑定 Telegram 个人助手。发送 /help 查看命令。", "")
+			return b.save()
 		}
 		return nil
 	}

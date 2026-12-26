@@ -58,7 +58,7 @@ func TestTGBindingAndOwnerFilter(t *testing.T) {
 	if e := b.handleTGUpdate(ctx, tgTestUpdate(5, "private", "42", "/reminders")); e != nil {
 		t.Fatal(e)
 	}
-	if len(b.Pending) != 1 || b.TG.Offset != 0 {
+	if len(b.Pending) != 2 || b.TG.Offset != 0 {
 		t.Fatal(b.Pending, b.TG)
 	}
 	// The watermark advances per batch in serveTG; emulate it, then verify
@@ -106,6 +106,7 @@ func TestTGSendAndRetry(t *testing.T) {
 	if e := b.flush(t.Context(), now); e != nil || len(b.Pending) != 1 {
 		t.Fatal(e, b.Pending)
 	}
+	b.tg.next = time.Time{} // pace slots use the real clock; the test jumps ahead
 	if e := b.flush(t.Context(), now.Add(time.Minute)); e != nil || len(b.Pending) != 0 {
 		t.Fatal(e, b.Pending)
 	}
@@ -189,9 +190,9 @@ func TestTGServe(t *testing.T) {
 	deadline := time.Now().Add(8 * time.Second)
 	for {
 		mu.Lock()
-		n := len(sent)
+		ready := len(sent) >= 2 && len(pollOffsets) >= 2
 		mu.Unlock()
-		if n >= 2 || time.Now().After(deadline) {
+		if ready || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -206,7 +207,7 @@ func TestTGServe(t *testing.T) {
 		t.Fatal(sent)
 	}
 	if len(pollOffsets) < 2 || pollOffsets[1] != 4 {
-		t.Fatal("offset not persisted", pollOffsets)
+		t.Fatal("unexpected poll offsets", pollOffsets)
 	}
 	data, e := os.ReadFile(b.file)
 	if e != nil {

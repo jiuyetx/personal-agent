@@ -27,14 +27,17 @@ type Evidence struct {
 }
 
 type Request struct {
-	Summary    string     `json:"summary,omitempty"`
-	Stage      string     `json:"stage,omitempty"`
-	PlanMemory bool       `json:"plan_memory,omitempty"`
-	PlanSearch bool       `json:"plan_search,omitempty"`
-	Memories   []string   `json:"memories,omitempty"`
-	History    []Turn     `json:"history,omitempty"`
-	Question   string     `json:"question"`
-	Sources    []Evidence `json:"sources,omitempty"`
+	Summary    string `json:"summary,omitempty"`
+	Stage      string `json:"stage,omitempty"`
+	PlanMemory bool   `json:"plan_memory,omitempty"`
+	PlanSearch bool   `json:"plan_search,omitempty"`
+	// Stream asks a capable upstream for incremental answer fragments. The
+	// caller opts in through WithDelta; adapters fall back to one-shot replies.
+	Stream   bool       `json:"stream,omitempty"`
+	Memories []string   `json:"memories,omitempty"`
+	History  []Turn     `json:"history,omitempty"`
+	Question string     `json:"question"`
+	Sources  []Evidence `json:"sources,omitempty"`
 }
 
 // Model is declared by its consumer. A fake and the Codex adapter both satisfy it.

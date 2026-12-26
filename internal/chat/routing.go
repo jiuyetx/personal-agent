@@ -33,6 +33,11 @@ func (Codex) Complete(ctx context.Context, r Request) (string, error) {
 }
 
 func (b Bridge) Complete(ctx context.Context, r Request) (string, error) {
+	// Only the visible answer stage streams; planning and structured stages
+	// keep the one-shot path even when a delta sink is attached.
+	if r.Stage == "" && !r.PlanSearch && !r.PlanMemory && deltaSink(ctx) != nil {
+		r.Stream = true
+	}
 	raw, e := json.Marshal(r)
 	if e != nil {
 		return "", e

@@ -54,3 +54,5 @@ export TELEGRAM_BOT_TOKEN=...   # 或 <配置目录>/telegram.token
 ~~~
 
 BotFather 建 bot 后启动服务，私聊发 `/start` 完成绑定（也可用 `TELEGRAM_CHAT_ID` 预绑定）。群聊、非绑定者消息一律丢弃。token 不进状态文件；绑定的 chat id 和更新偏移存入 `telegram.json`（持久模式下随会话存 PostgreSQL，session id 为 `telegram-<bot 哈希>`）。发送按约一条/秒限速，429 按 `retry_after` 重试。Oracle 部署用 `deploy/personal-agent-telegram.service`。
+
+云端模式下，模型答案支持流式预览：dispatch 给 worker 的 context 挂上 delta sink（`chat.WithDelta`），`Bridge` 仅在最终答复阶段请求 `stream`；`ollama-bridge` 把 Ollama 的 NDJSON 增量原样转发，`tgDraft` 按约 0.6 秒一次调用 `sendMessageDraft` 更新同一 `draft_id` 的临时草稿（上限 4096 字）。草稿是 30 秒预览、不落盘；任务结束时 `finish` 做最后一次刷新，正式回复仍走 Pending 队列的 `sendMessage`。规划、工具调用和结构化阶段不流式；旧版网关忽略 `stream` 字段时自动退回整段回复。草稿仅支持私聊，与绑定限制一致。

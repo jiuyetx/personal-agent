@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -161,6 +162,128 @@ func (t *tgRuntime) send(ctx context.Context, chatID, text string) error {
 	defer cancel()
 	_, e := t.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text, "disable_web_page_preview": true})
 	return e
+}
+
+// draft pushes one ephemeral preview frame. The draft is never persisted;
+// the regular outbox still delivers the final sendMessage.
+func (t *tgRuntime) draft(ctx context.Context, chatID, id int64, text string) error {
+	_, e := t.call(ctx, "sendMessageDraft", map[string]any{"chat_id": chatID, "draft_id": id, "text": text})
+	return e
+}
+
+// tgDraft mirrors streamed answer fragments into Telegram's draft preview.
+// Model deltas arrive on the worker goroutine through push; a single flusher
+// paces sendMessageDraft calls to roughly two per second. Nothing is sent
+// until the first delta, so commands without model output never flash a
+// placeholder. stop performs a last flush before the final message persists.
+type tgDraft struct {
+	rt     *tgRuntime
+	chatID int64
+	id     int64
+	every  time.Duration
+	ctx    context.Context
+
+	mu   sync.Mutex
+	buf  strings.Builder
+	sent string
+	dead bool
+
+	startOnce sync.Once
+	stopOnce  sync.Once
+	begin     chan struct{}
+	halt      chan struct{}
+	done      chan struct{}
+}
+
+func newTGDraft(ctx context.Context, rt *tgRuntime, chatID int64) *tgDraft {
+	d := &tgDraft{rt: rt, chatID: chatID, id: time.Now().UnixMicro(), every: 600 * time.Millisecond, ctx: ctx, begin: make(chan struct{}), halt: make(chan struct{}), done: make(chan struct{})}
+	go d.run()
+	return d
+}
+
+func (d *tgDraft) push(s string) {
+	d.mu.Lock()
+	d.buf.WriteString(s)
+	d.mu.Unlock()
+	d.startOnce.Do(func() { close(d.begin) })
+}
+
+func (d *tgDraft) run() {
+	defer close(d.done)
+	select {
+	case <-d.begin:
+	case <-d.halt:
+		return
+	}
+	select {
+	case <-d.halt:
+		return
+	default:
+	}
+	every := d.every
+	if every <= 0 {
+		every = 600 * time.Millisecond
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		if !d.flush() {
+			return
+		}
+		select {
+		case <-d.halt:
+			d.flush()
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// flush reports false when the draft channel is gone for good: an auth or
+// unknown-method answer means this Bot API cannot serve drafts at all, so
+// retrying every tick would only spam the log for the rest of the reply.
+func (d *tgDraft) flush() bool {
+	d.mu.Lock()
+	if d.dead {
+		d.mu.Unlock()
+		return false
+	}
+	raw := d.buf.String()
+	d.mu.Unlock()
+	// sendMessageDraft accepts at most 4096 characters per frame.
+	r := []rune(raw)
+	if len(r) > 4096 {
+		r = r[:4096]
+	}
+	text := string(r)
+	d.mu.Lock()
+	unchanged := text == d.sent
+	d.mu.Unlock()
+	if unchanged {
+		return true
+	}
+	cctx, cancel := context.WithTimeout(d.ctx, 10*time.Second)
+	err := d.rt.draft(cctx, d.chatID, d.id, text)
+	cancel()
+	if err != nil {
+		if errors.Is(err, errTGAuth) {
+			d.mu.Lock()
+			d.dead = true
+			d.mu.Unlock()
+			return false
+		}
+		fmt.Fprintln(os.Stderr, "Telegram 草稿更新失败", err)
+		return true
+	}
+	d.mu.Lock()
+	d.sent = text
+	d.mu.Unlock()
+	return true
+}
+
+func (d *tgDraft) stop() {
+	d.stopOnce.Do(func() { close(d.halt) })
+	<-d.done
 }
 
 func tgToken(dir string) (string, error) {

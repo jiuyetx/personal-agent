@@ -54,7 +54,7 @@ func run() error {
 	project := flag.String("project", "", "会话、记忆及检索项目代号")
 	limit := flag.Int("limit", 5, "检索条数 1–20")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "personal-agent [选项] [chat | trace [cli|wechat|google] [stats|ID] | google help | vectors | wechat login | wechat serve | sync | learn week [日期] | screenshot 图片 | search 关键词 | read ID | ask '关键词 | 问题']")
+		fmt.Fprintln(os.Stderr, "personal-agent [选项] [chat | trace [cli|wechat|google] [stats|ID] | google help | vectors | wechat login | wechat serve | telegram serve | sync | learn week [日期] | screenshot 图片 | search 关键词 | read ID | ask '关键词 | 问题']")
 		flag.PrintDefaults()
 	}
 	session := flag.String("session", "default", "会话名称，重启时使用相同名称")
@@ -122,10 +122,13 @@ func run() error {
 	}
 	app := cli.App{Index: knowledge.Index{File: path}, Session: chat.Session{Model: chat.Codex{}}, Out: os.Stdout, Project: *project, Limit: *limit}
 	switch flag.Arg(0) {
-	case "", "chat", "sync", "wechat", "vectors":
-		if flag.Arg(0) == "wechat" {
-			if flag.NArg() != 2 || (*temporary) || (flag.Arg(1) != "login" && flag.Arg(1) != "serve") {
-				return fmt.Errorf("用法 personal-agent wechat login 或 wechat serve，需持久模式")
+	case "", "chat", "sync", "wechat", "telegram", "vectors":
+		if flag.Arg(0) == "wechat" || flag.Arg(0) == "telegram" {
+			valid := flag.NArg() == 2 && !*temporary &&
+				(flag.Arg(0) == "wechat" && (flag.Arg(1) == "login" || flag.Arg(1) == "serve") ||
+					flag.Arg(0) == "telegram" && flag.Arg(1) == "serve")
+			if !valid {
+				return fmt.Errorf("用法 personal-agent wechat login|serve 或 telegram serve，需持久模式")
 			}
 			dir, e := configDir()
 			if e != nil {
@@ -141,7 +144,7 @@ func run() error {
 		if (flag.Arg(0) == "sync" || flag.Arg(0) == "vectors") && *temporary {
 			return fmt.Errorf("临时模式不支持同步")
 		}
-		if flag.Arg(0) != "wechat" && flag.NArg() > 1 {
+		if flag.Arg(0) != "wechat" && flag.Arg(0) != "telegram" && flag.NArg() > 1 {
 			return fmt.Errorf("请在交互提示符后输入问题")
 		}
 		if !*temporary {
@@ -185,6 +188,9 @@ func run() error {
 			app.Session.Memory = svc
 			if flag.Arg(0) == "wechat" {
 				return wechat.Run(ctx, dir, &app)
+			}
+			if flag.Arg(0) == "telegram" {
+				return wechat.RunTelegram(ctx, dir, &app)
 			}
 			if flag.Arg(0) == "sync" {
 				return app.Execute(ctx, "/sync")

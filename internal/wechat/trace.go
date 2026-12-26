@@ -28,7 +28,7 @@ func enqueueTrace(ctx context.Context) *observe.Record {
 	return checkpoint(ctx)
 }
 
-func dequeue(ctx context.Context, v *observe.Record, created time.Time) context.Context {
+func dequeue(ctx context.Context, source string, v *observe.Record, created time.Time) context.Context {
 	if v != nil {
 		ctx = observe.Resume(ctx, *v)
 		created = v.Start.Add(time.Duration(v.Duration) * time.Microsecond)
@@ -36,7 +36,7 @@ func dequeue(ctx context.Context, v *observe.Record, created time.Time) context.
 	if created.IsZero() {
 		created = time.Now()
 	}
-	ctx = observe.Start(ctx, "wechat", "", created)
+	ctx = observe.Start(ctx, source, "", created)
 	observe.Step(ctx, "queue", created, nil, 0)
 	return ctx
 }
@@ -65,17 +65,17 @@ func (b *bot) attachTrace(first int, v *observe.Record) {
 	}
 }
 
-func (b *bot) traceCommand(ctx context.Context, m message, id, line string, now time.Time) error {
+func (b *bot) traceCommand(ctx context.Context, in incoming, id, line string, now time.Time) error {
 	if strings.Fields(line)[0] == "/trace" {
-		b.markSeen(id, m.Token)
-		b.queue(observe.Query(ctx, strings.TrimPrefix(line, "/trace")), m.Token)
+		b.markSeen(id, in.Token)
+		b.queue(observe.Query(ctx, strings.TrimPrefix(line, "/trace")), in.Token)
 		return b.save()
 	}
 	if !observe.Enabled(ctx) {
-		return b.routeMessage(ctx, m, id, line, now)
+		return b.routeMessage(ctx, in, id, line, now)
 	}
 	before := time.Now()
-	ctx = observe.Start(ctx, "wechat", "", before)
+	ctx = observe.Start(ctx, b.traceSource(), "", before)
 	// Some commands can also remove old pending messages.
 	old := make(map[string]bool, len(b.Pending))
 	for _, d := range b.Pending {
@@ -84,7 +84,7 @@ func (b *bot) traceCommand(ctx context.Context, m message, id, line string, now 
 	jobs, google := len(b.Jobs), len(b.GoogleJobs)
 	b.inboundTrace = ctx
 	defer func() { b.inboundTrace = nil }()
-	err := b.routeMessage(ctx, m, id, line, now)
+	err := b.routeMessage(ctx, in, id, line, now)
 	if err == nil && (len(b.Jobs) > jobs || len(b.GoogleJobs) > google) {
 		return nil // the worker will continue this trace
 	}

@@ -14,6 +14,7 @@ import (
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/redis/go-redis/v9"
+	"personal-agent/internal/budget"
 	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
 	"personal-agent/internal/observe"
@@ -47,10 +48,14 @@ type cloud struct {
 	done   chan response
 	busy   bool
 	lease  string
+	queue  string
+	lock   string
 }
 
-const lockKey = "pa:wx:leader"
 const queueName = "pa_chat"
+const tgQueueName = "pa_tg_chat"
+const lockKey = "pa:wx:leader"
+const tgLockKey = "pa:tg:leader"
 
 func (c *cloud) close() {
 	if c.conn != nil {
@@ -59,7 +64,7 @@ func (c *cloud) close() {
 	if c.cache != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		c.cache.Eval(ctx, "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end", []string{lockKey}, c.lease)
+		c.cache.Eval(ctx, "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end", []string{c.lock}, c.lease)
 		c.cache.Close()
 	}
 }
@@ -76,7 +81,7 @@ func ConfigureEmbedding(dir string, db *postgres.Store) error {
 	db.Embed = semantic.Client{URL: cfg.URL, Key: strings.TrimSpace(string(key))}
 	return nil
 }
-func connect(ctx context.Context, dir string, app *cli.App, db *postgres.Store) (*cloud, error) {
+func connect(ctx context.Context, dir string, app *cli.App, db *postgres.Store, queue, lock string) (*cloud, error) {
 	var cfg cloudConfig
 	data, e := os.ReadFile(filepath.Join(dir, "cloud.json"))
 	if e != nil || json.Unmarshal(data, &cfg) != nil || cfg.Redis == "" || cfg.Rabbit == "" {
@@ -86,8 +91,7 @@ func connect(ctx context.Context, dir string, app *cli.App, db *postgres.Store) 
 	if e != nil || len(strings.TrimSpace(string(key))) < 40 {
 		return nil, errors.New("缺少本地模型网关密钥")
 	}
-	app.Session.Model = chat.Bridge{URL: cfg.URL, Key: strings.TrimSpace(string(key))}
-	c := &cloud{db: db, done: make(chan response, 1), lease: rand.Text()}
+	c := &cloud{db: db, done: make(chan response, 1), lease: rand.Text(), queue: queue, lock: lock}
 	ok := false
 	defer func() {
 		if !ok {
@@ -95,7 +99,8 @@ func connect(ctx context.Context, dir string, app *cli.App, db *postgres.Store) 
 		}
 	}()
 	c.cache = redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", Username: "personal_agent", Password: cfg.Redis, Protocol: 2, DisableIdentity: true, MaxRetries: -1})
-	got, e := c.cache.SetNX(ctx, lockKey, c.lease, 90*time.Second).Result()
+	app.Session.Model = chat.Bridge{URL: cfg.URL, Key: strings.TrimSpace(string(key)), Budget: budget.New(c.cache)}
+	got, e := c.cache.SetNX(ctx, lock, c.lease, 90*time.Second).Result()
 	if e != nil {
 		return nil, fmt.Errorf("Redis: %w", e)
 	}
@@ -110,7 +115,7 @@ func connect(ctx context.Context, dir string, app *cli.App, db *postgres.Store) 
 	if e != nil {
 		return nil, e
 	}
-	if _, e = c.ch.QueueDeclare(queueName, true, false, false, false, nil); e != nil {
+	if _, e = c.ch.QueueDeclare(c.queue, true, false, false, false, nil); e != nil {
 		return nil, e
 	}
 	if e = c.ch.Qos(1, 0, false); e != nil {
@@ -119,7 +124,7 @@ func connect(ctx context.Context, dir string, app *cli.App, db *postgres.Store) 
 	if e = c.ch.Confirm(false); e != nil {
 		return nil, e
 	}
-	c.stream, e = c.ch.Consume(queueName, "", false, false, false, false, nil)
+	c.stream, e = c.ch.Consume(c.queue, "", false, false, false, false, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -129,7 +134,7 @@ func connect(ctx context.Context, dir string, app *cli.App, db *postgres.Store) 
 func (c *cloud) publish(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	receipt, e := c.ch.PublishWithDeferredConfirmWithContext(ctx, "", queueName, true, false, amqp.Publishing{DeliveryMode: amqp.Persistent, Body: []byte(id)})
+	receipt, e := c.ch.PublishWithDeferredConfirmWithContext(ctx, "", c.queue, true, false, amqp.Publishing{DeliveryMode: amqp.Persistent, Body: []byte(id)})
 	if e != nil {
 		return e
 	}
@@ -142,7 +147,7 @@ func (c *cloud) publish(ctx context.Context, id string) error {
 func (c *cloud) health(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	n, e := c.cache.Eval(ctx, "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('expire',KEYS[1],90) end return 0", []string{lockKey}, c.lease).Int()
+	n, e := c.cache.Eval(ctx, "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('expire',KEYS[1],90) end return 0", []string{c.lock}, c.lease).Int()
 	if e != nil || n != 1 {
 		return errors.New("Redis 租约失效")
 	}
@@ -163,7 +168,11 @@ func notify(status string) {
 	}
 }
 func (b *bot) startCloud(ctx context.Context, dir string, db *postgres.Store, check bool) error {
-	c, e := connect(ctx, dir, b.app, db)
+	queue, lock := queueName, lockKey
+	if b.tg != nil {
+		queue, lock = tgQueueName, tgLockKey
+	}
+	c, e := connect(ctx, dir, b.app, db, queue, lock)
 	if e != nil {
 		return e
 	}
@@ -219,6 +228,9 @@ func (b *bot) startCloud(ctx context.Context, dir string, db *postgres.Store, ch
 		}
 	}()
 	defer func() { stop(); <-done }()
+	if b.tg != nil {
+		return b.serveTG(ctx)
+	}
 	return b.serve(ctx)
 }
 func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
@@ -227,7 +239,7 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 			continue
 		}
 		c := b.cloud
-		ctx = dequeue(ctx, j.Trace, j.Created)
+		ctx = dequeue(ctx, b.traceSource(), j.Trace, j.Created)
 		started := time.Now()
 		if isCoach(j.Line) && !b.coachEpochValid(j.Project, j.CoachEpoch) {
 			return b.finish(response{traceCtx: ctx, started: started, msg: m, answer: coachDisabled})

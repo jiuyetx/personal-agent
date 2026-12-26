@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"personal-agent/internal/budget"
 	"personal-agent/internal/observe"
 )
 
@@ -66,6 +67,11 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, q s
 			if !s.reserve(owner, reserved) {
 				return "", observe.ErrBudget
 			}
+			dbSettle, ok := s.limiter.Acquire(sub, budget.Estimate(size))
+			if !ok {
+				s.settle(owner, reserved, 0)
+				return "", budget.ErrBudget
+			}
 			answer, err := s.model.complete(sub, body, emit)
 			// When no completion counters arrived, retain the reservation on a
 			// partial stream. Never refund interrupted output as a free completion.
@@ -74,6 +80,11 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, q s
 				used = max(used, reserved)
 			}
 			s.settle(owner, reserved, used)
+			if err != nil && !emitted {
+				dbSettle(0)
+			} else {
+				dbSettle(used)
+			}
 			return answer, err
 		})
 	}

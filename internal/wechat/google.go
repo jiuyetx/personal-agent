@@ -113,7 +113,7 @@ func (b *bot) googleNext(ctx context.Context, now time.Time) {
 		w.retryAt = time.Time{}
 		j := b.GoogleJobs[0]
 		id = j.ID
-		ctx = dequeue(ctx, j.Trace, now)
+		ctx = dequeue(ctx, "wechat", j.Trace, now)
 		plain, e := w.service.Unseal("request/"+id, j.Data)
 		if e != nil || json.Unmarshal(plain, &req) != nil || req.Project != b.Project || !now.Before(req.Until) {
 			w.busy = true

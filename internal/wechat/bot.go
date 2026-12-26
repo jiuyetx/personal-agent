@@ -51,6 +51,7 @@ type delivery struct {
 	Next            time.Time
 }
 type state struct {
+	TG                     *tgIdentity             `json:",omitempty"`
 	Workflows              []workflow.Run          `json:",omitempty"`
 	GoogleJobs             []googleJob             `json:",omitempty"`
 	Actions                tools.Ledger            `json:",omitzero"`
@@ -88,6 +89,24 @@ type bot struct {
 	state
 	file string
 	app  *cli.App
+	tg   *tgRuntime
+}
+
+// pushReady reports whether proactive pushes (digest, dataops alerts) can
+// reach the owner. WeChat needs a stored context token; Telegram only needs
+// a bound chat.
+func (b *bot) pushReady() bool {
+	if b.tg != nil {
+		return b.TG != nil && b.TG.ChatID != ""
+	}
+	return b.Token != ""
+}
+
+func (b *bot) channelName() string {
+	if b.tg != nil {
+		return "Telegram"
+	}
+	return "微信"
 }
 
 func (b *bot) setProject(project string) {
@@ -217,6 +236,16 @@ func (b *bot) markSeen(id, token string) {
 	}
 }
 
+// inbound is the channel-neutral shape every transport normalizes into
+// before command routing. Token is the channel reply context (WeChat
+// context_token); channels without one leave it empty.
+type incoming struct {
+	ID        string
+	Text      string
+	Token     string
+	CreatedMS int64
+}
+
 func (b *bot) accept(ctx context.Context, m message) error {
 	return b.acceptAt(ctx, m, time.Now())
 }
@@ -229,13 +258,30 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 	if line == "" {
 		return nil
 	}
-	id := strings.Trim(string(m.ID), "\"")
-	if id == "" || id == "null" || id == "0" {
-		id = m.Client
+	in := incoming{ID: strings.Trim(string(m.ID), "\""), Text: line, Token: m.Token, CreatedMS: m.CreatedMS}
+	if in.ID == "" || in.ID == "null" || in.ID == "0" {
+		in.ID = m.Client
 	}
-	if id == "" {
+	return b.acceptInbound(ctx, in, now)
+}
+
+func messageKey(id string) string {
+	return fmt.Sprintf("pa:seen:%x", sha256.Sum256([]byte(id)))
+}
+
+func (b *bot) traceSource() string {
+	if b.tg != nil {
+		return "telegram"
+	}
+	return "wechat"
+}
+
+func (b *bot) acceptInbound(ctx context.Context, in incoming, now time.Time) error {
+	if in.Text == "" || in.ID == "" {
 		return nil
 	}
+	line := in.Text
+	id := in.ID
 	if slices.Contains(b.Seen, id) {
 		// Count an existing receipt without routing the command a second time.
 		if b.db != nil {
@@ -243,23 +289,19 @@ func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
 		}
 		return nil
 	}
-	return b.traceCommand(ctx, m, id, line, now)
+	return b.traceCommand(ctx, in, id, line, now)
 }
 
-func messageKey(id string) string {
-	return fmt.Sprintf("pa:seen:%x", sha256.Sum256([]byte(id)))
-}
-
-func (b *bot) routeMessage(ctx context.Context, m message, id, line string, now time.Time) error {
+func (b *bot) routeMessage(ctx context.Context, in incoming, id, line string, now time.Time) error {
 	key := messageKey(id)
 	if strings.Fields(line)[0] == "/task" {
-		return b.workflowMessage(ctx, id, key, line, m.Token, now)
+		return b.workflowMessage(ctx, id, key, line, in.Token, now)
 	}
 	if cmd, ok := google.Command(line); ok && (b.googleWorker.service != nil || strings.HasPrefix(line, "/")) {
-		return b.googleInput(ctx, id, cmd, m.Token, now)
+		return b.googleInput(ctx, id, cmd, in.Token, now)
 	}
 	if action, ok := actionLine(line, now); ok {
-		return b.applyTool(ctx, id, key, action, m.Token, now)
+		return b.applyTool(ctx, id, key, action, in.Token, now)
 	}
 	episodic, isEpisode := episode.Command(line)
 	if isEpisode {
@@ -271,59 +313,59 @@ func (b *bot) routeMessage(ctx context.Context, m message, id, line string, now 
 	cmd := fields[0]
 	switch cmd {
 	case "/mistake":
-		return b.mistakeCommand(ctx, id, key, line, m.Token, now)
+		return b.mistakeCommand(ctx, id, key, line, in.Token, now)
 	case "/quiz", "/answer", "/retest":
 		if !isQuizExplain(line) {
-			return b.quizCommand(ctx, id, key, line, m.Token, now)
+			return b.quizCommand(ctx, id, key, line, in.Token, now)
 		}
 	case "/approve", "/done", "/undo", "/carry":
 		if b.db != nil {
-			return b.applyLearning(ctx, id, key, line, m.Token, now, messageSourceTime(m.CreatedMS, now))
+			return b.applyLearning(ctx, id, key, line, in.Token, now, messageSourceTime(in.CreatedMS, now))
 		}
 	case "/coach":
 		if len(fields) >= 2 && fields[1] == "review" {
-			return b.quizCommand(ctx, id, key, line, m.Token, now)
+			return b.quizCommand(ctx, id, key, line, in.Token, now)
 		}
 		if b.db != nil && (isCoachChoice(line) || isCoachSkip(line)) {
-			return b.applyLearning(ctx, id, key, line, m.Token, now, messageSourceTime(m.CreatedMS, now))
+			return b.applyLearning(ctx, id, key, line, in.Token, now, messageSourceTime(in.CreatedMS, now))
 		}
 	}
 	if cmd == "/learn" {
-		return b.learn(ctx, id, key, line, m.Token, now)
+		return b.learn(ctx, id, key, line, in.Token, now)
 	}
 	if b.cloud != nil && b.cloud.cache.Get(ctx, key).Val() == "1" {
 		return nil
 	}
 
-	b.markSeen(id, m.Token)
+	b.markSeen(id, in.Token)
 	if isEpisode {
-		return b.recallEpisode(ctx, id, line, m.Token, now)
+		return b.recallEpisode(ctx, id, line, in.Token, now)
 	}
 	if cmd == "/coach" && len(fields) == 2 {
 		if reply, handled := b.coachControl(fields[1]); handled {
-			b.queueGuarded(reply, m.Token, &reviewCitationGuard{Project: b.Project})
+			b.queueGuarded(reply, in.Token, &reviewCitationGuard{Project: b.Project})
 			return b.save()
 		}
 	}
 	if cmd == "/trial" {
-		b.runTrial(ctx, line, m.Token, now)
+		b.runTrial(ctx, line, in.Token, now)
 		return b.save()
 	}
 	if cmd == "/dataops" {
-		b.queue(b.dataOpsCommand(ctx, line, now), m.Token)
+		b.queue(b.dataOpsCommand(ctx, line, now), in.Token)
 		return b.save()
 	}
 	if b.qualityEnabled && (cmd == "/brief" || cmd == "/review-day") && !b.evaluationReady(ctx, b.Project, now) {
-		b.queue(evaluationHeld, m.Token)
+		b.queue(evaluationHeld, in.Token)
 		return b.save()
 	}
 
 	if reply, handled := b.workflowCommand(line, now); handled {
-		b.queue(reply, m.Token)
+		b.queue(reply, in.Token)
 		return b.save()
 	}
 	if cmd == "/project" {
-		b.queue(b.handle(ctx, line, now), m.Token)
+		b.queue(b.handle(ctx, line, now), in.Token)
 		err := b.save()
 		if err == nil && b.cloud != nil {
 			b.cloud.cache.Set(ctx, key, "1", 24*time.Hour)
@@ -332,11 +374,11 @@ func (b *bot) routeMessage(ctx context.Context, m message, id, line string, now 
 	}
 	if isCoach(line) {
 		if _, _, ok := parseCoach(line); !ok {
-			b.queue(coachHelp, m.Token)
+			b.queue(coachHelp, in.Token)
 			return b.save()
 		}
 		if b.CoachSettings[b.Project].Disabled {
-			b.queueGuarded("教练已关闭，使用原推荐。\n"+b.recommend(now), m.Token, &reviewCitationGuard{Project: b.Project})
+			b.queueGuarded("教练已关闭，使用原推荐。\n"+b.recommend(now), in.Token, &reviewCitationGuard{Project: b.Project})
 			return b.save()
 		}
 		if b.cloud != nil {
@@ -347,57 +389,57 @@ func (b *bot) routeMessage(ctx context.Context, m message, id, line string, now 
 				}
 			}
 			if waiting >= 3 {
-				b.queue("学习教练已有 3 个请求，请等当前结果。", m.Token)
+				b.queue("学习教练已有 3 个请求，请等当前结果。", in.Token)
 				return b.save()
 			}
 		}
 	}
 	if goal, planning := planRequest(line); planning {
 		if _, _, ok := planTopic(goal); !ok || len([]rune(goal)) > 1200 {
-			b.queue("用法 /plan 目标，或 /plan #Go 学习目标（1–1200 字）", m.Token)
+			b.queue("用法 /plan 目标，或 /plan #Go 学习目标（1–1200 字）", in.Token)
 			return b.save()
 		}
 		if b.planCapacityReached(now) {
-			b.queue("请先处理已有草稿和待归档计划。", m.Token)
+			b.queue("请先处理已有草稿和待归档计划。", in.Token)
 			return b.save()
 		}
 		line = "/plan " + goal
 		if b.cloud == nil {
 			r, answer := b.generate(ctx, goal, now)
 			b.record(r, now)
-			b.queue(answer, m.Token)
+			b.queue(answer, in.Token)
 			return b.save()
 		}
 	}
 	if b.cloud != nil {
 		defer func() { b.cloud.cache.Set(ctx, key, "1", 24*time.Hour) }()
 		if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") || strings.HasPrefix(line, "/plan ") || isQuizExplain(line) || isCoach(line) {
-			b.Jobs = append(b.Jobs, job{Trace: enqueueTrace(ctx), ID: id, Line: line, Project: b.Project, Token: m.Token, Created: now, CoachEpoch: b.CoachSettings[b.Project].Epoch})
+			b.Jobs = append(b.Jobs, job{Trace: enqueueTrace(ctx), ID: id, Line: line, Project: b.Project, Token: in.Token, Created: now, CoachEpoch: b.CoachSettings[b.Project].Epoch})
 			if e := b.save(); e != nil {
 				return e
 			}
 			return b.cloud.publish(ctx, id)
 		}
 		if cmd == "/reset" && len(b.Jobs) > 0 {
-			b.queue("对话处理中，稍后再重置", m.Token)
+			b.queue("对话处理中，稍后再重置", in.Token)
 			return b.save()
 		}
 	}
 	if isCoach(line) {
 		reply, guard, proposal := b.coach(ctx, line, now)
-		b.queueCoach(reply, m.Token, guard, proposal, now)
+		b.queueCoach(reply, in.Token, guard, proposal, now)
 		return b.save()
 	}
 	if isQuizExplain(line) {
 		reply, guard := b.explainQuiz(ctx, line, now)
-		b.queueReview(reply, m.Token, guard, now)
+		b.queueReview(reply, in.Token, guard, now)
 		return b.save()
 	}
 	if e := b.save(); e != nil {
 		return e
 	}
 	answer := b.handle(ctx, line, time.Now())
-	b.queue(answer, m.Token)
+	b.queue(answer, in.Token)
 	return b.save()
 }
 
@@ -409,7 +451,7 @@ func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
 	case "/search", "/read", "/ask", "/agent", "/recall", "/project", "/history", "/reset", "/remember", "/memories", "/pending":
 	default:
 		if strings.HasPrefix(line, "/") {
-			return "微信端不支持该命令，请查看 /help"
+			return b.channelName() + "端不支持该命令，请查看 /help"
 		}
 	}
 	var out strings.Builder
@@ -441,14 +483,28 @@ func (b *bot) flush(ctx context.Context, now time.Time) error {
 		}
 		b.checkReview(d, now)
 		b.checkTrial(d, now)
-		msg := object{"from_user_id": "", "to_user_id": b.Account.Owner, "client_id": d.ID, "message_type": 2, "message_state": 2, "item_list": []object{{"type": 1, "text_item": object{"text": b.googleText(ctx, d, now)}}}}
-		if d.Token != "" {
-			msg["context_token"] = d.Token
-		}
+		var e error
 		started := time.Now()
-		_, e := b.Account.call(ctx, "sendmessage", object{"msg": msg})
-		b.traceDelivery(ctx, d, started, e, errors.Is(e, expired) || ctx.Err() != nil || (e != nil && d.Attempts < 4))
-		if errors.Is(e, expired) {
+		if b.tg != nil {
+			chatID := ""
+			if b.TG != nil {
+				chatID = b.TG.ChatID
+			}
+			e = b.tg.send(ctx, chatID, b.googleText(ctx, d, now))
+			if rl, ok := e.(*tgRateLimit); ok {
+				d.Next = now.Add(rl.After)
+				fmt.Fprintln(os.Stderr, "Telegram 限流，按 retry_after 重试")
+				return b.save()
+			}
+		} else {
+			msg := object{"from_user_id": "", "to_user_id": b.Account.Owner, "client_id": d.ID, "message_type": 2, "message_state": 2, "item_list": []object{{"type": 1, "text_item": object{"text": b.googleText(ctx, d, now)}}}}
+			if d.Token != "" {
+				msg["context_token"] = d.Token
+			}
+			_, e = b.Account.call(ctx, "sendmessage", object{"msg": msg})
+		}
+		b.traceDelivery(ctx, d, started, e, errors.Is(e, expired) || errors.Is(e, errTGAuth) || ctx.Err() != nil || (e != nil && d.Attempts < 4))
+		if errors.Is(e, expired) || errors.Is(e, errTGAuth) {
 			return e
 		}
 		if ctx.Err() != nil {
@@ -458,10 +514,10 @@ func (b *bot) flush(ctx context.Context, now time.Time) error {
 			d.Attempts++
 			if d.Attempts < 5 {
 				d.Next = now.Add(time.Second * (1 << d.Attempts))
-				fmt.Fprintln(os.Stderr, "微信发送失败，等待重试", e)
+				fmt.Fprintln(os.Stderr, "消息发送失败，等待重试", e)
 				return b.save()
 			}
-			fmt.Fprintln(os.Stderr, "微信发送失败，已达五次上限，放弃本段", e)
+			fmt.Fprintln(os.Stderr, "消息发送失败，已达五次上限，放弃本段", e)
 		}
 		b.recordCoachDelivery(d, now, e == nil)
 		b.recordTrialDelivery(d, e == nil)

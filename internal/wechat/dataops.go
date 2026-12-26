@@ -110,7 +110,7 @@ func (b *bot) scanDataOps(ctx context.Context, project string, at time.Time, not
 	}
 	check, _ := dataops.Advance(b.DataOps.Checks[project], a, scope)
 	b.DataOps.Checks[project] = check
-	if notify && b.Token != "" {
+	if notify && b.pushReady() {
 		var opened []string
 		for _, f := range a.Findings {
 			found := false

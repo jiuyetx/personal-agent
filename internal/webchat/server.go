@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"personal-agent/internal/budget"
 	"personal-agent/internal/observe"
 	"personal-agent/internal/policy"
 )
@@ -35,6 +36,7 @@ type server struct {
 	store      storage
 	model      ollama
 	journal    *journal
+	limiter    *budget.Limiter
 	mu         sync.Mutex
 	active     map[int64]bool
 }
@@ -69,7 +71,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	s := &server{
 		operatorID: c.OperatorID, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), dailyLimit: limit,
 		auth:  &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
-		store: db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL},
+		store: db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool),
 	}
 	return s.routes(), db.db.Close, nil
@@ -134,7 +136,7 @@ func status(err error) int {
 		return 404
 	case errors.Is(err, errConflict):
 		return 409
-	case errors.Is(err, errBusy), errors.Is(err, observe.ErrBudget):
+	case errors.Is(err, errBusy), errors.Is(err, observe.ErrBudget), errors.Is(err, budget.ErrBudget):
 		return 429
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return 504

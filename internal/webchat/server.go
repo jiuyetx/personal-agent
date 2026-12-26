@@ -13,8 +13,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"personal-agent/internal/budget"
+	"personal-agent/internal/chat"
 	"personal-agent/internal/observe"
 	"personal-agent/internal/policy"
 )
@@ -31,6 +33,9 @@ type server struct {
 	fast       string
 	dailyLimit int
 	meter      dailyUsage
+	// tools enables the agent tool loop on the primary model. Disabled with
+	// WEBCHAT_NO_TOOLS=1; tool rounds fall back to one-shot on protocol errors.
+	tools      bool
 	operatorID int64
 	auth       *auth
 	store      storage
@@ -70,6 +75,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	s := &server{
 		operatorID: c.OperatorID, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), dailyLimit: limit,
+		tools: os.Getenv("WEBCHAT_NO_TOOLS") == "",
 		auth:  &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
 		store: db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool),
@@ -96,8 +102,12 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/chat", s.chat)
 	mux.HandleFunc("POST /auth/logout", s.manage)
 	mux.HandleFunc("GET /v1/conversations", s.manage)
+	mux.HandleFunc("GET /v1/conversations/search", s.manage)
 	mux.HandleFunc("GET /v1/conversations/{id}", s.manage)
 	mux.HandleFunc("DELETE /v1/conversations/{id}", s.manage)
+	mux.HandleFunc("GET /v1/memories", s.memories)
+	mux.HandleFunc("POST /v1/memories", s.memories)
+	mux.HandleFunc("DELETE /v1/memories/{id}", s.memories)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		privateHeaders(w)
 		mux.ServeHTTP(w, r)
@@ -172,6 +182,13 @@ func (s *server) manage(w http.ResponseWriter, r *http.Request) {
 		cookie(w, sessionCookie, "", -time.Second)
 		w.WriteHeader(204)
 		return
+	case r.URL.Path == "/v1/conversations/search":
+		query := strings.TrimSpace(r.URL.Query().Get("q"))
+		if query == "" || len(query) > searchQueryLimit {
+			err = errInvalid
+		} else {
+			data, err = s.store.search(ctx, owner, query)
+		}
 	case id == "":
 		data, err = s.store.list(ctx, owner)
 	case !validID.MatchString(id):
@@ -291,21 +308,28 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		return nil, errDenied
 	}
 
-	var history []turn
-	revision := int64(1)
+	// Load history before any stream starts so a missing conversation still
+	// answers with the plain HTTP error contract.
+	var snap chat.Snapshot
 	if err := t.step("history", func() error {
 		if q.ID == "" {
 			q.ID = randomID()
 			return nil
 		}
-		var err error
-		history, err = s.store.history(ctx, owner, q.ID, 0)
-		if err == nil {
-			revision = history[len(history)-1].Revision + 1
+		history, err := s.store.history(ctx, owner, q.ID, 0)
+		if err != nil {
+			return err
 		}
-		return err
+		snap = snapshotOf(history)
+		return nil
 	}); err != nil {
 		return nil, err
+	}
+	revision := snap.Revision + 1
+
+	text, remember := rememberText(q.Message)
+	if remember && utf8.RuneCountInString(text) > memoryContentRunes {
+		return nil, errInvalid
 	}
 
 	var emit func(string) error
@@ -318,24 +342,34 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		defer stop()
 		emit = stream.delta
 	}
-	var answer string
-	if err := t.step("ollama.chat", func() error {
-		var err error
-		answer, err = s.infer(ctx, t, owner, history, q.Message, emit)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}); err != nil {
-		return nil, err
-	}
-	if err := t.step("commit", func() error {
-		if err := ctx.Err(); err != nil {
+	if remember {
+		if err := t.step("memory.remember", func() error {
+			_, err := s.store.addMemory(ctx, owner, text, q.ID)
 			return err
+		}); err != nil {
+			return nil, err
 		}
-		return s.store.appendTurn(ctx, owner, q.ID, turn{revision, q.Message, answer})
-	}); err != nil {
+		if emit != nil {
+			if err := emit(rememberAnswer); err != nil {
+				return nil, err
+			}
+		}
+		if err := t.step("commit", func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return s.store.appendTurn(ctx, owner, q.ID, turn{revision, q.Message, rememberAnswer})
+		}); err != nil {
+			return nil, err
+		}
+		return &chatResult{ID: q.ID, Revision: revision, Answer: rememberAnswer, TraceID: t.ID}, nil
+	}
+	// The shared chat.Service pipeline loads memories, calls the model
+	// (one-shot or the agent tool loop) and commits the turn. Its stages map
+	// back onto the same trace labels as before.
+	answer, committed, err := s.chatService(t, owner, q.ID, &snap, emit).Reply(ctx, q.Message, nil)
+	if err != nil {
 		return nil, err
 	}
-	return &chatResult{ID: q.ID, Revision: revision, Answer: answer, TraceID: t.ID}, nil
+	return &chatResult{ID: q.ID, Revision: committed, Answer: answer, TraceID: t.ID}, nil
 }

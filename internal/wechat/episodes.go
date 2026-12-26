@@ -158,3 +158,13 @@ func (b *bot) continueEpisode(ctx context.Context, line string) string {
 	}
 	return result
 }
+
+// episodeRoutes recalls rewritten episode commands after the seen mark.
+func episodeRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if !r.episode {
+			return false, nil
+		}
+		return true, r.b.recallEpisode(r.ctx, r.id, r.line, r.in.Token, r.now)
+	}}
+}

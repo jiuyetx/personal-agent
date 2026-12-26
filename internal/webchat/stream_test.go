@@ -40,6 +40,8 @@ func (s savedTurn) appendTurn(_ context.Context, _ int64, _ string, v turn) erro
 	return nil
 }
 
+func (s savedTurn) memories(context.Context, int64) ([]memoryEntry, error) { return nil, nil }
+
 func readEvent(t *testing.T, reader *bufio.Reader, want string) map[string]any {
 	t.Helper()
 	name, err := reader.ReadString('\n')

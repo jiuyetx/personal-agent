@@ -42,19 +42,11 @@ func TestIsolatedPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer adminDB.Close(ctx)
-	ddl, err := os.ReadFile("../../deploy/webchat/schema.sql")
-	if err != nil {
+	if err = ApplyMigrations(ctx, adminDB); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = adminDB.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
-	}
-	ddl, err = os.ReadFile("../../deploy/webchat/tasks.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = adminDB.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
+	if err = ApplyMigrations(ctx, adminDB); err != nil {
+		t.Fatal("migrations not idempotent", err)
 	}
 	key := make([]byte, 32)
 	rand.Read(key)
@@ -73,7 +65,7 @@ func TestIsolatedPostgres(t *testing.T) {
 	if res.Code != 401 || !validID.MatchString(res.Header().Get("X-Trace-Id")) {
 		t.Fatal("server wiring")
 	}
-	for _, table := range []string{"conversations", "turns", "grants", "tasks"} {
+	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories"} {
 		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat."+table+" DISABLE ROW LEVEL SECURITY"); err != nil {
 			t.Fatal(err)
 		}
@@ -153,6 +145,38 @@ func TestIsolatedPostgres(t *testing.T) {
 	}
 	if history, err := db.history(ctx, 1002, id, 0); err != nil || len(history) != 1 || history[0].Question != "1002" {
 		t.Fatal("tenant B not preserved", err)
+	}
+
+	// Memory and search stay inside the same owner boundary.
+	mem, err := db.addMemory(ctx, 1002, "drinks-green-tea", id)
+	if err != nil || !validID.MatchString(mem.ID) || mem.Content != "drinks-green-tea" {
+		t.Fatal("memory write", err)
+	}
+	if _, err := db.addMemory(ctx, 1002, "bad-source", randomID()); !errors.Is(err, errInvalid) {
+		t.Fatal("memory accepted unknown conversation", err)
+	}
+	if mems, err := db.memories(ctx, 1001); err != nil || len(mems) != 0 {
+		t.Fatal("memory leaked across owners", err)
+	}
+	mems, err := db.memories(ctx, 1002)
+	if err != nil || len(mems) != 1 || mems[0].ID != mem.ID {
+		t.Fatal("memory list", err, mems)
+	}
+	hits, err := db.search(ctx, 1002, "private")
+	if err != nil || len(hits) != 1 || hits[0].Conversation != id || hits[0].Field != "answer" || hits[0].Title != "1002" {
+		t.Fatal("search miss", err, hits)
+	}
+	if hits, err := db.search(ctx, 1001, "private"); err != nil || len(hits) != 0 {
+		t.Fatal("search leaked across owners", err, hits)
+	}
+	if hits, err := db.search(ctx, 1002, "1001"); err != nil || len(hits) != 0 {
+		t.Fatal("search matched another tenant", err, hits)
+	}
+	if err := db.removeMemory(ctx, 1001, mem.ID); !errors.Is(err, errMissing) {
+		t.Fatal("cross-owner memory delete", err)
+	}
+	if err := db.removeMemory(ctx, 1002, mem.ID); err != nil {
+		t.Fatal("memory delete", err)
 	}
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"message":{"role":"assistant","content":"synthetic"},"done":true}`)

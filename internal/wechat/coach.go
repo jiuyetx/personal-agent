@@ -82,3 +82,66 @@ func (b *bot) coach(ctx context.Context, line string, now time.Time) (string, *r
 	guard.Recommend = res.Fallback
 	return res.Display(), guard, nil
 }
+
+// coachEarlyRoutes handles the /coach subcommands that must run before the
+// seen mark: "review" joins the quiz family, and interactive choices/skips
+// join the learning decision commands when a repository is attached.
+func coachEarlyRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if r.cmd != "/coach" {
+			return false, nil
+		}
+		if len(r.fields) >= 2 && r.fields[1] == "review" {
+			return true, r.b.quizCommand(r.ctx, r.id, r.key, r.line, r.in.Token, r.now)
+		}
+		if r.b.db != nil && (isCoachChoice(r.line) || isCoachSkip(r.line)) {
+			return true, r.b.applyLearning(r.ctx, r.id, r.key, r.line, r.in.Token, r.now, messageSourceTime(r.in.CreatedMS, r.now))
+		}
+		return false, nil
+	}}
+}
+
+// coachGateRoutes answers invalid, disabled or congested coach requests
+// before they can become jobs or synchronous coach runs.
+func coachGateRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		b := r.b
+		if !isCoach(r.line) {
+			return false, nil
+		}
+		if _, _, ok := parseCoach(r.line); !ok {
+			b.queue(coachHelp, r.in.Token)
+			return true, b.save()
+		}
+		if b.CoachSettings[b.Project].Disabled {
+			b.queueGuarded("教练已关闭，使用原推荐。\n"+b.recommend(r.now), r.in.Token, &reviewCitationGuard{Project: b.Project})
+			return true, b.save()
+		}
+		if b.cloud != nil {
+			waiting := 0
+			for _, j := range b.Jobs {
+				if isCoach(j.Line) {
+					waiting++
+				}
+			}
+			if waiting >= 3 {
+				b.queue("学习教练已有 3 个请求，请等当前结果。", r.in.Token)
+				return true, b.save()
+			}
+		}
+		return false, nil
+	}}
+}
+
+// coachTailRoutes runs the coach synchronously; in cloud mode coach lines are
+// enqueued as jobs earlier, so this only fires for local deployments.
+func coachTailRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if !isCoach(r.line) {
+			return false, nil
+		}
+		reply, guard, proposal := r.b.coach(r.ctx, r.line, r.now)
+		r.b.queueCoach(reply, r.in.Token, guard, proposal, r.now)
+		return true, r.b.save()
+	}}
+}

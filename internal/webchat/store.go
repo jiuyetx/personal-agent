@@ -41,6 +41,10 @@ type storage interface {
 	history(context.Context, int64, string, int64) ([]turn, error)
 	appendTurn(context.Context, int64, string, turn) error
 	remove(context.Context, int64, string) error
+	search(context.Context, int64, string) ([]searchHit, error)
+	memories(context.Context, int64) ([]memoryEntry, error)
+	addMemory(context.Context, int64, string, string) (memoryEntry, error)
+	removeMemory(context.Context, int64, string) error
 }
 
 var (
@@ -78,9 +82,9 @@ func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
             AND NOT has_database_privilege(current_database(), 'CREATE')
             AND NOT has_schema_privilege('webchat','CREATE')
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = r.oid)
-            AND (SELECT count(*)=4 FROM pg_class
+            AND (SELECT count(*)=5 FROM pg_class
                  WHERE oid IN ('webchat.conversations'::regclass, 'webchat.turns'::regclass,
-                    'webchat.grants'::regclass, 'webchat.tasks'::regclass)
+                    'webchat.grants'::regclass, 'webchat.tasks'::regclass, 'webchat.memories'::regclass)
                  AND relrowsecurity AND relforcerowsecurity AND relowner <> r.oid)
         FROM pg_roles r WHERE rolname=current_user`).Scan(&isolated)
 	if err != nil || !isolated {

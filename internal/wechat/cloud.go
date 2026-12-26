@@ -9,7 +9,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -39,7 +38,7 @@ type response struct {
 	answer   string
 	review   *reviewCitationGuard
 	proposal *coachProposal
-	draft    *tgDraft
+	draft    streamPreview
 }
 type cloud struct {
 	db     *postgres.Store
@@ -170,10 +169,7 @@ func notify(status string) {
 	}
 }
 func (b *bot) startCloud(ctx context.Context, dir string, db *postgres.Store, check bool) error {
-	queue, lock := queueName, lockKey
-	if b.tg != nil {
-		queue, lock = tgQueueName, tgLockKey
-	}
+	queue, lock := b.transport().cloudQueue()
 	c, e := connect(ctx, dir, b.app, db, queue, lock)
 	if e != nil {
 		return e
@@ -230,10 +226,7 @@ func (b *bot) startCloud(ctx context.Context, dir string, db *postgres.Store, ch
 		}
 	}()
 	defer func() { stop(); <-done }()
-	if b.tg != nil {
-		return b.serveTG(ctx)
-	}
-	return b.serve(ctx)
+	return b.transport().serve(ctx)
 }
 func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 	for _, j := range b.Jobs {
@@ -253,16 +246,10 @@ func (b *bot) dispatch(ctx context.Context, m amqp.Delivery) error {
 		worker.CoachSettings = map[string]coachSetting{j.Project: {Epoch: j.CoachEpoch}}
 		app.Project = j.Project
 		app.Session.Project = j.Project
-		// Telegram previews stream through sendMessageDraft; the draft is
-		// ephemeral and the queued sendMessage still persists the reply.
-		var draft *tgDraft
-		streamCtx := ctx
-		if b.tg != nil && b.TG != nil {
-			if chatID, e := strconv.ParseInt(b.TG.ChatID, 10, 64); e == nil && chatID != 0 {
-				draft = newTGDraft(ctx, b.tg, chatID)
-				streamCtx = chat.WithDelta(ctx, draft.push)
-			}
-		}
+		// Channels with streaming previews (Telegram sendMessageDraft) wrap
+		// the worker context; the preview is ephemeral and the queued
+		// sendMessage still persists the reply.
+		streamCtx, draft := b.transport().stream(ctx)
 		go func() {
 			if strings.HasPrefix(j.Line, "/resume ") {
 				answer := worker.continueEpisode(streamCtx, j.Line)
@@ -326,4 +313,35 @@ func (b *bot) finish(r response) error {
 		break
 	}
 	return r.msg.Ack(false)
+}
+
+// cloudRoutes enqueues cloud-eligible lines as RabbitMQ jobs and guards
+// /reset while jobs are in flight. It only matches in cloud mode; the cache
+// write-back defer is armed by routeMessage before these handlers run.
+func cloudRoutes() []routeHandler {
+	return []routeHandler{
+		func(r *routeRequest) (bool, error) {
+			b := r.b
+			if b.cloud == nil {
+				return false, nil
+			}
+			line := r.line
+			if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") || strings.HasPrefix(line, "/plan ") || isQuizExplain(line) || isCoach(line) {
+				b.Jobs = append(b.Jobs, job{Trace: enqueueTrace(r.ctx), ID: r.id, Line: line, Project: b.Project, Token: r.in.Token, Created: r.now, CoachEpoch: b.CoachSettings[b.Project].Epoch})
+				if e := b.save(); e != nil {
+					return true, e
+				}
+				return true, b.cloud.publish(r.ctx, r.id)
+			}
+			return false, nil
+		},
+		func(r *routeRequest) (bool, error) {
+			b := r.b
+			if b.cloud == nil || r.cmd != "/reset" || len(b.Jobs) == 0 {
+				return false, nil
+			}
+			b.queue("对话处理中，稍后再重置", r.in.Token)
+			return true, b.save()
+		},
+	}
 }

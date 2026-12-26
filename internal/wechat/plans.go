@@ -363,3 +363,46 @@ func (b *bot) completeArchive(v receipt, now time.Time) {
 		return
 	}
 }
+
+// planInfoRoutes registers the plan/workflow lookup commands answered by
+// workflowCommand (plans, plan details, progress views).
+func planInfoRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		reply, handled := r.b.workflowCommand(r.line, r.now)
+		if !handled {
+			return false, nil
+		}
+		r.b.queue(reply, r.in.Token)
+		return true, r.b.save()
+	}}
+}
+
+// planRoutes rewrites planning requests into "/plan <goal>" lines. Invalid or
+// over-capacity requests are answered directly; local deployments generate
+// synchronously, while cloud deployments fall through so the rewritten line is
+// enqueued as a job.
+func planRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		b := r.b
+		goal, planning := planRequest(r.line)
+		if !planning {
+			return false, nil
+		}
+		if _, _, ok := planTopic(goal); !ok || len([]rune(goal)) > 1200 {
+			b.queue("用法 /plan 目标，或 /plan #Go 学习目标（1–1200 字）", r.in.Token)
+			return true, b.save()
+		}
+		if b.planCapacityReached(r.now) {
+			b.queue("请先处理已有草稿和待归档计划。", r.in.Token)
+			return true, b.save()
+		}
+		r.line = "/plan " + goal
+		if b.cloud == nil {
+			run, answer := b.generate(r.ctx, goal, r.now)
+			b.record(run, r.now)
+			b.queue(answer, r.in.Token)
+			return true, b.save()
+		}
+		return false, nil
+	}}
+}

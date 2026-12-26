@@ -178,3 +178,26 @@ func (b *bot) dataOpsCommand(ctx context.Context, line string, at time.Time) str
 	}
 	return reply
 }
+
+// dataopsRoutes registers /dataops commands after the seen mark.
+func dataopsRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if r.cmd != "/dataops" {
+			return false, nil
+		}
+		r.b.queue(r.b.dataOpsCommand(r.ctx, r.line, r.now), r.in.Token)
+		return true, r.b.save()
+	}}
+}
+
+// evaluationRoutes holds daily evaluation commands while data quality is not
+// ready; ready evaluations fall through to the workflow command table.
+func evaluationRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if !r.b.qualityEnabled || (r.cmd != "/brief" && r.cmd != "/review-day") || r.b.evaluationReady(r.ctx, r.b.Project, r.now) {
+			return false, nil
+		}
+		r.b.queue(evaluationHeld, r.in.Token)
+		return true, r.b.save()
+	}}
+}

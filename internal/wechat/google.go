@@ -220,3 +220,16 @@ func (b *bot) googleText(ctx context.Context, d *delivery, at time.Time) string 
 	}
 	return v.Line
 }
+
+// googleRoutes registers personal calendar/mail commands. Natural-language
+// triggers only apply once a Google service is configured; slash commands
+// always route so /google help and errors reach the user.
+func googleRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		cmd, ok := google.Command(r.line)
+		if !ok || (r.b.googleWorker.service == nil && !strings.HasPrefix(r.line, "/")) {
+			return false, nil
+		}
+		return true, r.b.googleInput(r.ctx, r.id, cmd, r.in.Token, r.now)
+	}}
+}

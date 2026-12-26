@@ -75,13 +75,13 @@ func TestStreamNeverRetriesAfterOutput(t *testing.T) {
 	s.fast = "fast"
 	tr := &trace{ID: randomID(), Start: time.Now()}
 	got := ""
-	_, err := s.infer(t.Context(), tr, 1001, nil, "hi", func(p string) error { got += p; return nil })
+	_, err := s.infer(t.Context(), tr, 1001, nil, nil, "hi", "", func(p string) error { got += p; return nil })
 	if !errors.Is(err, errModel) || got != "abc" || attempts.Load() != 1 || len(tr.Calls) != 1 || tr.Calls[0].TTFT == 0 || tr.Calls[0].Output != 1 {
 		t.Fatal(err, tr)
 	}
 	t.Setenv("PA_MAX_MODEL_CALLS", "1")
 	tr = &trace{ID: randomID(), Start: time.Now()}
-	_, err = s.infer(t.Context(), tr, 1001, nil, "hi", nil)
+	_, err = s.infer(t.Context(), tr, 1001, nil, nil, "hi", "", nil)
 	if !errors.Is(err, observe.ErrBudget) || attempts.Load() != 2 || len(tr.Calls) != 2 || tr.Calls[1].Failure != "budget" {
 		t.Fatal(err, tr)
 	}
@@ -98,7 +98,7 @@ func TestRouteHonorsUpstreamAdmissionAndContext(t *testing.T) {
 	s.fast = "fast"
 	for _, history := range [][]turn{nil, {{Question: "x", Answer: "y"}}} {
 		tr := &trace{ID: randomID(), Start: time.Now()}
-		_, err := s.infer(t.Context(), tr, 1, history, "hi", nil)
+		_, err := s.infer(t.Context(), tr, 1, history, nil, "hi", "", nil)
 		if !errors.Is(err, errBusy) || len(tr.Calls) != 1 || tr.Calls[0].Failure != "busy" || (tr.Calls[0].Tier == "fast") != (len(history) == 0) {
 			t.Fatal(err, tr)
 		}

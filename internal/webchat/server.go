@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"personal-agent/internal/budget"
 	"personal-agent/internal/observe"
@@ -96,8 +97,12 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/chat", s.chat)
 	mux.HandleFunc("POST /auth/logout", s.manage)
 	mux.HandleFunc("GET /v1/conversations", s.manage)
+	mux.HandleFunc("GET /v1/conversations/search", s.manage)
 	mux.HandleFunc("GET /v1/conversations/{id}", s.manage)
 	mux.HandleFunc("DELETE /v1/conversations/{id}", s.manage)
+	mux.HandleFunc("GET /v1/memories", s.memories)
+	mux.HandleFunc("POST /v1/memories", s.memories)
+	mux.HandleFunc("DELETE /v1/memories/{id}", s.memories)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		privateHeaders(w)
 		mux.ServeHTTP(w, r)
@@ -172,6 +177,13 @@ func (s *server) manage(w http.ResponseWriter, r *http.Request) {
 		cookie(w, sessionCookie, "", -time.Second)
 		w.WriteHeader(204)
 		return
+	case r.URL.Path == "/v1/conversations/search":
+		query := strings.TrimSpace(r.URL.Query().Get("q"))
+		if query == "" || len(query) > searchQueryLimit {
+			err = errInvalid
+		} else {
+			data, err = s.store.search(ctx, owner, query)
+		}
 	case id == "":
 		data, err = s.store.list(ctx, owner)
 	case !validID.MatchString(id):
@@ -308,6 +320,11 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		return nil, err
 	}
 
+	text, remember := rememberText(q.Message)
+	if remember && utf8.RuneCountInString(text) > memoryContentRunes {
+		return nil, errInvalid
+	}
+
 	var emit func(string) error
 	if wantsStream(r.Header.Get("Accept")) {
 		if err := stream.start(t.ID, q.ID); err != nil {
@@ -318,10 +335,35 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		defer stop()
 		emit = stream.delta
 	}
+	var memories []memoryEntry
+	if !remember {
+		// Memory is best-effort context: an unreadable store never blocks a reply.
+		_ = t.step("memory", func() error {
+			var err error
+			memories, err = s.store.memories(ctx, owner)
+			if err == nil {
+				memories = rankMemories(memories, q.Message, memoryPromptCount)
+			}
+			return err
+		})
+	}
 	var answer string
-	if err := t.step("ollama.chat", func() error {
+	if remember {
+		if err := t.step("memory.remember", func() error {
+			_, err := s.store.addMemory(ctx, owner, text, q.ID)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		answer = rememberAnswer
+		if emit != nil {
+			if err := emit(answer); err != nil {
+				return nil, err
+			}
+		}
+	} else if err := t.step("ollama.chat", func() error {
 		var err error
-		answer, err = s.infer(ctx, t, owner, history, q.Message, emit)
+		answer, err = s.infer(ctx, t, owner, history, memories, q.Message, emit)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

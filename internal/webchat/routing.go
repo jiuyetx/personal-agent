@@ -46,11 +46,11 @@ func (s *server) settle(owner int64, n, actual int) {
 	}
 }
 
-func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, q string, emit func(string) error) (string, error) {
+func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q string, emit func(string) error) (string, error) {
 	ctx = observe.New(ctx, "web", t.ID, t.Start)
 	defer func() { t.Calls = observe.Snapshot(ctx, 200).Calls }()
 	reason := observe.Decide("", q, len(h) > 0)
-	messages := promptMessages(h, q)
+	messages := promptMessages(h, q, memories)
 	emitted := false
 	if emit != nil {
 		send := emit

@@ -89,24 +89,14 @@ type bot struct {
 	file string
 	app  *cli.App
 	tg   *tgRuntime
+	ch   channel
 }
 
 // pushReady reports whether proactive pushes (digest, dataops alerts) can
-// reach the owner. WeChat needs a stored context token; Telegram only needs
-// a bound chat.
-func (b *bot) pushReady() bool {
-	if b.tg != nil {
-		return b.TG != nil && b.TG.ChatID != ""
-	}
-	return b.Token != ""
-}
+// reach the owner; each channel decides what "reachable" means.
+func (b *bot) pushReady() bool { return b.transport().pushReady() }
 
-func (b *bot) channelName() string {
-	if b.tg != nil {
-		return "Telegram"
-	}
-	return "微信"
-}
+func (b *bot) channelName() string { return b.transport().name() }
 
 func (b *bot) setProject(project string) {
 	if b.Project != project {
@@ -154,6 +144,7 @@ func Run(ctx context.Context, dir string, app *cli.App) error {
 		return errors.New("已有微信进程，请先停止")
 	}
 	b := bot{app: app, qualityEnabled: true, file: filepath.Join(dir, "wechat.json")}
+	b.ch = wechatChannel{b: &b}
 	raw, e := os.ReadFile(b.file)
 	if e == nil {
 		if json.Unmarshal(raw, &b.state) != nil {
@@ -207,7 +198,7 @@ func Run(ctx context.Context, dir string, app *cli.App) error {
 			return e
 		}
 	}
-	return b.serve(ctx)
+	return b.transport().serve(ctx)
 }
 
 func (b *bot) queue(s, token string) {
@@ -246,7 +237,7 @@ type incoming struct {
 }
 
 func (b *bot) accept(ctx context.Context, m message) error {
-	return b.acceptAt(ctx, m, time.Now())
+	return b.transport().acceptUpdate(ctx, m)
 }
 
 func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
@@ -268,12 +259,7 @@ func messageKey(id string) string {
 	return fmt.Sprintf("pa:seen:%x", sha256.Sum256([]byte(id)))
 }
 
-func (b *bot) traceSource() string {
-	if b.tg != nil {
-		return "telegram"
-	}
-	return "wechat"
-}
+func (b *bot) traceSource() string { return b.transport().traceSource() }
 
 func (b *bot) acceptInbound(ctx context.Context, in incoming, now time.Time) error {
 	if in.Text == "" || in.ID == "" {
@@ -373,23 +359,12 @@ func (b *bot) flush(ctx context.Context, now time.Time) error {
 		b.checkTrial(d, now)
 		var e error
 		started := time.Now()
-		if b.tg != nil {
-			chatID := ""
-			if b.TG != nil {
-				chatID = b.TG.ChatID
-			}
-			e = b.tg.send(ctx, chatID, b.googleText(ctx, d, now))
-			if rl, ok := e.(*tgRateLimit); ok {
-				d.Next = now.Add(rl.After)
-				fmt.Fprintln(os.Stderr, "Telegram 限流，按 retry_after 重试")
-				return b.save()
-			}
-		} else {
-			msg := object{"from_user_id": "", "to_user_id": b.Account.Owner, "client_id": d.ID, "message_type": 2, "message_state": 2, "item_list": []object{{"type": 1, "text_item": object{"text": b.googleText(ctx, d, now)}}}}
-			if d.Token != "" {
-				msg["context_token"] = d.Token
-			}
-			_, e = b.Account.call(ctx, "sendmessage", object{"msg": msg})
+		c := b.transport()
+		e = c.send(ctx, *d, b.googleText(ctx, d, now))
+		if delay, ok := c.retryDelay(e); ok {
+			d.Next = now.Add(delay)
+			fmt.Fprintf(os.Stderr, "%s 限流，按 retry_after 重试\n", c.name())
+			return b.save()
 		}
 		b.traceDelivery(ctx, d, started, e, errors.Is(e, expired) || errors.Is(e, errTGAuth) || ctx.Err() != nil || (e != nil && d.Attempts < 4))
 		if errors.Is(e, expired) || errors.Is(e, errTGAuth) {

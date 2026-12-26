@@ -584,6 +584,9 @@ func (b *bot) serve(ctx context.Context) error {
 			}
 		}
 		if e := b.flush(ctx, now); e != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			return e
 		}
 	}

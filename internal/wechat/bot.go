@@ -21,7 +21,6 @@ import (
 	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
 	"personal-agent/internal/episode"
-	"personal-agent/internal/google"
 	"personal-agent/internal/learning"
 	"personal-agent/internal/observe"
 	"personal-agent/internal/orchestrator"
@@ -293,152 +292,41 @@ func (b *bot) acceptInbound(ctx context.Context, in incoming, now time.Time) err
 }
 
 func (b *bot) routeMessage(ctx context.Context, in incoming, id, line string, now time.Time) error {
-	key := messageKey(id)
-	if strings.Fields(line)[0] == "/task" {
-		return b.workflowMessage(ctx, id, key, line, in.Token, now)
+	routes := commandRoutes()
+	r := &routeRequest{ctx: ctx, b: b, in: in, id: id, key: messageKey(id), line: line, now: now}
+	if handled, err := runRoutes(r, routes.pre); handled || err != nil {
+		return err
 	}
-	if cmd, ok := google.Command(line); ok && (b.googleWorker.service != nil || strings.HasPrefix(line, "/")) {
-		return b.googleInput(ctx, id, cmd, in.Token, now)
-	}
-	if action, ok := actionLine(line, now); ok {
-		return b.applyTool(ctx, id, key, action, in.Token, now)
-	}
-	episodic, isEpisode := episode.Command(line)
+	episodic, isEpisode := episode.Command(r.line)
 	if isEpisode {
-		line = episodic
+		r.line = episodic
 	} else if b.learningTools != nil {
-		line = b.learningShortcut(line, now)
+		r.line = b.learningShortcut(r.line, now)
 	}
-	fields := strings.Fields(line)
-	cmd := fields[0]
-	switch cmd {
-	case "/mistake":
-		return b.mistakeCommand(ctx, id, key, line, in.Token, now)
-	case "/quiz", "/answer", "/retest":
-		if !isQuizExplain(line) {
-			return b.quizCommand(ctx, id, key, line, in.Token, now)
-		}
-	case "/approve", "/done", "/undo", "/carry":
-		if b.db != nil {
-			return b.applyLearning(ctx, id, key, line, in.Token, now, messageSourceTime(in.CreatedMS, now))
-		}
-	case "/coach":
-		if len(fields) >= 2 && fields[1] == "review" {
-			return b.quizCommand(ctx, id, key, line, in.Token, now)
-		}
-		if b.db != nil && (isCoachChoice(line) || isCoachSkip(line)) {
-			return b.applyLearning(ctx, id, key, line, in.Token, now, messageSourceTime(in.CreatedMS, now))
-		}
+	r.episode = isEpisode
+	r.fields = strings.Fields(r.line)
+	r.cmd = r.fields[0]
+	if handled, err := runRoutes(r, routes.early); handled || err != nil {
+		return err
 	}
-	if cmd == "/learn" {
-		return b.learn(ctx, id, key, line, in.Token, now)
-	}
-	if b.cloud != nil && b.cloud.cache.Get(ctx, key).Val() == "1" {
+	if b.cloud != nil && b.cloud.cache.Get(ctx, r.key).Val() == "1" {
 		return nil
 	}
 
 	b.markSeen(id, in.Token)
-	if isEpisode {
-		return b.recallEpisode(ctx, id, line, in.Token, now)
-	}
-	if cmd == "/coach" && len(fields) == 2 {
-		if reply, handled := b.coachControl(fields[1]); handled {
-			b.queueGuarded(reply, in.Token, &reviewCitationGuard{Project: b.Project})
-			return b.save()
-		}
-	}
-	if cmd == "/trial" {
-		b.runTrial(ctx, line, in.Token, now)
-		return b.save()
-	}
-	if cmd == "/dataops" {
-		b.queue(b.dataOpsCommand(ctx, line, now), in.Token)
-		return b.save()
-	}
-	if b.qualityEnabled && (cmd == "/brief" || cmd == "/review-day") && !b.evaluationReady(ctx, b.Project, now) {
-		b.queue(evaluationHeld, in.Token)
-		return b.save()
-	}
-
-	if reply, handled := b.workflowCommand(line, now); handled {
-		b.queue(reply, in.Token)
-		return b.save()
-	}
-	if cmd == "/project" {
-		b.queue(b.handle(ctx, line, now), in.Token)
-		err := b.save()
-		if err == nil && b.cloud != nil {
-			b.cloud.cache.Set(ctx, key, "1", 24*time.Hour)
-		}
+	if handled, err := runRoutes(r, routes.seen); handled || err != nil {
 		return err
 	}
-	if isCoach(line) {
-		if _, _, ok := parseCoach(line); !ok {
-			b.queue(coachHelp, in.Token)
-			return b.save()
-		}
-		if b.CoachSettings[b.Project].Disabled {
-			b.queueGuarded("教练已关闭，使用原推荐。\n"+b.recommend(now), in.Token, &reviewCitationGuard{Project: b.Project})
-			return b.save()
-		}
-		if b.cloud != nil {
-			waiting := 0
-			for _, j := range b.Jobs {
-				if isCoach(j.Line) {
-					waiting++
-				}
-			}
-			if waiting >= 3 {
-				b.queue("学习教练已有 3 个请求，请等当前结果。", in.Token)
-				return b.save()
-			}
-		}
-	}
-	if goal, planning := planRequest(line); planning {
-		if _, _, ok := planTopic(goal); !ok || len([]rune(goal)) > 1200 {
-			b.queue("用法 /plan 目标，或 /plan #Go 学习目标（1–1200 字）", in.Token)
-			return b.save()
-		}
-		if b.planCapacityReached(now) {
-			b.queue("请先处理已有草稿和待归档计划。", in.Token)
-			return b.save()
-		}
-		line = "/plan " + goal
-		if b.cloud == nil {
-			r, answer := b.generate(ctx, goal, now)
-			b.record(r, now)
-			b.queue(answer, in.Token)
-			return b.save()
-		}
-	}
 	if b.cloud != nil {
-		defer func() { b.cloud.cache.Set(ctx, key, "1", 24*time.Hour) }()
-		if !strings.HasPrefix(line, "/") || strings.HasPrefix(line, "/ask ") || strings.HasPrefix(line, "/agent ") || strings.HasPrefix(line, "/recall ") || strings.HasPrefix(line, "/plan ") || isQuizExplain(line) || isCoach(line) {
-			b.Jobs = append(b.Jobs, job{Trace: enqueueTrace(ctx), ID: id, Line: line, Project: b.Project, Token: in.Token, Created: now, CoachEpoch: b.CoachSettings[b.Project].Epoch})
-			if e := b.save(); e != nil {
-				return e
-			}
-			return b.cloud.publish(ctx, id)
-		}
-		if cmd == "/reset" && len(b.Jobs) > 0 {
-			b.queue("对话处理中，稍后再重置", in.Token)
-			return b.save()
-		}
+		defer func() { b.cloud.cache.Set(ctx, r.key, "1", 24*time.Hour) }()
 	}
-	if isCoach(line) {
-		reply, guard, proposal := b.coach(ctx, line, now)
-		b.queueCoach(reply, in.Token, guard, proposal, now)
-		return b.save()
+	if handled, err := runRoutes(r, routes.tail); handled || err != nil {
+		return err
 	}
-	if isQuizExplain(line) {
-		reply, guard := b.explainQuiz(ctx, line, now)
-		b.queueReview(reply, in.Token, guard, now)
-		return b.save()
+	if err := b.save(); err != nil {
+		return err
 	}
-	if e := b.save(); e != nil {
-		return e
-	}
-	answer := b.handle(ctx, line, time.Now())
+	answer := b.handle(ctx, r.line, time.Now())
 	b.queue(answer, in.Token)
 	return b.save()
 }

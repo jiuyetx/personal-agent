@@ -297,3 +297,14 @@ func flowDetails(r workflow.Run) string {
 	}
 	return out.String()
 }
+
+// taskRoutes registers /task workflow messages ahead of every other command;
+// they run before the episode/shortcut line rewrite.
+func taskRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if strings.Fields(r.line)[0] != "/task" {
+			return false, nil
+		}
+		return true, r.b.workflowMessage(r.ctx, r.id, r.key, r.line, r.in.Token, r.now)
+	}}
+}

@@ -111,3 +111,16 @@ func (b *bot) checkReview(d *delivery, at time.Time) {
 		d.Text, d.Review = evaluationHeld, nil
 	}
 }
+
+// explainRoutes answers /quiz explain lookups; in cloud mode explain lines
+// are enqueued as jobs earlier, so this only fires for local deployments.
+func explainRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if !isQuizExplain(r.line) {
+			return false, nil
+		}
+		reply, guard := r.b.explainQuiz(r.ctx, r.line, r.now)
+		r.b.queueReview(reply, r.in.Token, guard, r.now)
+		return true, r.b.save()
+	}}
+}

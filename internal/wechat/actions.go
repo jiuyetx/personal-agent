@@ -247,3 +247,15 @@ func (b *bot) toolSettings(s *tools.Session, scope tools.Scope, f []string) stri
 	}
 	return strings.TrimSpace(out.String())
 }
+
+// actionRoutes registers tool/reminder commands resolved from the raw
+// inbound text, before the episode/shortcut line rewrite.
+func actionRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		action, ok := actionLine(r.line, r.now)
+		if !ok {
+			return false, nil
+		}
+		return true, r.b.applyTool(r.ctx, r.id, r.key, action, r.in.Token, r.now)
+	}}
+}

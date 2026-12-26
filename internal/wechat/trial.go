@@ -342,3 +342,14 @@ func (s *projectTrial) stats(args []string) string {
 	}
 	return strings.TrimSpace(out.String())
 }
+
+// trialRoutes registers /trial commands after the seen mark.
+func trialRoutes() []routeHandler {
+	return []routeHandler{func(r *routeRequest) (bool, error) {
+		if r.cmd != "/trial" {
+			return false, nil
+		}
+		r.b.runTrial(r.ctx, r.line, r.in.Token, r.now)
+		return true, r.b.save()
+	}}
+}

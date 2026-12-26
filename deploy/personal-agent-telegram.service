@@ -1,0 +1,31 @@
+[Unit]
+Description=Personal Agent Telegram
+After=network-online.target tailscaled.service postgresql.service redis-server.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+User=personal-agent
+Group=personal-agent
+WorkingDirectory=/var/lib/personal-agent
+Environment=HOME=/var/lib/personal-agent PA_CLOUD=serve
+# Token via TELEGRAM_BOT_TOKEN in the unit drop-in or <config>/telegram.token.
+ExecStart=/opt/personal-agent/agent telegram serve
+Restart=always
+RestartSec=15s
+WatchdogSec=70s
+TimeoutStartSec=110s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/personal-agent
+PrivateTmp=true
+ProtectHome=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

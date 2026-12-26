@@ -114,7 +114,7 @@ func (b *bot) dailyReport(now time.Time, evening bool) string {
 // Add the report and record its date in the same persisted state snapshot.
 func (b *bot) digestDue(now time.Time) bool {
 	d := &b.Digest
-	if d.Morning == "" || d.Evening == "" || b.Token == "" {
+	if d.Morning == "" || d.Evening == "" || !b.pushReady() {
 		return false
 	}
 	now = now.In(china)

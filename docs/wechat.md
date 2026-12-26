@@ -43,3 +43,14 @@ go build -o bin/personal-agent ./cmd/personal-agent
 - 微信凭证、最后一次上下文令牌、消息游标、最近 2048 个消息 ID、待发分段和提醒存入 `~/.config/personal-agent/wechat.json`。仅本机用户可读写，内容为明文，勿提交、分享或放进 Obsidian。只接收扫码绑定者私聊的单个文本项。
 - 每次先用临时文件写入再原子替换。执行前先登记消息 ID，若此时进程崩溃，可能需要重发问题。发送失败沿用同一个 client_id，最多尝试五次，超限记录错误并放弃该段。网络超时无法保证微信端恰好收到一次。微信也可能限制主动消息。
 - 输入 `go test -race ./internal/wechat` 查看测试。练习时可在 TestSchedule 增加一个恰好 08:30 创建的每日任务，验证首次触发在次日。
+
+## Telegram 通道
+
+`internal/wechat/telegram.go` 是同一套助手的第二种传输：命令、云端 worker、PostgreSQL 状态、去重和提醒/日报完全复用，只替换收发层。`acceptAt` 把微信消息归一化为 `incoming`，Telegram 的 `getUpdates`/`sendMessage` 走 `serveTG` 事件循环，批处理成功后才推进 `TG.Offset` 水位（与微信游标同语义）。
+
+~~~sh
+export TELEGRAM_BOT_TOKEN=...   # 或 <配置目录>/telegram.token
+./bin/personal-agent telegram serve
+~~~
+
+BotFather 建 bot 后启动服务，私聊发 `/start` 完成绑定（也可用 `TELEGRAM_CHAT_ID` 预绑定）。群聊、非绑定者消息一律丢弃。token 不进状态文件；绑定的 chat id 和更新偏移存入 `telegram.json`（持久模式下随会话存 PostgreSQL，session id 为 `telegram-<bot 哈希>`）。发送按约一条/秒限速，429 按 `retry_after` 重试。Oracle 部署用 `deploy/personal-agent-telegram.service`。

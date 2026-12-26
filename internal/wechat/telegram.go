@@ -320,6 +320,7 @@ func RunTelegram(ctx context.Context, dir string, app *cli.App) error {
 	}
 	b := bot{app: app, qualityEnabled: true, file: filepath.Join(dir, "telegram.json")}
 	b.tg = &tgRuntime{api: "https://api.telegram.org", client: &http.Client{Timeout: 45 * time.Second}, mu: make(chan struct{}, 1)}
+	b.ch = tgChannel{b: &b}
 	raw, e := os.ReadFile(b.file)
 	if e == nil {
 		if json.Unmarshal(raw, &b.state) != nil {
@@ -361,7 +362,7 @@ func RunTelegram(ctx context.Context, dir string, app *cli.App) error {
 			return e
 		}
 	}
-	return b.serveTG(ctx)
+	return b.transport().serve(ctx)
 }
 
 func (b *bot) tgOffset() int64 {
@@ -537,7 +538,7 @@ func (b *bot) serveTG(ctx context.Context) error {
 			delay = time.Second
 			before := b.tgOffset()
 			for _, u := range res.updates {
-				if e := b.handleTGUpdate(ctx, u); e != nil {
+				if e := b.transport().acceptUpdate(ctx, u); e != nil {
 					return e
 				}
 			}

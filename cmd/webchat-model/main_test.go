@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"personal-agent/internal/chat"
 )
 
 const sampleModel = "qwen3.6:35b"
@@ -49,7 +51,7 @@ func TestRelayRejectsOtherRoutesAndPayloads(t *testing.T) {
 		"empty":             "",
 		"truncated":         body[:len(body)-1],
 		"array":             "[" + body + "]",
-		"too-large":         strings.Repeat(" ", 256<<10) + body,
+		"too-large":         strings.Repeat(" ", 384<<10) + body,
 		"trailing":          body + body,
 		"think":             strings.Replace(body, `"think":false`, `"think":true`, 1),
 		"duplicate":         strings.Replace(body, `"think":false`, `"think":true,"think":false`, 1),
@@ -103,6 +105,90 @@ func TestRelayForwardsOnlyChat(t *testing.T) {
 		if w.Code != 200 || w.Flushed != stream || w.Header().Get("X-Secret") != "" || strings.Contains(w.Body.String(), "private") || !strings.Contains(w.Body.String(), `"done":true`) {
 			t.Fatal(w.Code, w.Body)
 		}
+	}
+}
+
+func toolRequest(t *testing.T) string {
+	t.Helper()
+	return fmt.Sprintf(`{"model":"%s","messages":[{"role":"system","content":%s},{"role":"user","content":"hi"}],"stream":false,"think":false,"tools":[{"type":"function","function":{"name":"memory_search","description":"search memories","parameters":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}}}],"options":{"num_predict":2048}}`,
+		sampleModel, mustJSON(chat.ToolSystemPrompt))
+}
+
+func mustJSON(s string) string {
+	raw, _ := json.Marshal(s)
+	return string(raw)
+}
+
+func TestRelayToolCalling(t *testing.T) {
+	p := newRelay(sampleModel)
+	var got input
+	p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+			`{"message":{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"memory_search","arguments":{"query":"tea"}}}]},"done":true,"prompt_eval_count":5,"eval_count":3}`))}, nil
+	})
+	w := invoke(p, "POST", "/api/chat", toolRequest(t))
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "tool_calls") {
+		t.Fatal(w.Code, w.Body)
+	}
+	if len(got.Tools) != 1 || got.Tools[0].Function.Name != "memory_search" || len(got.Messages) != 2 {
+		t.Fatal("tools not forwarded", got.Tools, got.Messages)
+	}
+}
+
+func TestRelayToolExchanges(t *testing.T) {
+	p := newRelay(sampleModel)
+	var got input
+	p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+			`{"message":{"role":"assistant","content":"done"},"done":true,"prompt_eval_count":9,"eval_count":4}`))}, nil
+	})
+	body := strings.Replace(toolRequest(t), `{"role":"user","content":"hi"}]`,
+		`{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"memory_search","arguments":{"query":"tea"}}}]},{"role":"tool","tool_name":"memory_search","content":"a memory"}]`, 1)
+	w := invoke(p, "POST", "/api/chat", body)
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if len(got.Messages) != 4 || got.Messages[2].ToolCalls[0].Function.Name != "memory_search" || got.Messages[3].ToolName != "memory_search" {
+		t.Fatal("exchange not forwarded", got.Messages)
+	}
+}
+
+func TestRelayRejectsBadToolPayloads(t *testing.T) {
+	p := newRelay(sampleModel)
+	p.client.Transport = roundTrip(func(*http.Request) (*http.Response, error) { t.Fatal("unexpected upstream request"); return nil, nil })
+	toolsField := `,"tools":[{"type":"function","function":{"name":"memory_search","description":"search memories","parameters":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}}}]`
+	withTools := func(messages, tools string) string {
+		return fmt.Sprintf(`{"model":"%s","messages":[%s],"stream":false,"think":false%s,"options":{"num_predict":2048}}`, sampleModel, messages, tools)
+	}
+	sys := `{"role":"system","content":` + mustJSON(chat.ToolSystemPrompt) + `}`
+	user := `{"role":"user","content":"hi"}`
+	for name, body := range map[string]string{
+		"empty-tools":       withTools(sys+","+user, `,"tools":[]`),
+		"bad-spec-name":     withTools(sys+","+user, strings.Replace(toolsField, `memory_search`, `Bad Name`, 1)),
+		"dup-spec":          withTools(sys+","+user, strings.Replace(toolsField, `}]`, `},{"type":"function","function":{"name":"memory_search","description":"d","parameters":{"type":"object"}}}]`, 1)),
+		"spec-array":        withTools(sys+","+user, strings.Replace(toolsField, `"parameters":{"type":"object"`, `"parameters":[1]`, 1)),
+		"spec-missing":      withTools(sys+","+user, `,"tools":[{"type":"function","function":{"name":"memory_search","description":"d"}}]`),
+		"tool-msg-no-tools": withTools(sys+`,`+user+`,{"role":"tool","tool_name":"memory_search","content":"x"}`, ``),
+		"bad-tool-name":     withTools(sys+`,`+user+`,{"role":"tool","tool_name":"Bad Name","content":"x"}`, toolsField),
+		"huge-tool-content": withTools(sys+`,`+user+`,{"role":"tool","tool_name":"memory_search","content":"`+strings.Repeat("x", 16385)+`"}`, toolsField),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if w := invoke(p, "POST", "/api/chat", body); w.Code != 400 {
+				t.Fatal(w.Code, w.Body)
+			}
+		})
+	}
+	// assistant tool_calls and tool results without a tools array must fail:
+	// the strict non-tool validator rejects those fields outright.
+	body := withTools(sys+`,`+user+`,{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"memory_search","arguments":{}}}]},{"role":"tool","tool_name":"memory_search","content":"x"}`, ``)
+	if w := invoke(p, "POST", "/api/chat", body); w.Code != 400 {
+		t.Fatal("tool exchange without tools", w.Code)
 	}
 }
 

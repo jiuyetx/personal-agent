@@ -32,6 +32,9 @@ type server struct {
 	fast       string
 	dailyLimit int
 	meter      dailyUsage
+	// tools enables the agent tool loop on the primary model. Disabled with
+	// WEBCHAT_NO_TOOLS=1; tool rounds fall back to one-shot on protocol errors.
+	tools      bool
 	operatorID int64
 	auth       *auth
 	store      storage
@@ -71,6 +74,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	s := &server{
 		operatorID: c.OperatorID, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), dailyLimit: limit,
+		tools: os.Getenv("WEBCHAT_NO_TOOLS") == "",
 		auth:  &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
 		store: db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool),
@@ -363,7 +367,7 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		}
 	} else if err := t.step("ollama.chat", func() error {
 		var err error
-		answer, err = s.infer(ctx, t, owner, history, memories, q.Message, emit)
+		answer, err = s.infer(ctx, t, owner, history, memories, q.Message, q.ID, emit)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

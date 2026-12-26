@@ -23,6 +23,7 @@ import (
 
 type Config struct {
 	OperatorID                     int64
+	GoogleClientID, GoogleSecret   string
 	Origin, ClientID, ClientSecret string
 	DatabaseURL                    string
 	Key                            []byte
@@ -30,6 +31,7 @@ type Config struct {
 }
 
 type server struct {
+	googleApps *googlePlugin
 	fast       string
 	dailyLimit int
 	meter      dailyUsage
@@ -81,6 +83,13 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		store: db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool),
 	}
+	if (c.GoogleClientID == "") != (c.GoogleSecret == "") {
+		db.db.Close()
+		return nil, nil, errors.New("incomplete Google OAuth configuration")
+	}
+	if c.GoogleClientID != "" {
+		s.googleApps = newGooglePlugin(c, db)
+	}
 	return s.routes(), db.db.Close, nil
 }
 
@@ -93,6 +102,9 @@ func privateHeaders(w http.ResponseWriter) {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /auth/google/connectors/callback", s.googleCallback)
+	mux.HandleFunc("GET /v1/connectors/accounts", s.connectorAPI)
+	mux.HandleFunc("POST /v1/connectors/{op}", s.connectorAPI)
 	for _, route := range []string{"GET /v1/tasks", "POST /v1/grants", "POST /v1/tasks", "GET /v1/tasks/{id}", "POST /v1/tasks/{id}", "DELETE /v1/tasks/{id}"} {
 		mux.HandleFunc(route, s.tasks)
 	}

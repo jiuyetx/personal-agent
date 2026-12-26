@@ -23,8 +23,8 @@ func TestApplyMigrationsOrder(t *testing.T) {
 	if err := ApplyMigrations(context.Background(), rec); err != nil {
 		t.Fatal(err)
 	}
-	if len(rec.statements) != 3 {
-		t.Fatalf("expected 3 migrations, got %d", len(rec.statements))
+	if len(rec.statements) != 4 {
+		t.Fatalf("expected 4 migrations, got %d", len(rec.statements))
 	}
 	var names []string
 	for i, sql := range rec.statements {

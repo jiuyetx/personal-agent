@@ -65,7 +65,7 @@ func TestIsolatedPostgres(t *testing.T) {
 	if res.Code != 401 || !validID.MatchString(res.Header().Get("X-Trace-Id")) {
 		t.Fatal("server wiring")
 	}
-	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories"} {
+	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories", "google_connections"} {
 		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat."+table+" DISABLE ROW LEVEL SECURITY"); err != nil {
 			t.Fatal(err)
 		}
@@ -83,6 +83,7 @@ func TestIsolatedPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.db.Close()
+	t.Run("ConnectorIsolation", func(t *testing.T) { checkConnectorIsolation(t, db) })
 	t.Run("WebTaskIsolation", func(t *testing.T) {
 		// Exercise row locking on separate connections during double approval.
 		parallel, err := openStore(t.Context(), strings.Replace(runtimeDSN, "pool_max_conns=1", "pool_max_conns=4", 1), key)

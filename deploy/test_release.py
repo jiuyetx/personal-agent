@@ -25,7 +25,7 @@ class ReleaseTest(unittest.TestCase):
             with tempfile.TemporaryFile() as out, self.assertRaises(ValueError):
                 receiver.receive(stream, out)
 
-    def simulate(self, mode, failed=False):
+    def simulate(self, mode, failed=False, migrate_fails=False):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             web = mode.endswith(b"-webchat")
@@ -34,32 +34,40 @@ class ReleaseTest(unittest.TestCase):
             identity = ["pa_webchat", "simple", ""] if web else ["personal-agent", "notify", ""]
             agent.write_bytes(b"old")
             restart = Mock(side_effect=[RuntimeError(), None] if failed else [None])
+            migrate = Mock(side_effect=RuntimeError() if migrate_fails else None)
             with (patch.multiple(receiver, ROOT=root, EXE=root / "agent", BACKUP=root / "agent.previous",
                                  WEBCHAT=root / "webchat", restart_webchat=restart if web else Mock(),
-                                 restart=Mock() if web else restart, systemctl=Mock(side_effect=identity)),
+                                 restart=Mock() if web else restart, migrate_webchat=migrate,
+                                 systemctl=Mock(side_effect=identity)),
                   patch.object(receiver.sys, "stdin", Mock(buffer=packet(mode))),
                   patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
                 ops.umask = Mock()
-                if failed:
+                if failed or migrate_fails:
                     with self.assertRaisesRegex(RuntimeError, "restored"):
                         receiver.release()
-                    self.assertEqual(restart.call_count, 2)
+                    self.assertEqual(restart.call_count, 2 if failed else 1)
                     self.assertEqual(agent.read_bytes(), b"old")
                 else:
                     receiver.release()
                     if mode.startswith(b"verify"):
                         restart.assert_not_called()
+                        migrate.assert_not_called()
                         self.assertEqual(agent.read_bytes(), b"old")
                         self.assertFalse(backup.exists())
                     else:
                         restart.assert_called_once()
                         self.assertEqual(agent.read_bytes(), ELF)
                         self.assertEqual(backup.read_bytes(), b"old")
+                        if web and mode == b"deploy-webchat":
+                            migrate.assert_called_once()
+                        else:
+                            migrate.assert_not_called()
 
     def test_chat(self):
         self.simulate(b"verify-webchat")
         self.simulate(b"deploy-webchat")
         self.simulate(b"deploy-webchat", True)
+        self.simulate(b"deploy-webchat", migrate_fails=True)
 
     def test_chat_health(self):
         with patch.object(receiver, "systemctl", side_effect=["", "same", "", "same"]), \

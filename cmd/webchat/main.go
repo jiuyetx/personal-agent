@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -14,12 +16,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"personal-agent/internal/webchat"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		if err := migrate(ctx, os.Args[2:]); err != nil {
+			log.Fatal("webchat migrate failed: ", err)
+		}
+		return
+	}
 	env := os.Getenv
 	var h http.Handler
 	var err error
@@ -73,4 +83,27 @@ func main() {
 		log.Fatal("server failed")
 	}
 	<-done
+}
+
+// migrate applies the embedded schema as the postgres OS user over the local
+// peer-authenticated socket. pa-release invokes it before restarting the
+// service; the application role intentionally has no DDL rights.
+func migrate(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	db := fs.String("db", "", "webchat database name")
+	socket := fs.String("socket", "/var/run/postgresql", "postgres unix socket directory")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *db == "" {
+		return errors.New("usage: webchat migrate --db NAME [--socket DIR]")
+	}
+	conn, err := pgx.Connect(ctx, fmt.Sprintf("user=postgres dbname=%s host=%s port=5432 sslmode=disable", *db, *socket))
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+	if err := webchat.ApplyMigrations(ctx, conn); err != nil {
+		return err
+	}
+	fmt.Println("webchat migrations applied")
+	return nil
 }

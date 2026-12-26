@@ -42,26 +42,11 @@ func TestIsolatedPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer adminDB.Close(ctx)
-	ddl, err := os.ReadFile("../../deploy/webchat/schema.sql")
-	if err != nil {
+	if err = ApplyMigrations(ctx, adminDB); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = adminDB.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
-	}
-	ddl, err = os.ReadFile("../../deploy/webchat/tasks.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = adminDB.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
-	}
-	ddl, err = os.ReadFile("../../deploy/webchat/memory.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = adminDB.Exec(ctx, string(ddl)); err != nil {
-		t.Fatal(err)
+	if err = ApplyMigrations(ctx, adminDB); err != nil {
+		t.Fatal("migrations not idempotent", err)
 	}
 	key := make([]byte, 32)
 	rand.Read(key)

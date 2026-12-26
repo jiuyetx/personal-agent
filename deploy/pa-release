@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 ROOT = Path("/opt/personal-agent")
 EXE = ROOT / "agent"
@@ -85,6 +86,43 @@ def restart_webchat():
     raise RuntimeError("webchat health check failed")
 
 
+def webchat_dbname():
+    # The service keeps its DSN in Environment= or EnvironmentFile= entries.
+    values = []
+    env = systemctl("show", "-p", "Environment", "--value", service=WEB_SERVICE)
+    files = systemctl("show", "-p", "EnvironmentFiles", "--value", service=WEB_SERVICE)
+    for token in files.split():
+        path = token.split("(", 1)[0].lstrip("-")
+        try:
+            values.append(Path(path).read_text())
+        except OSError:
+            pass
+    values.insert(0, env)
+    for text in values:
+        match = re.search(r"WEBCHAT_DATABASE_URL=(\"[^\"]*\"|'[^']*'|\S+)", text)
+        if not match:
+            continue
+        dsn = match[1].strip("\"'")
+        if dsn.startswith(("postgres://", "postgresql://")):
+            return urlsplit(dsn).path.lstrip("/")
+        found = re.search(r"(?:^|\s)dbname=([^\s]+)", dsn)
+        if found:
+            return found[1]
+    raise RuntimeError("webchat database name not found")
+
+
+def migrate_webchat():
+    # The embedded migrations need the superuser; the service role has no DDL.
+    # postgres peer-authenticates over the local socket as the postgres OS user.
+    db = webchat_dbname()
+    result = subprocess.run(
+        ["runuser", "-u", "postgres", "--", str(WEBCHAT), "migrate", "--db", db],
+        check=False, timeout=120, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True)
+    if result.returncode != 0:
+        raise RuntimeError("webchat migration failed")
+
+
 def timed_out(*_):
     raise TimeoutError("upload expired")
 
@@ -123,6 +161,8 @@ def release():
                 os.link(exe, backup)
                 os.replace(candidate, exe)
                 try:
+                    if mode == "deploy-webchat":
+                        migrate_webchat()
                     activate()
                 except Exception:
                     os.replace(backup, exe)

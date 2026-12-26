@@ -296,6 +296,17 @@ type tgPoll struct {
 func (b *bot) serveTG(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	stopGoogle, err := b.startGoogle(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cancel()
+		if b.googleWorker.busy {
+			<-b.googleWorker.done
+		}
+		stopGoogle()
+	}()
 	results := make(chan tgPoll, 1)
 	failures := make(chan error, 1)
 	poll := func(offset int64) {
@@ -341,10 +352,20 @@ func (b *bot) serveTG(ctx context.Context) error {
 	}()
 	var retry <-chan time.Time
 	delay := time.Second
+	flows := newFlowWorkers()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case reply := <-b.googleWorker.done:
+			if err := b.googleFinish(ctx, reply); err != nil {
+				return err
+			}
+		case reply := <-flows.done:
+			flows.stop(reply.claim)
+			if err := b.finishWorkflow(ctx, reply, time.Now()); err != nil {
+				return err
+			}
 		case result := <-auditResults:
 			auditing = false
 			now := time.Now()
@@ -426,12 +447,17 @@ func (b *bot) serveTG(ctx context.Context) error {
 				auditResults <- result
 			}()
 		}
+		b.googleNext(ctx, now)
 		qualityChecked := b.sweepDataOps(ctx, now)
 		changed := b.due(now)
-		if b.digestDue(now) || changed || qualityChecked {
+		expiredTools := b.Actions.Expire(now)
+		if b.digestDue(now) || changed || qualityChecked || expiredTools {
 			if e := b.save(); e != nil {
 				return e
 			}
+		}
+		if err := flows.advance(ctx, b, now); err != nil {
+			return err
 		}
 		if !writing {
 			if doc, ok := b.nextArchive(now); ok {

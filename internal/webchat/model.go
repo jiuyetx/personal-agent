@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"personal-agent/internal/chat"
 	"personal-agent/internal/observe"
 )
 
@@ -20,17 +21,37 @@ type ollama struct {
 	endpoint string
 }
 
+type toolCallFunction struct {
+	Index     int             `json:"index"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+type toolCall struct {
+	Type     string           `json:"type"`
+	Function toolCallFunction `json:"function"`
+}
+
 type message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role      string     `json:"role"`
+	Content   string     `json:"content"`
+	ToolCalls []toolCall `json:"tool_calls,omitempty"`
+	ToolName  string     `json:"tool_name,omitempty"`
 }
 
 var errModel = errors.New("model unavailable")
 
-func promptMessages(history []turn, question string, memories []memoryEntry) []message {
-	messages := []message{{"system", "You are a chat assistant. You have no tools or access to files, notes, accounts or other conversations."}}
-	if block := memoryPrompt(memories); block != "" {
-		messages = append(messages, message{"system", block})
+// promptMessages builds the one-shot prompt. With agent=true the system text
+// switches to the tool-loop prompt and long-term memories are not inlined:
+// the model can fetch them through the memory tools instead.
+func promptMessages(history []turn, question string, memories []memoryEntry, agent bool) []message {
+	system := "You are a chat assistant. You have no tools or access to files, notes, accounts or other conversations."
+	if agent {
+		system = chat.ToolSystemPrompt
+	}
+	messages := []message{{Role: "system", Content: system}}
+	if block := memoryPrompt(memories); !agent && block != "" {
+		messages = append(messages, message{Role: "system", Content: block})
 	}
 	// Include only complete, recent turns within a separate prompt budget.
 	budget := 32 << 10
@@ -44,9 +65,9 @@ func promptMessages(history []turn, question string, memories []memoryEntry) []m
 		i--
 	}
 	for _, t := range history[i:] {
-		messages = append(messages, message{"user", t.Question}, message{"assistant", t.Answer})
+		messages = append(messages, message{Role: "user", Content: t.Question}, message{Role: "assistant", Content: t.Answer})
 	}
-	messages = append(messages, message{"user", question})
+	messages = append(messages, message{Role: "user", Content: question})
 	return messages
 }
 
@@ -71,26 +92,35 @@ func memoryPrompt(memories []memoryEntry) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-func (m ollama) complete(ctx context.Context, body []byte, emit func(string) error) (string, error) {
+func (m ollama) post(ctx context.Context, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", m.endpoint+"/api/chat", bytes.NewReader(body))
 	if err != nil {
-		return "", errModel
+		return nil, errModel
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := m.client.Do(req)
 	if err != nil {
-		return "", errModel
+		return nil, errModel
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
 		if resp.StatusCode == 429 {
 			observe.Failure(ctx, "busy")
-			return "", errBusy
+			return nil, errBusy
 		} else if resp.StatusCode == 404 {
 			observe.Failure(ctx, "not_ready")
 		}
-		return "", errModel
+		return nil, errModel
 	}
+	return resp, nil
+}
+
+func (m ollama) complete(ctx context.Context, body []byte, emit func(string) error) (string, error) {
+	resp, err := m.post(ctx, body)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
 	if emit != nil {
 		return streamModel(ctx, resp.Body, emit)
 	}
@@ -102,6 +132,91 @@ func (m ollama) complete(ctx context.Context, body []byte, emit func(string) err
 	}
 	observe.Usage(ctx, result.Prompt, result.Completion)
 	return result.Message.Content, nil
+}
+
+// ollamaTool is the wire form of chat.ToolSpec.
+type ollamaTool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
+}
+
+func ollamaSpecs(specs []chat.ToolSpec) []ollamaTool {
+	out := make([]ollamaTool, 0, len(specs))
+	for _, s := range specs {
+		var t ollamaTool
+		t.Type = "function"
+		t.Function.Name = s.Name
+		t.Function.Description = s.Description
+		t.Function.Parameters = s.Parameters
+		out = append(out, t)
+	}
+	return out
+}
+
+// toolMessages rebuilds the exchange history for one tool-loop round: each
+// executed call becomes an assistant tool_calls message followed by its tool
+// result message, matching the Ollama /api/chat protocol.
+func toolMessages(results []chat.ToolResult) []message {
+	msgs := make([]message, 0, len(results)*2)
+	for _, res := range results {
+		args := res.Call.Arguments
+		if !json.Valid(args) || len(bytes.TrimSpace(args)) == 0 || bytes.TrimSpace(args)[0] != '{' {
+			args = json.RawMessage(`{}`)
+		}
+		msgs = append(msgs,
+			message{Role: "assistant", Content: "", ToolCalls: []toolCall{{
+				Type:     "function",
+				Function: toolCallFunction{Name: res.Call.Name, Arguments: args},
+			}}},
+			message{Role: "tool", ToolName: res.Call.Name, Content: res.Output})
+	}
+	return msgs
+}
+
+// completeTools performs one non-streaming tool-loop round. The request body
+// is built by the caller; this only validates and decodes the reply.
+func (m ollama) completeTools(ctx context.Context, body []byte) (chat.ToolReply, error) {
+	resp, err := m.post(ctx, body)
+	if err != nil {
+		return chat.ToolReply{}, err
+	}
+	defer resp.Body.Close()
+	var result modelChunk
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	if err != nil || json.Unmarshal(raw, &result) != nil || !result.Done || result.Error != "" || result.Message.Role != "assistant" {
+		return chat.ToolReply{}, errModel
+	}
+	observe.Usage(ctx, result.Prompt, result.Completion)
+	if len(result.Message.ToolCalls) > 0 {
+		reply := chat.ToolReply{}
+		for _, call := range result.Message.ToolCalls {
+			if call.Type != "function" || call.Function.Name == "" {
+				return chat.ToolReply{}, errModel
+			}
+			args := call.Function.Arguments
+			// Some models serialize arguments as a JSON string; unwrap once.
+			var encoded string
+			if len(args) > 0 && args[0] == '"' && json.Unmarshal(args, &encoded) == nil {
+				args = json.RawMessage(encoded)
+			}
+			if len(bytes.TrimSpace(args)) == 0 {
+				args = json.RawMessage(`{}`)
+			}
+			reply.Calls = append(reply.Calls, chat.ToolCall{Name: call.Function.Name, Arguments: args})
+			if len(reply.Calls) > 8 {
+				return chat.ToolReply{}, errModel
+			}
+		}
+		return reply, nil
+	}
+	if strings.TrimSpace(result.Message.Content) == "" || len(result.Message.Content) > 32<<10 {
+		return chat.ToolReply{}, errModel
+	}
+	return chat.ToolReply{Answer: result.Message.Content}, nil
 }
 
 type modelChunk struct {

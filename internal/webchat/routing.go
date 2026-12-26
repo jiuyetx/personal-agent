@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"personal-agent/internal/budget"
+	"personal-agent/internal/chat"
 	"personal-agent/internal/observe"
 )
 
@@ -46,11 +47,46 @@ func (s *server) settle(owner int64, n, actual int) {
 	}
 }
 
-func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q string, emit func(string) error) (string, error) {
+// modelRound performs one bounded upstream call: daily reservation, shared
+// limiter, then fn. fn reports token usage through observe and returns the
+// reply plus an estimate of its output size for budget settlement.
+func (s *server) modelRound(ctx context.Context, owner int64, tier, reason string, size int, fallback bool, emitted *bool,
+	fn func(context.Context) (string, int, error)) (string, error) {
+	var text string
+	_, err := observe.Invoke(ctx, tier, reason, size, fallback, func(sub context.Context) (string, error) {
+		reserved := observe.Estimate(size) + 2048
+		if !s.reserve(owner, reserved) {
+			return "", observe.ErrBudget
+		}
+		dbSettle, ok := s.limiter.Acquire(sub, budget.Estimate(size))
+		if !ok {
+			s.settle(owner, reserved, 0)
+			return "", budget.ErrBudget
+		}
+		answer, estimate, err := fn(sub)
+		text = answer
+		// When no completion counters arrived, retain the reservation on a
+		// partial stream. Never refund interrupted output as a free completion.
+		used := observe.CurrentUsage(sub, estimate)
+		if err != nil && emitted != nil && *emitted {
+			used = max(used, reserved)
+		}
+		s.settle(owner, reserved, used)
+		if err != nil && (emitted == nil || !*emitted) {
+			dbSettle(0)
+		} else {
+			dbSettle(used)
+		}
+		return answer, err
+	})
+	return text, err
+}
+
+func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q, conv string, emit func(string) error) (string, error) {
 	ctx = observe.New(ctx, "web", t.ID, t.Start)
 	defer func() { t.Calls = observe.Snapshot(ctx, 200).Calls }()
 	reason := observe.Decide("", q, len(h) > 0)
-	messages := promptMessages(h, q, memories)
+	messages := promptMessages(h, q, memories, false)
 	emitted := false
 	if emit != nil {
 		send := emit
@@ -61,31 +97,9 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 		if err != nil {
 			return "", errModel
 		}
-		size := len(body)
-		return observe.Invoke(ctx, tier, reason, size, fallback, func(sub context.Context) (string, error) {
-			reserved := observe.Estimate(size) + 2048
-			if !s.reserve(owner, reserved) {
-				return "", observe.ErrBudget
-			}
-			dbSettle, ok := s.limiter.Acquire(sub, budget.Estimate(size))
-			if !ok {
-				s.settle(owner, reserved, 0)
-				return "", budget.ErrBudget
-			}
+		return s.modelRound(ctx, owner, tier, reason, len(body), fallback, &emitted, func(sub context.Context) (string, int, error) {
 			answer, err := s.model.complete(sub, body, emit)
-			// When no completion counters arrived, retain the reservation on a
-			// partial stream. Never refund interrupted output as a free completion.
-			used := observe.CurrentUsage(sub, len(answer))
-			if err != nil && emitted {
-				used = max(used, reserved)
-			}
-			s.settle(owner, reserved, used)
-			if err != nil && !emitted {
-				dbSettle(0)
-			} else {
-				dbSettle(used)
-			}
-			return answer, err
+			return answer, len(answer), err
 		})
 	}
 	fast := s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
@@ -95,5 +109,66 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 			return answer, e
 		}
 	}
+	// The tool loop runs on the primary model only: it multiplies upstream
+	// calls, which is the wrong trade for the cheap fast tier. If the
+	// endpoint rejects the tool protocol (old relay, unsupported model), fall
+	// back to the one-shot path.
+	if s.tools && s.store != nil {
+		answer, e := s.inferTools(ctx, t, owner, h, q, conv, reason)
+		if e == nil {
+			if emit != nil {
+				// Tool rounds are non-streaming; deliver the final answer as
+				// one delta so SSE clients still get meta/delta/done.
+				if err := emit(answer); err != nil {
+					return "", err
+				}
+			}
+			return answer, nil
+		}
+		if ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
+			return "", e
+		}
+	}
 	return attempt("primary", s.model.model, fast)
+}
+
+// inferTools runs the chat.Agent loop against Ollama's native tool calling.
+// Every round is a separate bounded upstream call; the agent feeds tool
+// results back until the model produces a final answer.
+func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn, q, conv, reason string) (string, error) {
+	base := promptMessages(h, q, nil, true)
+	tools := s.agentTools(owner, conv)
+	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
+		messages := append([]message{}, base...)
+		messages = append(messages, toolMessages(tr.Results)...)
+		payload := map[string]any{"model": s.model.model, "messages": messages, "stream": false, "think": false, "options": map[string]int{"num_predict": 2048}}
+		if len(tr.Tools) > 0 {
+			payload["tools"] = ollamaSpecs(tr.Tools)
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return chat.ToolReply{}, errModel
+		}
+		var reply chat.ToolReply
+		_, err = s.modelRound(ctx, owner, "primary", reason, len(body), false, nil, func(sub context.Context) (string, int, error) {
+			r, e := s.model.completeTools(sub, body)
+			reply = r
+			// Estimate output from the serialized reply when upstream sent no
+			// counters; Usage() already recorded real counters when present.
+			estimate := len(r.Answer)
+			for _, c := range r.Calls {
+				estimate += len(c.Name) + len(c.Arguments)
+			}
+			return r.Answer, estimate, e
+		})
+		return reply, err
+	}
+	agent := &chat.Agent{Chat: chat.ToolChatFunc(round), Tools: tools}
+	var answer string
+	err := t.step("tools.loop", func() error {
+		var e error
+		answer, e = agent.Reply(ctx, chat.Request{Question: q})
+		return e
+	})
+	return answer, err
 }

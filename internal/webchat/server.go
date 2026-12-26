@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"personal-agent/internal/budget"
+	"personal-agent/internal/chat"
 	"personal-agent/internal/observe"
 	"personal-agent/internal/policy"
 )
@@ -307,22 +308,24 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		return nil, errDenied
 	}
 
-	var history []turn
-	revision := int64(1)
+	// Load history before any stream starts so a missing conversation still
+	// answers with the plain HTTP error contract.
+	var snap chat.Snapshot
 	if err := t.step("history", func() error {
 		if q.ID == "" {
 			q.ID = randomID()
 			return nil
 		}
-		var err error
-		history, err = s.store.history(ctx, owner, q.ID, 0)
-		if err == nil {
-			revision = history[len(history)-1].Revision + 1
+		history, err := s.store.history(ctx, owner, q.ID, 0)
+		if err != nil {
+			return err
 		}
-		return err
+		snap = snapshotOf(history)
+		return nil
 	}); err != nil {
 		return nil, err
 	}
+	revision := snap.Revision + 1
 
 	text, remember := rememberText(q.Message)
 	if remember && utf8.RuneCountInString(text) > memoryContentRunes {
@@ -339,19 +342,6 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		defer stop()
 		emit = stream.delta
 	}
-	var memories []memoryEntry
-	if !remember {
-		// Memory is best-effort context: an unreadable store never blocks a reply.
-		_ = t.step("memory", func() error {
-			var err error
-			memories, err = s.store.memories(ctx, owner)
-			if err == nil {
-				memories = rankMemories(memories, q.Message, memoryPromptCount)
-			}
-			return err
-		})
-	}
-	var answer string
 	if remember {
 		if err := t.step("memory.remember", func() error {
 			_, err := s.store.addMemory(ctx, owner, text, q.ID)
@@ -359,29 +349,27 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		}); err != nil {
 			return nil, err
 		}
-		answer = rememberAnswer
 		if emit != nil {
-			if err := emit(answer); err != nil {
+			if err := emit(rememberAnswer); err != nil {
 				return nil, err
 			}
 		}
-	} else if err := t.step("ollama.chat", func() error {
-		var err error
-		answer, err = s.infer(ctx, t, owner, history, memories, q.Message, q.ID, emit)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := t.step("commit", func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return s.store.appendTurn(ctx, owner, q.ID, turn{revision, q.Message, rememberAnswer})
+		}); err != nil {
+			return nil, err
 		}
-		return err
-	}); err != nil {
+		return &chatResult{ID: q.ID, Revision: revision, Answer: rememberAnswer, TraceID: t.ID}, nil
+	}
+	// The shared chat.Service pipeline loads memories, calls the model
+	// (one-shot or the agent tool loop) and commits the turn. Its stages map
+	// back onto the same trace labels as before.
+	answer, committed, err := s.chatService(t, owner, q.ID, &snap, emit).Reply(ctx, q.Message, nil)
+	if err != nil {
 		return nil, err
 	}
-	if err := t.step("commit", func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return s.store.appendTurn(ctx, owner, q.ID, turn{revision, q.Message, answer})
-	}); err != nil {
-		return nil, err
-	}
-	return &chatResult{ID: q.ID, Revision: revision, Answer: answer, TraceID: t.ID}, nil
+	return &chatResult{ID: q.ID, Revision: committed, Answer: answer, TraceID: t.ID}, nil
 }

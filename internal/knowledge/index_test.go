@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"personal-agent/internal/semantic"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestIndex(t *testing.T) {
@@ -60,6 +62,73 @@ func TestReloadAndRejectBrokenIndex(t *testing.T) {
 	if _, err := i.Read("a"); err == nil {
 		t.Fatal("stale entry after refresh")
 	}
+}
+
+func TestIndexRowsCache(t *testing.T) {
+	i := Index{File: filepath.Join(t.TempDir(), "index.jsonl")}
+	row := func(id string) string {
+		return `{"id":"` + id + `","title":"测试","path":"` + id + `.md","text":"内容"}`
+	}
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(i.File, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(row("a"))
+	if _, err := i.Load(); err != nil {
+		t.Fatal(err)
+	}
+	before := indexReads.Load()
+	for range 3 {
+		if _, err := i.Load(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := indexReads.Load(); got != before {
+		t.Fatalf("cache miss: reads %d -> %d", before, got)
+	}
+	write(row("b") + "\n" + row("c"))
+	notes, err := i.Load()
+	if err != nil || len(notes) != 2 {
+		t.Fatal(notes, err)
+	}
+	if got := indexReads.Load(); got != before+1 {
+		t.Fatalf("stat change must re-read, reads %d -> %d", before, got)
+	}
+	// Same size with a newer mtime must also invalidate.
+	write(row("d") + "\n" + row("e"))
+	future := time.Now().Add(time.Second)
+	if err := os.Chtimes(i.File, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := i.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if got := indexReads.Load(); got != before+2 {
+		t.Fatalf("mtime change must re-read, reads %d -> %d", before, got)
+	}
+}
+
+func TestIndexRowsCacheConcurrent(t *testing.T) {
+	i := Index{File: filepath.Join(t.TempDir(), "index.jsonl")}
+	if err := os.WriteFile(i.File, []byte(`{"id":"a","title":"测试","path":"a.md","text":"内容"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				if _, err := i.Load(); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestRanking(t *testing.T) {

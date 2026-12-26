@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -46,11 +49,81 @@ func (i Index) Load() ([]Note, error) {
 }
 
 func (i Index) loadRows() ([]Note, error) {
+	path, err := filepath.Abs(i.File)
+	if err != nil {
+		path = i.File
+	}
+	if st, err := os.Stat(path); err == nil {
+		if rows, ok := indexRows.get(path, st); ok {
+			return rows, nil
+		}
+		rows, err := i.readRows()
+		if err != nil {
+			return nil, err
+		}
+		indexRows.put(path, st, rows)
+		return rows, nil
+	}
+	return i.readRows()
+}
+
+// indexReads counts file scans; tests use it to prove cache hits.
+var indexReads atomic.Int64
+
+type rowsEntry struct {
+	modTime time.Time
+	size    int64
+	rows    []Note
+	at      time.Time
+}
+
+// indexRows caches parsed rows by absolute path, keyed on file stat so an
+// atomically replaced index is re-read. Index is a value type, so the cache
+// lives at package level.
+var indexRows = &rowsCache{entries: make(map[string]rowsEntry)}
+
+type rowsCache struct {
+	sync.Mutex
+	entries map[string]rowsEntry
+}
+
+const indexRowsMax = 8
+
+func (c *rowsCache) get(path string, st os.FileInfo) ([]Note, bool) {
+	c.Lock()
+	defer c.Unlock()
+	e, ok := c.entries[path]
+	if !ok || !e.modTime.Equal(st.ModTime()) || e.size != st.Size() {
+		return nil, false
+	}
+	e.at = time.Now()
+	c.entries[path] = e
+	return e.rows, true
+}
+
+func (c *rowsCache) put(path string, st os.FileInfo, rows []Note) {
+	c.Lock()
+	defer c.Unlock()
+	if _, ok := c.entries[path]; !ok && len(c.entries) >= indexRowsMax {
+		var oldest string
+		var oldestAt time.Time
+		for p, e := range c.entries {
+			if oldest == "" || e.at.Before(oldestAt) {
+				oldest, oldestAt = p, e.at
+			}
+		}
+		delete(c.entries, oldest)
+	}
+	c.entries[path] = rowsEntry{modTime: st.ModTime(), size: st.Size(), rows: rows, at: time.Now()}
+}
+
+func (i Index) readRows() ([]Note, error) {
 	f, err := os.Open(i.File)
 	if err != nil {
 		return nil, fmt.Errorf("打开 Obsidian 索引失败，请检查 -index 或刷新知识库：%w", err)
 	}
 	defer f.Close()
+	indexReads.Add(1)
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 4<<20)
 	seen := make(map[string]bool)

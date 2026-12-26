@@ -127,6 +127,10 @@ type fakeStore struct {
 	storage
 	committed int
 	fail      error
+	mems      []memoryEntry
+	memErr    error
+	hits      []searchHit
+	searchQ   string
 }
 
 func (f *fakeStore) history(_ context.Context, owner int64, id string, before int64) ([]turn, error) {
@@ -141,6 +145,30 @@ func (f *fakeStore) appendTurn(_ context.Context, owner int64, id string, v turn
 	}
 	f.committed++
 	return nil
+}
+func (f *fakeStore) memories(context.Context, int64) ([]memoryEntry, error) {
+	return f.mems, f.memErr
+}
+func (f *fakeStore) addMemory(_ context.Context, owner int64, content, conversation string) (memoryEntry, error) {
+	if f.memErr != nil {
+		return memoryEntry{}, f.memErr
+	}
+	e := memoryEntry{ID: randomID(), Content: content, Conversation: conversation, Created: time.Now(), Updated: time.Now()}
+	f.mems = append([]memoryEntry{e}, f.mems...)
+	return e, nil
+}
+func (f *fakeStore) removeMemory(_ context.Context, owner int64, id string) error {
+	for i, m := range f.mems {
+		if m.ID == id {
+			f.mems = append(f.mems[:i], f.mems[i+1:]...)
+			return nil
+		}
+	}
+	return errMissing
+}
+func (f *fakeStore) search(_ context.Context, owner int64, query string) ([]searchHit, error) {
+	f.searchQ = query
+	return f.hits, nil
 }
 
 func TestChatIsolationAndTraces(t *testing.T) {

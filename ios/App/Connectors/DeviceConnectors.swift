@@ -153,22 +153,48 @@ final class DeviceConnections {
         (.appleExerciseTime, "锻炼时间", .minute(), "分钟", "figure.run")
     ]
 
-    /// Answers a server-side device tool call during chat. The returned text
-    /// goes to the cloud model, so it stays a compact data summary. Errors are
-    /// reported as text so the model can explain the missing data itself.
-    func deviceTool(_ tool: String) async -> String {
+    static func activityTypes(for question: String) -> Set<HKQuantityTypeIdentifier> {
+        let text = question.lowercased()
+        var types: Set<HKQuantityTypeIdentifier> = []
+        if ["步数", "步數", "多少步", "几步", "幾步", "steps", "step count"].contains(where: text.contains) {
+            types.insert(.stepCount)
+        }
+        if ["距离", "多远", "公里", "千米", "distance", "miles", "kilometer"].contains(where: text.contains) {
+            types.insert(.distanceWalkingRunning)
+        }
+        if ["能量", "热量", "卡路里", "大卡", "千卡", "calories", "kcal", "energy"].contains(where: text.contains) {
+            types.insert(.activeEnergyBurned)
+        }
+        if ["锻炼", "运动时间", "运动时长", "exercise"].contains(where: text.contains) {
+            types.insert(.appleExerciseTime)
+        }
+        return types.isEmpty ? Set(metrics.map { $0.0 }) : types
+    }
+
+    static func activityResult(_ rows: [ActivityMetric], approve: (String) async -> Bool) async -> String {
+        guard rows.contains(where: { $0.value != nil }) else {
+            let names = rows.map(\.title).joined(separator: "、")
+            return "今天的\(names)暂无数据。可能没有记录或未允许读取，请在「健康」App 中检查对应权限。"
+        }
+        let summary = rows.map { metric in
+            guard let value = metric.value else { return "\(metric.title)：暂无数据" }
+            let number = value.formatted(.number.grouping(.never).precision(.fractionLength(0...2)))
+            return "\(metric.title)：\(number) \(metric.unit)"
+        }.joined(separator: "\n")
+        guard await approve(summary), !Task.isCancelled else {
+            return "用户本次没有分享健康数据，请勿推测数值或重复请求。"
+        }
+        return "iPhone 健康（今天）\n" + summary
+    }
+
+    /// Only approved values leave the device. Unavailable data is never zero.
+    func deviceTool(_ tool: String, question: String, approveHealth: (String) async -> Bool) async -> String {
         refreshPermissions()
         do {
             switch tool {
             case "device_activity":
-                try requireAccess(.health)
-                let rows = try await today()
-                var lines = ["iPhone HealthKit today:"]
-                for metric in rows {
-                    let value = metric.value.map { $0.formatted(.number.precision(.fractionLength(0...2))) } ?? "no data"
-                    lines.append("- \(metric.title): \(value) \(metric.unit)")
-                }
-                return lines.joined(separator: "\n")
+                let rows = try await today(types: Self.activityTypes(for: question))
+                return await Self.activityResult(rows, approve: approveHealth)
             case "device_events":
                 try requireAccess(.events)
                 let rows = try upcoming()
@@ -200,7 +226,7 @@ final class DeviceConnections {
         }
     }
 
-    func today() async throws -> [ActivityMetric] {
+    func today(types: Set<HKQuantityTypeIdentifier>? = nil) async throws -> [ActivityMetric] {
         try requireAccess(.health)
         let health = HKHealthStore()
         let now = Date.now
@@ -208,6 +234,7 @@ final class DeviceConnections {
                                                  options: .strictStartDate)
         var results: [ActivityMetric] = []
         for (id, title, unit, label, symbol) in Self.metrics {
+            if let types, !types.contains(id) { continue }
             guard let type = HKObjectType.quantityType(forIdentifier: id) else { continue }
             try Task.checkCancellation()
             let query = HKStatisticsQueryDescriptor(predicate: .quantitySample(type: type, predicate: range),
@@ -340,7 +367,10 @@ struct DeviceConnectorView: View {
                     }
                 }
             } footer: {
-                Label("默认仅在本机展示；对话中被 Agent 按需读取的数据会发送给云端模型。", systemImage: "iphone")
+                Label(kind == .health
+                      ? "在这里查看的数据仅保留在本机。对话中会先显示要发送的指标，确认后才发给云端模型。"
+                      : "在这里查看的数据仅保留在本机。对话中按需读取的数据会发送给云端模型。",
+                      systemImage: "iphone")
             }
             if let problem { Text(problem).foregroundStyle(.secondary) }
             if connected {

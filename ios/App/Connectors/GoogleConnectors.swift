@@ -129,7 +129,7 @@ final class GoogleConnections {
     static func explain(_ error: Error, checkingService: Bool = false) -> String {
         switch error as? AgentError {
         case .http(404) where !checkingService: "账号或内容已不存在，请刷新后重试。"
-        case .http(404), .http(501): "云端尚未启用 Google 连接器，请检查服务版本和 OAuth 配置。"
+        case .http(404), .http(501): "云端尚未启用 Gmail 和 Google 日历。这不影响 iPhone 的健康、日历和提醒事项。"
         case .http(428): "Google 授权已失效或不完整，请重新连接对应账号。"
         case .http(403): "授权不足，或登录账号已变化。请核对当前连接。"
         case .http(409): "操作已处理或失效，请刷新后核对结果。"

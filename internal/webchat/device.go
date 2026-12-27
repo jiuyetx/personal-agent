@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"strings"
 	"time"
 
 	"personal-agent/internal/chat"
@@ -31,6 +32,24 @@ var deviceToolNames = map[string]bool{
 	"device_activity":  true,
 	"device_events":    true,
 	"device_reminders": true,
+}
+
+// This is a routing hint only. The model still chooses a tool, and the phone
+// checks the connector and permission before reading any data.
+func mayNeedDevice(q string) bool {
+	q = strings.ToLower(q)
+	for _, term := range []string{
+		"步数", "步數", "多少步", "几步", "幾步", "走了", "走多远", "跑了", "公里", "运动距离",
+		"活动能量", "消耗", "卡路里", "千卡", "大卡", "锻炼", "运动时长", "健康数据", "今日活动",
+		"日历", "日程", "行程", "会议", "安排", "提醒", "待办", "待辦",
+		"steps", "walked", "distance", "exercise", "calories", "active energy", "healthkit",
+		"calendar", "schedule", "meeting", "reminder", "to-do", "todo",
+	} {
+		if strings.Contains(q, term) {
+			return true
+		}
+	}
+	return false
 }
 
 // deviceRoundTrip emits one device_request event and blocks until the client
@@ -73,9 +92,9 @@ func (s *server) deviceRoundTrip(ctx context.Context, owner int64, events func(s
 
 // deviceTools returns the client-executed tools offered only to streaming
 // iOS chat requests (the X-Webchat-Device header opts in).
-func (s *server) deviceTools(owner int64, events func(string, any) error) []chat.Tool {
+func (s *server) deviceTools(t *trace, owner int64, events func(string, any) error) []chat.Tool {
 	specs := []struct{ name, description string }{
-		{"device_activity", "Read the user's iPhone HealthKit summary for today: steps, walking/running distance, active energy and exercise time. Only available while the user chats from the iPhone app."},
+		{"device_activity", "Read today's iPhone HealthKit steps, walking/running distance, active energy and exercise time. For the user's own activity today, always use this tool before answering. Report only returned values. Missing data is not zero. Do not retry if sharing is declined."},
 		{"device_events", "List the user's iPhone system calendar events for the next seven days. Only available while the user chats from the iPhone app."},
 		{"device_reminders", "List the user's incomplete iPhone reminders. Only available while the user chats from the iPhone app."},
 	}
@@ -91,7 +110,14 @@ func (s *server) deviceTools(owner int64, events func(string, any) error) []chat
 				if decodeStrict(raw, &args) != nil {
 					return "", errInvalid
 				}
-				return s.deviceRoundTrip(ctx, owner, events, name)
+				var result string
+				// Keep the metric, tool name and device response out of the trace.
+				err := t.step("device.roundtrip", func() error {
+					var err error
+					result, err = s.deviceRoundTrip(ctx, owner, events, name)
+					return err
+				})
+				return result, err
 			},
 		})
 	}

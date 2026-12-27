@@ -144,9 +144,9 @@ func isJSONObjectRaw(raw json.RawMessage) bool {
 	return len(raw) > 0 && raw[0] == '{' && json.Valid(raw)
 }
 
-// validToolSpecs accepts 1-8 well-formed function specs with unique names.
+// Webchat can offer three memory/history, four Google and three iOS tools.
 func validToolSpecs(raws []json.RawMessage, out *[]toolSpec) bool {
-	if len(raws) == 0 || len(raws) > 8 {
+	if len(raws) == 0 || len(raws) > 10 {
 		return false
 	}
 	seen := map[string]bool{}
@@ -400,6 +400,14 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) {
 				} else {
 					m = message{Role: plain.Role, Content: plain.Content}
 				}
+			}
+		}
+		// Native Ollama emits function calls without a type. Normalize those
+		// on the provider side only; incoming Webchat requests stay strict.
+		for i := range m.ToolCalls {
+			call := &m.ToolCalls[i]
+			if call.Type == "" && toolNamePattern.MatchString(call.Function.Name) && isJSONObjectRaw(call.Function.Arguments) {
+				call.Type = "function"
 			}
 		}
 		total += len(m.Content)

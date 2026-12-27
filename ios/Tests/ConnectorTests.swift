@@ -1,4 +1,5 @@
 import Foundation
+import HealthKit
 import Testing
 @testable import PersonalAgent
 
@@ -110,6 +111,42 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
     #expect(throws: AgentError.self) { try device.upcoming() }
     device.disconnect(.health)
     #expect(!device.enabled.contains(.health))
+}
+
+@Test @MainActor func deviceHealthOnlySharesRequestedAndApprovedMetrics() async throws {
+    #expect(DeviceConnections.activityTypes(for: "我今天走了多少步") == [.stepCount])
+    #expect(DeviceConnections.activityTypes(for: "How many steps today?") == [.stepCount])
+    #expect(DeviceConnections.activityTypes(for: "今天的步数和活动能量") == [.stepCount, .activeEnergyBurned])
+    #expect(DeviceConnections.activityTypes(for: "走了多远") == [.distanceWalkingRunning])
+    func steps(_ value: Double?) -> ActivityMetric {
+        ActivityMetric(id: "steps", title: "步数", value: value, unit: "步", symbol: "figure.walk")
+    }
+    let missing = await DeviceConnections.activityResult([steps(nil)]) { _ in
+        Issue.record("No health data to share")
+        return true
+    }
+    #expect(missing.contains("暂无数据") && !missing.contains("0 步"))
+    let zero = await DeviceConnections.activityResult([steps(0)]) { _ in true }
+    #expect(zero.contains("0 步"))
+    let declined = await DeviceConnections.activityResult([steps(4321)]) { _ in false }
+    #expect(!declined.contains("4321"))
+    let model = ChatViewModel()
+    for allow in [true, false] {
+        let pending = Task { @MainActor in
+            await DeviceConnections.activityResult([steps(4321)], approve: model.approveHealth)
+        }
+        for _ in 0..<100 where model.healthPreview == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.healthPreview == "步数：4321 步")
+        model.respondToHealthRequest(allow: allow)
+        let result = await pending.value
+        #expect(result.contains("4321") == allow)
+        #expect(model.healthPreview == nil)
+    }
+    let cancelled = Task { await model.approveHealth("test") }
+    for _ in 0..<100 where model.healthPreview == nil { try await Task.sleep(for: .milliseconds(10)) }
+    cancelled.cancel()
+    #expect(await cancelled.value == false)
+    #expect(model.healthPreview == nil)
 }
 
 @Test func dailyDigestUsesLocalDayAndBoundedPreviewsOnly() throws {

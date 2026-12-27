@@ -13,6 +13,7 @@ final class ChatViewModel {
     private(set) var partial = ""
     private(set) var expired = false
     private(set) var needsRefresh = false
+    private(set) var healthPreview: String?
     var draft = ""
     var problem: String?
     var busy: Bool { generating || loading }
@@ -20,10 +21,36 @@ final class ChatViewModel {
 
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private lazy var device = DeviceConnections()
+    @ObservationIgnored private var healthDecision: AsyncStream<Bool>.Continuation?
 
     init(api: Webchat? = nil, session: CloudSession? = nil) {
         self.api = api
         self.session = session
+    }
+
+    func approveHealth(_ preview: String) async -> Bool {
+        guard !Task.isCancelled, healthDecision == nil else { return false }
+        let (decisions, responder) = AsyncStream<Bool>.makeStream()
+        healthDecision = responder
+        healthPreview = preview
+        // Leave enough time to send a decline before Webchat's 30s timeout.
+        let timeout = Task {
+            try? await Task.sleep(for: .seconds(23))
+            responder.finish()
+        }
+        defer {
+            timeout.cancel()
+            responder.finish()
+            healthDecision = nil
+            healthPreview = nil
+        }
+        for await decision in decisions { return decision && !Task.isCancelled }
+        return false
+    }
+
+    func respondToHealthRequest(allow: Bool) {
+        healthDecision?.yield(allow)
+        healthDecision?.finish()
     }
 
     func send() {
@@ -44,8 +71,14 @@ final class ChatViewModel {
             }
             do {
                 try Task.checkCancellation()
+                var healthResult: String?
                 let receipt = try await api.chat(session, id: conversationID, message: message,
-                    device: { call in await device.deviceTool(call.tool) }) { [weak self] text in
+                    device: { [self] call in
+                        if call.tool == "device_activity", let healthResult { return healthResult }
+                        let result = await device.deviceTool(call.tool, question: message, approveHealth: approveHealth)
+                        if call.tool == "device_activity" { healthResult = result }
+                        return result
+                    }) { [weak self] text in
                     self?.partial += text
                 }
                 try Task.checkCancellation()

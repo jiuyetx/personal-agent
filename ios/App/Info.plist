@@ -7,7 +7,7 @@
     <key>NSRemindersFullAccessUsageDescription</key>
     <string>查看未完成的提醒事项，按你的操作新建或完成提醒。</string>
     <key>NSHealthShareUsageDescription</key>
-    <string>在本机显示今天的步数、步行和跑步距离、活动能量和锻炼时间。不会将健康数据发送到云端。</string>
+    <string>在本机查看今天的步数、步行和跑步距离、活动能量和锻炼时间。在对话中，经你确认后将所选指标发送给云端模型，回复会保存在对话历史中。</string>
     <key>CFBundleURLTypes</key>
     <array><dict>
         <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).login</string>

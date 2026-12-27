@@ -138,6 +138,41 @@ func TestRelayToolCalling(t *testing.T) {
 	}
 }
 
+func TestRelayOllamaNativeToolCall(t *testing.T) {
+	p := newRelay(sampleModel)
+	p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		// Native Ollama responses can supply an id and function without a type.
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+			`{"message":{"role":"assistant","content":"","tool_calls":[{"id":"provider-id","function":{"index":0,"name":"device_activity","arguments":{}}}]},"done":true}`))}, nil
+	})
+	w := invoke(p, "POST", "/api/chat", strings.Replace(toolRequest(t), "memory_search", "device_activity", 1))
+	var reply struct{ Message message }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &reply) != nil || len(reply.Message.ToolCalls) != 1 ||
+		reply.Message.ToolCalls[0].Type != "function" || reply.Message.ToolCalls[0].Function.Name != "device_activity" ||
+		strings.Contains(w.Body.String(), "provider-id") {
+		t.Fatal("native function was not forwarded in Webchat format", w.Body)
+	}
+}
+
+func TestRelayAcceptsCombinedWebchatToolSet(t *testing.T) {
+	var specs []json.RawMessage
+	for _, name := range []string{
+		"memory_search", "memory_add", "conversation_search",
+		"google_accounts", "gmail_search", "gmail_read", "google_calendar",
+		"device_activity", "device_events", "device_reminders",
+	} {
+		specs = append(specs, json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":%q,"description":"test","parameters":{"type":"object"}}}`, name)))
+	}
+	var out []toolSpec
+	if !validToolSpecs(specs, &out) || len(out) != len(specs) {
+		t.Fatal("the full iOS and Google tool set was refused")
+	}
+	extra := json.RawMessage(`{"type":"function","function":{"name":"extra","description":"extra","parameters":{"type":"object"}}}`)
+	if validToolSpecs(append(specs, extra), &out) {
+		t.Fatal("accepted more than the maximum tool count")
+	}
+}
+
 func TestRelayToolExchanges(t *testing.T) {
 	p := newRelay(sampleModel)
 	var got input

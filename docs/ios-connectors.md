@@ -1,6 +1,8 @@
 # iOS Google 连接器
 
-Webchat 用户可以分别连接 Gmail 和 Google 日历。每个用户最多有 24 条连接，同一邮箱的两种服务各占一条。用相同服务和邮箱重新授权会替换原连接。个人 CLI 和微信的 Google 配置、数据库和令牌不会被 Webchat 访问。iPhone 的系统日历、提醒和健康数据由 iOS 直接处理，本服务不提供上传接口。
+Webchat 用户可以分别连接 Gmail 和 Google 日历。每个用户最多有 24 条连接，同一邮箱的两种服务各占一条。用相同服务和邮箱重新授权会替换原连接。个人 CLI 和微信的 Google 配置、数据库和令牌不会被 Webchat 访问。iPhone 的系统日历、提醒和健康数据由 iOS 直接处理：连接器页面只在本机展示；聊天时 iOS 可通过 `X-Webchat-Device: ios` 声明支持设备工具，服务端 Agent 按需发出 `device_request` SSE 事件，应用执行后经 `POST /v1/device/tool-result` 回传文本供模型使用。设备数据不写入服务端存储，但会随本次模型上下文和对话历史保存。
+
+聊天 Agent 还内置四个 Google 只读工具（`google_accounts`、`gmail_search`、`gmail_read`、`google_calendar`），直接复用已加密保存的连接令牌，网页端和 iOS 端均可用。多账号时工具返回候选邮箱和连接 ID，由模型在参数中指定 `account`；令牌过期时返回提示用户重新连接的错误文本。发送邮件、修改标签和新建日程仍只走连接器页面的确认流程，不暴露给 Agent。
 
 ## 准备服务
 

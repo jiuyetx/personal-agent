@@ -1,9 +1,9 @@
 // The route runs on the proxied tunnel hostname. Same-host fetch goes to its
 // origin. Never forward OAuth codes, cookies or prompts to the assets binding.
 const pages = new Set(['/', '/chat', '/chat/', '/trace', '/trace/'])
-const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|session|traces(?:\/owners)?|conversations(?:\/(?:search|[0-9a-f]{32}))?|memories(?:\/[0-9a-f]{32})?|tasks(?:\/[0-9a-f]{32})?|grants))$/
+const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|session|traces(?:\/owners)?|conversations(?:\/(?:search|[0-9a-f]{32}))?|memories(?:\/[0-9a-f]{32})?|tasks(?:\/[0-9a-f]{32})?|grants|device\/tool-result))$/
 const exactMethods = new Map([
-  ['/v1/auth/start', 'POST'], ['/v1/auth/finish', 'POST'],
+  ['/v1/auth/start', 'POST'], ['/v1/auth/finish', 'POST'], ['/v1/device/tool-result', 'POST'],
   ['/auth/google/login/callback', 'GET'], ['/auth/apple/login/callback', 'POST'],
   ['/auth/google/connectors/callback', 'GET'], ['/v1/connectors/accounts', 'GET'],
   ...['connect','finish','disconnect','list','get','modify','prepare','send','events','createEvent'].map(op => ['/v1/connectors/' + op, 'POST'])

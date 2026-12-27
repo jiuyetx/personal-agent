@@ -8,13 +8,20 @@ struct Receipt: Decodable, Sendable, Equatable {
 
 /// Parse bytes before decoding UTF-8 so that a packet boundary never splits a character.
 struct ChatStream {
+    struct DeviceCall: Equatable, Sendable {
+        let requestID: String
+        let tool: String
+    }
+
     enum Event: Equatable {
         case text(String)
+        case device(DeviceCall)
         case done(Receipt)
     }
 
     private struct Meta: Decodable { let conversationId, traceId: String }
     private struct Delta: Decodable { let text: String }
+    private struct DeviceRequest: Decodable { let requestId, tool: String }
     private struct Failure: Decodable { let status: Int }
 
     private let expectedID: String?
@@ -64,6 +71,16 @@ struct ChatStream {
         case "delta":
             guard meta != nil else { throw AgentError.invalidResponse }
             return .text(try decode(Delta.self).text)
+        case "device_request":
+            guard meta != nil else { throw AgentError.invalidResponse }
+            let request = try decode(DeviceRequest.self)
+            guard Webchat.isID(request.requestId),
+                  request.tool.utf8.count <= 64,
+                  request.tool.first?.isASCII == true,
+                  request.tool.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) else {
+                throw AgentError.invalidResponse
+            }
+            return .device(DeviceCall(requestID: request.requestId, tool: request.tool))
         case "done":
             let result = try decode(Receipt.self)
             guard result.traceId == meta?.traceId, result.conversationId == meta?.conversationId,

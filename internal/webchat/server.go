@@ -50,6 +50,9 @@ type server struct {
 	mu         sync.Mutex
 	active     map[int64]bool
 	logins     map[int64]string
+	// deviceCalls holds in-flight client-executed tool calls keyed by request
+	// ID. Entries exist only while a streaming chat waits for the iOS app.
+	deviceCalls map[string]deviceCall
 }
 
 // No environment proxy, cookie jar or cross-origin redirect for either client.
@@ -122,6 +125,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /auth/github", s.auth.login)
 	mux.HandleFunc("GET "+callback, s.auth.finish)
 	mux.HandleFunc("POST /v1/chat", s.chat)
+	mux.HandleFunc("POST /v1/device/tool-result", s.deviceResult)
 	mux.HandleFunc("POST /auth/logout", s.manage)
 	mux.HandleFunc("GET /v1/conversations", s.manage)
 	mux.HandleFunc("GET /v1/conversations/search", s.manage)
@@ -356,6 +360,7 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	}
 
 	var emit func(string) error
+	var events func(string, any) error
 	if wantsStream(r.Header.Get("Accept")) {
 		if err := stream.start(t.ID, q.ID); err != nil {
 			return nil, err
@@ -364,6 +369,7 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		ctx, stop = stream.heartbeat(ctx, 10*time.Second)
 		defer stop()
 		emit = stream.delta
+		events = stream.event
 	}
 	if remember {
 		if err := t.step("memory.remember", func() error {
@@ -387,10 +393,13 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		}
 		return &chatResult{ID: q.ID, Revision: revision, Answer: rememberAnswer, TraceID: t.ID}, nil
 	}
+	// Only the iOS app opts into client-executed device tools; other clients
+	// never receive device_request events they could not answer.
+	device := r.Header.Get("X-Webchat-Device") == "ios"
 	// The shared chat.Service pipeline loads memories, calls the model
 	// (one-shot or the agent tool loop) and commits the turn. Its stages map
 	// back onto the same trace labels as before.
-	answer, committed, err := s.chatService(t, owner, q.ID, &snap, emit).Reply(ctx, q.Message, nil)
+	answer, committed, err := s.chatService(t, owner, q.ID, &snap, emit, events, device).Reply(ctx, q.Message, nil)
 	if err != nil {
 		return nil, err
 	}

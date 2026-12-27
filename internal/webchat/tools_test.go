@@ -153,7 +153,7 @@ func TestInferToolsLoop(t *testing.T) {
 	answer, err := s.infer(context.Background(), tr, 1001, nil, nil, "what tea?", "", func(p string) error {
 		deltas = append(deltas, p)
 		return nil
-	})
+	}, nil, false)
 	if err != nil || answer != "You like green tea." {
 		t.Fatal(answer, err)
 	}
@@ -195,7 +195,7 @@ func TestInferToolsFallbackOnProtocolError(t *testing.T) {
 	s := testServer(t, &fakeStore{}, upstream.URL)
 	s.tools = true
 	tr := &trace{ID: randomID(), Start: time.Now()}
-	answer, err := s.infer(context.Background(), tr, 1001, nil, nil, "hi", "", nil)
+	answer, err := s.infer(context.Background(), tr, 1001, nil, nil, "hi", "", nil, nil, false)
 	if err != nil || answer != "plain answer" {
 		t.Fatal(answer, err)
 	}
@@ -215,7 +215,7 @@ func TestInferToolsDisabled(t *testing.T) {
 	s := testServer(t, &fakeStore{}, upstream.URL)
 	// s.tools defaults to false in tests.
 	tr := &trace{ID: randomID(), Start: time.Now()}
-	if _, err := s.infer(context.Background(), tr, 1001, nil, nil, "hi", "", nil); err != nil {
+	if _, err := s.infer(context.Background(), tr, 1001, nil, nil, "hi", "", nil, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if len(bodies) != 1 || strings.Contains(bodies[0], `"tools"`) {

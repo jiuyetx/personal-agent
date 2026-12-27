@@ -12,7 +12,7 @@
 | [Web 与 Cloudflare Worker](web/README.md) | `web/src/`、`web/edge/worker.js` | 在 `web/` 运行 `npm ci --ignore-scripts`、`npm test`、`npm run test:e2e` |
 | [iOS](ios/README.md) | `ios/PersonalAgent.xcodeproj` | 在 `ios/` 运行 `bash ../.github/ci/ios.sh` |
 
-三个组件共用一套 [CI 与发布流程](docs/ci.md)。PR 运行检查。合并到 main 后，检查通过且生产环境配置齐全时，依次发布 Oracle Cloud 的 Webchat、Agent 和 Cloudflare Worker。iOS 运行模拟器测试及未签名构建。
+[CI 与发布流程](docs/ci.md) 在 PR 和合并到 main 后检查 Go 服务、数据库、Web 和发布脚本。main 检查通过且生产配置齐全时，依次发布 Oracle Cloud 的 Webchat、Agent 和 Cloudflare Worker。iOS 测试和未签名构建在本地 Mac 上按需运行。
 
 ## 快速体验
 

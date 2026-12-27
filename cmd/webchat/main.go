@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"syscall"
 	"time"
@@ -96,10 +98,18 @@ func migrate(ctx context.Context, args []string) error {
 	fs.SetOutput(io.Discard)
 	db := fs.String("db", "", "webchat database name")
 	socket := fs.String("socket", "/var/run/postgresql", "postgres unix socket directory")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *db == "" {
-		return errors.New("usage: webchat migrate --db NAME [--socket DIR]")
+	port := fs.Int("port", 5432, "local PostgreSQL cluster port")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || !filepath.IsAbs(*socket) ||
+		!regexp.MustCompile(`^pa_webchat(_[a-z0-9]+)?$`).MatchString(*db) || *port < 1 || *port > 65535 {
+		return errors.New("usage: webchat migrate --db NAME [--socket DIR] [--port PORT]")
 	}
-	conn, err := pgx.Connect(ctx, fmt.Sprintf("user=postgres dbname=%s host=%s port=5432 sslmode=disable", *db, *socket))
+	cfg, err := pgx.ParseConfig("user=postgres host=/var/run/postgresql dbname=postgres sslmode=disable")
+	if err != nil {
+		return err
+	}
+	cfg.Database, cfg.Host, cfg.Port = *db, *socket, uint16(*port)
+	cfg.Fallbacks = nil
+	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return err
 	}

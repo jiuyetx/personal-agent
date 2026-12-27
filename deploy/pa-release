@@ -6,12 +6,13 @@ import http.client
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 ROOT = Path("/opt/personal-agent")
 EXE = ROOT / "agent"
@@ -86,7 +87,25 @@ def restart_webchat():
     raise RuntimeError("webchat health check failed")
 
 
-def webchat_dbname():
+def migration_target(dsn):
+    # Only forward the isolated database name and local socket port. Never
+    # pass the app's host or credentials to the peer-authenticated migration.
+    if dsn.startswith(("postgres://", "postgresql://")):
+        url = urlsplit(dsn)
+        options = parse_qs(url.query, keep_blank_values=True)
+        name = options.get("dbname", [unquote(url.path.lstrip("/"))])[-1]
+        port = options.get("port", [url.port if url.port is not None else 5432])[-1]
+    else:
+        options = dict(part.split("=", 1) for part in shlex.split(dsn) if "=" in part)
+        name = options.get("dbname", "")
+        port = options.get("port", "5432")
+    if (not re.fullmatch(r"pa_webchat(_[a-z0-9]+)?", name)
+            or not re.fullmatch(r"[0-9]{1,5}", str(port)) or not 1 <= int(port) <= 65535):
+        raise ValueError("invalid local Webchat migration target")
+    return name, str(int(port))
+
+
+def webchat_target():
     # The service keeps its DSN in Environment= or EnvironmentFile= entries.
     values = []
     env = systemctl("show", "-p", "Environment", "--value", service=WEB_SERVICE)
@@ -103,20 +122,16 @@ def webchat_dbname():
         if not match:
             continue
         dsn = match[1].strip("\"'")
-        if dsn.startswith(("postgres://", "postgresql://")):
-            return urlsplit(dsn).path.lstrip("/")
-        found = re.search(r"(?:^|\s)dbname=([^\s]+)", dsn)
-        if found:
-            return found[1]
+        return migration_target(dsn)
     raise RuntimeError("webchat database name not found")
 
 
 def migrate_webchat():
     # The embedded migrations need the superuser; the service role has no DDL.
     # postgres peer-authenticates over the local socket as the postgres OS user.
-    db = webchat_dbname()
+    db, port = webchat_target()
     result = subprocess.run(
-        ["runuser", "-u", "postgres", "--", str(WEBCHAT), "migrate", "--db", db],
+        ["runuser", "-u", "postgres", "--", str(WEBCHAT), "migrate", "--db", db, "--port", port],
         check=False, timeout=120, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, text=True)
     if result.returncode != 0:

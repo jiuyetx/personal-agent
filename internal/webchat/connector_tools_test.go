@@ -53,7 +53,7 @@ func googleFixture(t *testing.T, owner int64, kinds ...string) *server {
 		key:    []byte("0123456789abcdef0123456789abcdef"),
 		config: oauth2.Config{ClientID: "google-client", ClientSecret: "secret",
 			RedirectURL: testOrigin + googleCallbackPath, Endpoint: oauth2.Endpoint{}},
-		flows: map[string]googleFlow{}, previews: map[string]mailPreview{}, active: map[int64]bool{},
+		flows: map[string]googleFlow{}, previews: map[string]mailPreview{}, active: map[int64]bool{}, watches: map[mailWatch]bool{},
 	}
 	return s
 }
@@ -96,7 +96,7 @@ func runTool(t *testing.T, tools []chat.Tool, name, args string) string {
 func TestGoogleConnectorTools(t *testing.T) {
 	s := googleFixture(t, 1001, "gmail", "calendar")
 	fakeGoogleAPI(t, s)
-	tools := s.agentTools(1001, randomID())
+	tools := s.agentTools(1001, randomID(), false)
 	names := map[string]bool{}
 	for _, tool := range tools {
 		names[tool.Name] = true
@@ -122,6 +122,14 @@ func TestGoogleConnectorTools(t *testing.T) {
 		t.Fatal(read)
 	}
 
+	ios := s.agentTools(1001, randomID(), true)
+	classified := runTool(t, ios, "gmail_search", `{"query":"is:unread"}`)
+	detail := runTool(t, ios, "gmail_read", `{"id":"abc123"}`)
+	if !strings.Contains(classified, "category=其他,priority=中") || !strings.Contains(detail, "priority: 中") ||
+		strings.Contains(mail, "priority=") || strings.Contains(read, "priority:") {
+		t.Fatal("iOS triage fields must be scoped to iOS chats", classified, detail)
+	}
+
 	agenda := runTool(t, tools, "google_calendar", `{}`)
 	if !strings.Contains(agenda, "Team sync") || !strings.Contains(agenda, "Room 4") {
 		t.Fatal(agenda)
@@ -131,7 +139,7 @@ func TestGoogleConnectorTools(t *testing.T) {
 func TestGoogleConnectorToolsIsolation(t *testing.T) {
 	s := googleFixture(t, 1001, "gmail")
 	fakeGoogleAPI(t, s)
-	tools := s.agentTools(1002, randomID())
+	tools := s.agentTools(1002, randomID(), false)
 	out := runTool(t, tools, "google_accounts", `{}`)
 	if !strings.Contains(out, "No Google accounts") {
 		t.Fatal(out)
@@ -144,7 +152,7 @@ func TestGoogleConnectorToolsIsolation(t *testing.T) {
 func TestGoogleConnectorAmbiguousAccount(t *testing.T) {
 	s := googleFixture(t, 1001, "gmail", "gmail")
 	fakeGoogleAPI(t, s)
-	tools := s.agentTools(1001, randomID())
+	tools := s.agentTools(1001, randomID(), false)
 	_, err := toolByName(t, tools, "gmail_search").Run(context.Background(), json.RawMessage(`{}`))
 	if err == nil || !strings.Contains(err.Error(), "multiple gmail accounts") {
 		t.Fatal(err)

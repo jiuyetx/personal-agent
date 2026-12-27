@@ -93,7 +93,7 @@ func formatHits(hits []searchHit) string {
 // agentTools returns the tool set for one chat request. conversation is the
 // current conversation ID used as the default memory provenance. Google
 // connector tools (connector_tools.go) join the set when configured.
-func (s *server) agentTools(owner int64, conversation string) []chat.Tool {
+func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.Tool {
 	tools := []chat.Tool{
 		{
 			Name:        "memory_search",
@@ -171,7 +171,7 @@ func (s *server) agentTools(owner int64, conversation string) []chat.Tool {
 		},
 	}
 	if s.googleApps != nil {
-		tools = append(tools, s.googleTools(owner)...)
+		tools = append(tools, s.googleTools(owner, ios)...)
 	}
 	return tools
 }

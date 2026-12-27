@@ -4,12 +4,18 @@ import Observation
 @MainActor @Observable
 final class Account {
     let api: Webchat?
-    private(set) var session: CloudSession?
+    let mailAlerts: MailAlerts
+    private(set) var session: CloudSession? {
+        didSet {
+            if oldValue?.tag != session?.tag { mailAlerts.bind(session?.tag) }
+        }
+    }
     private(set) var busy = false
     var problem: String?
 
-    init(api: Webchat? = Endpoint.configured.map({ Webchat(endpoint: $0) })) {
+    init(api: Webchat? = Endpoint.configured.map({ Webchat(endpoint: $0) }), mailAlerts: MailAlerts = MailAlerts()) {
         self.api = api
+        self.mailAlerts = mailAlerts
     }
 
     func verify(cookie: String? = nil) async {

@@ -11,6 +11,8 @@ struct GmailItem: Decodable, Identifiable, Sendable {
     let starred: Bool
     let unread: Bool
     let inbox: Bool
+    var category: String? = nil
+    var priority: String? = nil
     var date: Date { Date(timeIntervalSince1970: TimeInterval(received) / 1000) }
     var title: String { subject.isEmpty ? "无主题" : subject }
 }
@@ -49,6 +51,13 @@ struct GoogleMailbox: View {
     @State private var writing = false
     @State private var problem: String?
     @State private var notice: String?
+    @State private var category: String?
+    @State private var highOnly = false
+
+    private var alerts: MailAlerts { api.account.mailAlerts }
+    private var visible: [GmailItem] {
+        items.filter { (category == nil || $0.category == category) && (!highOnly || $0.priority == "高") }
+    }
 
     var body: some View {
         List {
@@ -68,11 +77,43 @@ struct GoogleMailbox: View {
             } footer: {
                 Text("在本机整理该账号今天收件箱中最近 15 封邮件的主题和预览。")
             }
+            Section {
+                Toggle(isOn: Binding(get: { alerts.enabled(api.link.id) }, set: { on in
+                    if on { Task { await alerts.enable(api) } } else { alerts.disable(api.link.id) }
+                })) {
+                    Label("重要未读邮件提醒", systemImage: "bell.badge")
+                }.disabled(alerts.checking.contains(api.link.id))
+                if alerts.checking.contains(api.link.id) { ProgressView("正在开启提醒") }
+                if let problem = alerts.problems[api.link.id] { Text(problem).foregroundStyle(.secondary) }
+                if alerts.enabled(api.link.id), let problem = alerts.scheduleProblem {
+                    Text(problem).foregroundStyle(.secondary)
+                }
+                if alerts.missedHistory(api.link.id) {
+                    Text("上次同步记录已过期，已从现在重新检查。请手动核对之前的未读邮件。")
+                }
+            } footer: {
+                Text("仅提醒开启后新收到的高优先级未读邮件。后台刷新由系统安排，回到应用会补查。通知隐藏发件人和内容。")
+            }
             if let notice { Text(notice).foregroundStyle(Color.agentGreen) }
             if let problem { Text(problem).foregroundStyle(.secondary) }
             Section {
-                if items.isEmpty && !busy && problem == nil { Text("没有匹配的邮件").foregroundStyle(.secondary) }
-                ForEach(items) { item in
+                if items.contains(where: { $0.priority != nil }) {
+                    HStack {
+                        Menu {
+                            Button("全部分类") { category = nil }
+                            ForEach(Set(items.compactMap(\.category)).sorted(), id: \.self) { value in
+                                Button(value) { category = value }
+                            }
+                        } label: { Label(category ?? "全部分类", systemImage: "line.3.horizontal.decrease.circle") }
+                        Spacer()
+                        Toggle("只看高优先级", isOn: $highOnly).fixedSize()
+                    }.font(.subheadline).buttonStyle(.borderless)
+                    if highOnly || category != nil {
+                        Text("已加载 \(items.count) 封，匹配 \(visible.count) 封").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if visible.isEmpty && !busy && problem == nil { Text("没有匹配的邮件").foregroundStyle(.secondary) }
+                ForEach(visible) { item in
                     NavigationLink {
                         GmailDetail(api: api, device: device, message: item)
                     } label: {
@@ -84,6 +125,7 @@ struct GoogleMailbox: View {
                                 if item.starred { Image(systemName: "star.fill").foregroundStyle(.yellow) }
                                 Text(item.date, format: .dateTime.month().day()).font(.caption).foregroundStyle(.secondary)
                             }
+                            MailLabel(item: item)
                             Text(item.title).lineLimit(2).font(.body.weight(item.unread ? .semibold : .regular))
                             if !item.preview.isEmpty {
                                 Text(item.preview).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
@@ -124,6 +166,8 @@ struct GoogleMailbox: View {
     private func setQuery(_ value: String) {
         guard !busy else { return }
         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        category = nil
+        highOnly = false
         query = clean.isEmpty ? "in:inbox" : clean
         Task { await load() }
     }
@@ -174,6 +218,7 @@ private struct GmailDetail: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
+                MailLabel(item: message)
                 Text(message.title).font(.title2.bold())
                 Text(message.from).font(.subheadline)
                 Text(message.date.formatted()).font(.caption).foregroundStyle(.secondary)
@@ -336,6 +381,55 @@ private struct GmailComposer: View {
                 uncertain = true
                 problem = "发送结果未确认。请先到「已发送」核对，避免重复发送。"
             }
+        }
+    }
+}
+
+private struct MailLabel: View {
+    let item: GmailItem
+
+    var body: some View {
+        if let priority = item.priority, let category = item.category {
+            HStack(spacing: 8) {
+                Label("\(priority)优先级", systemImage: priority == "高" ? "flag.fill" : "flag")
+                    .foregroundStyle(priority == "高" ? Color.red : Color.secondary)
+                Text(category).foregroundStyle(Color.agentGreen)
+            }.font(.caption.weight(.medium))
+        }
+    }
+}
+
+// Resolve a notice only through the currently authenticated account.
+struct MailNotificationView: View {
+    let target: MailTarget
+    @Environment(Account.self) private var account
+    @Environment(\.dismiss) private var dismiss
+    @State private var device = DeviceConnections()
+    @State private var link: GoogleLink?
+    @State private var message: GmailItem?
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let link, let message, account.session?.tag == target.tag {
+                    GmailDetail(api: LinkedGoogleAPI(link: link, account: account, tag: target.tag),
+                                device: device, message: message)
+                } else if let problem { Text(problem).padding() }
+                else { ProgressView("正在读取邮件") }
+            }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        }
+        .task {
+            guard let api = account.api, let session = account.session, session.tag == target.tag else { return }
+            do {
+                let accounts: [GoogleLink] = try await api.connector(.accounts, session: session)
+                guard let mailbox = accounts.first(where: { $0.id == target.account && $0.kind == .gmail })
+                else { throw AgentError.http(404) }
+                let linked = LinkedGoogleAPI(link: mailbox, account: account, tag: target.tag)
+                message = try await linked.call(.get, ["id": target.message])
+                link = mailbox
+            } catch { problem = GoogleConnections.explain(error) }
         }
     }
 }

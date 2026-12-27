@@ -40,6 +40,8 @@ type mailRow struct {
 	Unread            bool   `json:"unread"`
 	Starred           bool   `json:"starred"`
 	Inbox             bool   `json:"inbox"`
+	Category          string `json:"category"`
+	Priority          string `json:"priority"`
 	thread, reference string
 }
 type mailPage struct {
@@ -68,6 +70,12 @@ func (b mailbox) get(ctx context.Context, id string, full bool) (mailRow, error)
 	row := mailRow{ID: id, From: header("From"), Subject: header("Subject"), Preview: mailtext.Clean(html.UnescapeString(m.Snippet), 300),
 		Received: m.InternalDate, Unread: slices.Contains(m.LabelIds, "UNREAD"), Starred: slices.Contains(m.LabelIds, "STARRED"),
 		Inbox: slices.Contains(m.LabelIds, "INBOX"), thread: m.ThreadId, reference: header("Message-ID")}
+	label := mailtext.Classify(m)
+	row.Category, row.Priority = label.Category, label.Priority
+	// Promotional offers often contain urgency keywords. Never alert on them.
+	if slices.Contains(m.LabelIds, "CATEGORY_PROMOTIONS") {
+		row.Category, row.Priority = "推广", "低"
+	}
 	target := header("Reply-To")
 	if target == "" {
 		target = row.From

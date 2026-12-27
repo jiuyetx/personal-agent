@@ -209,6 +209,7 @@ func TestShortDeviceRouting(t *testing.T) {
 	defer upstream.Close()
 	s := testServer(t, &fakeStore{}, upstream.URL)
 	s.fast, s.tools = "fast", true
+	s.googleApps = newGooglePlugin(Config{}, unitGrants{})
 	events := func(string, any) error { return nil }
 	for _, tc := range []struct {
 		q              string
@@ -219,6 +220,9 @@ func TestShortDeviceRouting(t *testing.T) {
 		{"今天消耗了多少千卡", true, true},
 		{"今天有日程吗", true, true},
 		{"查看提醒事项", true, true},
+		{"有哪些高优先级的未读邮件", true, true},
+		{"Classify my Gmail", true, true},
+		{"有哪些高优先级的未读邮件", false, false},
 		{"你好", true, false},
 		{"我今天走了多少步", false, false},
 	} {

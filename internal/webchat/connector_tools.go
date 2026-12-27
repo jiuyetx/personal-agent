@@ -102,6 +102,16 @@ func formatAccounts(rows []grantRecord) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+func mayNeedMail(q string) bool {
+	q = strings.ToLower(q)
+	for _, term := range []string{"邮件", "邮箱", "收件箱", "郵件", "信箱", "gmail", "email", "inbox", "unread mail"} {
+		if strings.Contains(q, term) {
+			return true
+		}
+	}
+	return false
+}
+
 func mailWhen(ms int64) string {
 	if ms <= 0 {
 		return "unknown date"
@@ -109,7 +119,7 @@ func mailWhen(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format("01-02 15:04") + "Z"
 }
 
-func formatMailPage(page mailPage) string {
+func formatMailPage(page mailPage, triage bool) string {
 	if len(page.Items) == 0 {
 		return "No matching mail."
 	}
@@ -117,6 +127,9 @@ func formatMailPage(page mailPage) string {
 	b.WriteString("Gmail results:\n")
 	for _, m := range page.Items {
 		var flags []string
+		if triage {
+			flags = append(flags, "category="+m.Category, "priority="+m.Priority)
+		}
 		if m.Unread {
 			flags = append(flags, "unread")
 		}
@@ -138,9 +151,12 @@ func formatMailPage(page mailPage) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-func formatMailRow(row mailRow) string {
+func formatMailRow(row mailRow, triage bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "From: %s\nSubject: %s\nDate: %s\nid: %s", row.From, row.Subject, mailWhen(row.Received), row.ID)
+	if triage {
+		fmt.Fprintf(&b, "\nAgent category: %s, priority: %s", row.Category, row.Priority)
+	}
 	if row.Starred || row.Unread {
 		var flags []string
 		if row.Unread {
@@ -190,7 +206,11 @@ func formatAgenda(page agendaPage) string {
 
 // googleTools returns the read-only Google connector tools. They are offered
 // whenever the Google plugin is configured, regardless of chat client.
-func (s *server) googleTools(owner int64) []chat.Tool {
+func (s *server) googleTools(owner int64, triage bool) []chat.Tool {
+	searchDescription := "Search or list the user's Gmail. Query uses Gmail search syntax (e.g. \"is:unread\", \"from:boss@example.com\", \"subject:invoice\"); empty lists recent mail. Returns up to 15 messages with IDs for gmail_read."
+	if triage {
+		searchDescription += " Results include estimated category and priority (高/中/低). For high-priority unread mail use in:inbox is:unread and inspect priority, since Gmail is:important is a separate flag."
+	}
 	return []chat.Tool{
 		{
 			Name:        "google_accounts",
@@ -214,7 +234,7 @@ func (s *server) googleTools(owner int64) []chat.Tool {
 		},
 		{
 			Name:        "gmail_search",
-			Description: "Search or list the user's Gmail. Query uses Gmail search syntax (e.g. \"is:unread\", \"from:boss@example.com\", \"subject:invoice\"); empty lists recent mail. Returns up to 15 messages with IDs for gmail_read.",
+			Description: searchDescription,
 			Parameters:  gmailSearchSchema,
 			ReadOnly:    true,
 			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -226,7 +246,7 @@ func (s *server) googleTools(owner int64) []chat.Tool {
 				if err != nil {
 					return "", err
 				}
-				return formatMailPage(out.(mailPage)), nil
+				return formatMailPage(out.(mailPage), triage), nil
 			},
 		},
 		{
@@ -243,7 +263,7 @@ func (s *server) googleTools(owner int64) []chat.Tool {
 				if err != nil {
 					return "", err
 				}
-				return formatMailRow(out.(mailRow)), nil
+				return formatMailRow(out.(mailRow), triage), nil
 			},
 		},
 		{

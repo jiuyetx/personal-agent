@@ -39,6 +39,7 @@ type googlePlugin struct {
 	flows    map[string]googleFlow
 	previews map[string]mailPreview
 	active   map[int64]bool
+	watches  map[mailWatch]bool
 }
 type googleFlow struct {
 	owner                                       int64
@@ -55,6 +56,7 @@ type connectorRequest struct {
 	Account string `json:"account"`
 	ID      string `json:"id"`
 	Query   string `json:"query"`
+	Cursor  string `json:"cursor"`
 	Page    string `json:"page"`
 	Action  string `json:"action"`
 	To      string `json:"to"`
@@ -68,6 +70,7 @@ func newGooglePlugin(c Config, db grantStore) *googlePlugin {
 		db: db, key: c.Key, client: client(25 * time.Second),
 		config: oauth2.Config{ClientID: c.GoogleClientID, ClientSecret: c.GoogleSecret, RedirectURL: c.Origin + googleCallbackPath, Endpoint: endpoints.Google},
 		flows:  make(map[string]googleFlow), previews: make(map[string]mailPreview), active: make(map[int64]bool),
+		watches: make(map[mailWatch]bool),
 	}
 }
 
@@ -96,19 +99,21 @@ func (s *server) connectorAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	g.mu.Lock()
-	if g.active[owner] || len(g.active) >= 32 {
-		g.mu.Unlock()
+	release, ok := g.reserveConnector(owner, op, input.Account)
+	if !ok {
 		reply(w, 429, nil)
 		return
 	}
-	g.active[owner] = true
-	g.mu.Unlock()
-	defer func() { g.mu.Lock(); delete(g.active, owner); g.mu.Unlock() }()
+	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, g.client)
-	out, err := s.connectorOperation(ctx, owner, sessionTag(r), op, input)
+	var out any
+	if op == "alerts" {
+		out, err = s.watchMail(ctx, r, owner, input)
+	} else {
+		out, err = s.connectorOperation(ctx, owner, sessionTag(r), op, input)
+	}
 	code := status(err)
 	var api *googleapi.Error
 	switch {
@@ -173,7 +178,7 @@ func (s *server) connectorOperation(ctx context.Context, owner int64, session, o
 		return map[string]bool{"revoked": revoked}, nil
 	}
 	switch op {
-	case "list", "get", "events":
+	case "list", "get", "events", "alerts":
 	case "modify", "prepare", "send", "createEvent":
 		if rec.Account.Mode != "manage" {
 			return nil, errDenied
@@ -215,6 +220,20 @@ func (s *server) connectorOperation(ctx context.Context, owner int64, session, o
 	}
 	box := mailbox{service, rec, owner, session}
 	switch op {
+	case "alerts":
+		batch, err := box.alerts(ctx, in.Cursor)
+		if err != nil || len(batch.IDs) == 0 {
+			return batch, err
+		}
+		// A grant can be removed or replaced while fetching message metadata.
+		current, err := g.db.connectionList(ctx, owner, in.Account)
+		if err != nil {
+			return nil, err
+		}
+		if len(current) != 1 || current[0].Epoch != rec.Epoch {
+			return nil, errMissing
+		}
+		return batch, nil
 	case "list":
 		return box.list(ctx, in)
 	case "get":

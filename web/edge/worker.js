@@ -6,7 +6,7 @@ const exactMethods = new Map([
   ['/v1/auth/start', 'POST'], ['/v1/auth/finish', 'POST'], ['/v1/device/tool-result', 'POST'],
   ['/auth/google/login/callback', 'GET'], ['/auth/apple/login/callback', 'POST'],
   ['/auth/google/connectors/callback', 'GET'], ['/v1/connectors/accounts', 'GET'],
-  ...['connect','finish','disconnect','list','get','modify','prepare','send','events','createEvent'].map(op => ['/v1/connectors/' + op, 'POST'])
+  ...['connect','finish','disconnect','list','alerts','get','modify','prepare','send','events','createEvent'].map(op => ['/v1/connectors/' + op, 'POST'])
 ])
 const staticFiles = /^\/(?:lake\.svg|mark\.svg|assets\/[\w.-]+\.(?:js|css|svg|woff2))$/
 

@@ -103,9 +103,10 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 		})
 	}
 	// The fast, one-shot prompt explicitly denies tool access. Don't let it
-	// answer a short device question before the tool loop gets a chance.
-	deviceQuery := s.tools && s.store != nil && device && events != nil && mayNeedDevice(q)
-	fast := !deviceQuery && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
+	// answer an iOS connector question before the tool loop gets a chance.
+	mailQuery := s.googleApps != nil && mayNeedMail(q)
+	connectorQuery := s.tools && s.store != nil && device && (mailQuery || (events != nil && mayNeedDevice(q)))
+	fast := !connectorQuery && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
 	if fast {
 		answer, e := attempt("fast", s.fast, false)
 		if e == nil || emitted || ctx.Err() != nil || !errors.Is(e, errModel) {
@@ -128,9 +129,9 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 			}
 			return answer, nil
 		}
-		// A tool-less retry cannot recover device data. Report the failure
+		// A tool-less retry cannot recover connector data. Report the failure
 		// instead of saving a misleading answer about device access.
-		if deviceQuery || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
+		if connectorQuery || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
 			return "", e
 		}
 	}
@@ -142,7 +143,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 // results back until the model produces a final answer.
 func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn, q, conv, reason string, events func(string, any) error, device bool) (string, error) {
 	base := promptMessages(h, q, nil, true)
-	tools := s.agentTools(owner, conv)
+	tools := s.agentTools(owner, conv, device)
 	if device && events != nil {
 		tools = append(tools, s.deviceTools(t, owner, events)...)
 	}

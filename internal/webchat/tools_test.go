@@ -74,7 +74,7 @@ func TestAgentToolsOwnerIsolation(t *testing.T) {
 	db.hits[1002] = []searchHit{{Conversation: convB, Title: "B chat", Field: "question", Snippet: "B-hit", Updated: time.Now()}}
 
 	s := testServer(t, db, "")
-	toolsA := s.agentTools(1001, convA)
+	toolsA := s.agentTools(1001, convA, false)
 	if len(toolsA) != 3 {
 		t.Fatal(toolsA)
 	}

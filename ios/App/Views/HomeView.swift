@@ -49,7 +49,7 @@ struct HomeView: View {
                                     .accessibilityIdentifier("closeLogin")
                             }
                         }
-                }.presentationDetents([.height(555), .large]).presentationDragIndicator(.visible)
+                }.presentationDetents([.height(500), .large]).presentationDragIndicator(.visible)
             case .settings: SettingsView()
             case .history:
                 if let api = account.api, let session = account.session {

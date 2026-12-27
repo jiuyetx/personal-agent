@@ -25,7 +25,7 @@ iOS 测试和构建仅在本地按需运行。在 Mac 上进入 `ios/`，执行 
    | Cloudflare | `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN`、`WORKER_NAME`、`WEBCHAT_HOST`、`WEBCHAT_ZONE` |
 
 2. 从受信任的原配置重新录入 Worker 名称、账号、主机名和区域。若原令牌不可用，请为目标账号和区域签发专用令牌，权限限 Workers Scripts 编辑、Workers Routes 编辑和 Zone 读取。密钥名称可通过 `gh secret list --env oracle-cloud` 核对。预检会检查五项 Cloudflare 配置是否存在，不能验证其值或线上权限。
-3. 确认 Oracle 已安装支持 `verify-webchat` 及 `deploy-webchat` 的 [受限接收器](../deploy/pa-release)，并完成服务端的 [Apple 和 Google 登录](ios-login.md)及 [Google 连接器](ios-connectors.md) 配置。服务端自动执行 Webchat 内嵌迁移，发布不会同步本机配置、OAuth 密钥或更新主机上的接收器。
+3. 确认 Oracle 已安装支持 `verify-webchat` 及 `deploy-webchat` 的 [受限接收器](../deploy/pa-release)，并完成服务端的 [Google 和 GitHub 登录](ios-login.md)及 [Google 连接器](ios-connectors.md) 配置。服务端自动执行 Webchat 内嵌迁移，发布不会同步本机配置、OAuth 密钥或更新主机上的接收器。
 4. 切换发布来源前，在旧 Web 仓库设置仓库变量 `PAUSE_DEPLOY=true`，避免两个工作流覆盖同一 Worker。等待旧发布结束。确认新流程成功后再决定旧仓库的保留方式。
 5. 首次 PR 出现 `Monorepo checks` 后，可在 main 的 Ruleset 中将它设为必要状态检查。工作流本身会阻止未通过检查的部署，合并按钮能否使用由分支规则控制。
 

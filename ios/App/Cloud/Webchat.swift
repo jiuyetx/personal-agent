@@ -8,7 +8,7 @@ enum AgentError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .noService: "请在 Config/Local.xcconfig 配置云端服务域名，然后重新构建。"
+        case .noService: "请在 Config/Local.xcconfig 中设置 AGENT_HOST 为云端服务域名，然后重新构建应用。"
         case .oversized: "内容太长，请缩短后再发送。"
         case .keychain: "无法访问钥匙串，请解锁设备后重试。"
         case .invalidResponse: "服务返回了无法识别的数据，请稍后再试。"
@@ -49,6 +49,8 @@ struct CloudSession: Sendable {
 
 enum LoginProvider: String, Sendable {
     case apple, google
+
+    var displayName: String { self == .apple ? "Apple" : "Google" }
 
     fileprivate var authorizationEndpoint: String {
         switch self {
@@ -130,7 +132,10 @@ struct Endpoint: Sendable, Equatable {
     }
 
     static var configured: Endpoint? {
-        Endpoint(host: Bundle.main.object(forInfoDictionaryKey: "AgentHost") as? String ?? "")
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-NoCloudService") { return nil }
+        #endif
+        return Endpoint(host: Bundle.main.object(forInfoDictionaryKey: "AgentHost") as? String ?? "")
     }
 
     func owns(_ url: URL) -> Bool {
@@ -206,6 +211,8 @@ struct Webchat: Sendable {
     private func login<T: Decodable & Sendable>(_ path: String, fields: [String: String]) async throws -> (T, HTTPURLResponse) {
         var req = URLRequest(url: endpoint.origin.appending(path: path))
         req.httpMethod = "POST"
+        // Starting a login is a short lookup. Finishing can exchange a code for up to 25s.
+        req.timeoutInterval = path == "v1/auth/start" ? 15 : 35
         req.httpShouldHandleCookies = false
         req.setValue(endpoint.origin.absoluteString, forHTTPHeaderField: "Origin")
         req.setValue("application/json", forHTTPHeaderField: "Accept")

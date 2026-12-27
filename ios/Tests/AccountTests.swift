@@ -101,3 +101,39 @@ import Testing
     #expect(account.session == nil && !account.busy && account.problem != nil)
     #expect(try keychain.read() == nil)
 }
+
+@Test @MainActor func unavailableLoginExplainsWhyAndUnlocksBothButtons() async {
+    let unconfigured = Account(api: nil)
+    let disabled = Account(api: loginClient("disabled"))
+    for provider in [LoginProvider.apple, .google] {
+        for account in [unconfigured, disabled] {
+            await account.signIn(provider) { _ in
+                Issue.record("Authorization must not open without a valid login URL")
+                throw CancellationError()
+            }
+            #expect(account.session == nil && !account.busy)
+        }
+        #expect(unconfigured.problem == AgentError.noService.localizedDescription)
+        #expect(disabled.problem == "当前服务器尚未启用 \(provider.displayName) 登录。可以先使用 GitHub 登录。")
+    }
+}
+
+@Test @MainActor func socialLoginCanRetryAfterFailureAndIgnoresConcurrentTaps() async throws {
+    let account = Account(api: loginClient(UUID().uuidString.lowercased()))
+    await account.signIn(.apple) { _ in
+        #expect(account.busy)
+        await account.signIn(.google) { _ in
+            Issue.record("Another login is already in progress")
+            throw CancellationError()
+        }
+        throw URLError(.timedOut)
+    }
+    #expect(account.problem?.contains("Apple 登录请求超时") == true)
+    #expect(!account.busy && account.session == nil)
+    await account.signIn(.google) { url in
+        #expect(url.host == "accounts.google.com")
+        #expect(account.problem == nil)
+        throw CancellationError()
+    }
+    #expect(!account.busy && account.session == nil && account.problem == nil)
+}

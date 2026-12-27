@@ -3,8 +3,9 @@ import SwiftUI
 struct LoginView: View {
     var forConnectors = false
     @Environment(Account.self) private var account
-    @State private var provider: LoginProvider?
+    @State private var signingInWithGoogle = false
     @State private var github = false
+    @State private var showLoginError = false
 
     var body: some View {
         ScrollView {
@@ -14,26 +15,28 @@ struct LoginView: View {
                 Text(forConnectors ? "登录后，再单独选择要连接的 Google 账号和权限。" : "登录后即可发送消息，在不同设备上继续对话。")
                     .font(.subheadline).foregroundStyle(.secondary)
                 VStack(spacing: 12) {
-                    signInButton(.apple, title: "通过 Apple 登录", id: "appleLogin")
-                    signInButton(.google, title: "使用 Google 登录", id: "googleLogin")
-                    Button { github = true } label: {
-                        HStack(spacing: 9) {
-                            Image("GitHub").resizable().frame(width: 18, height: 18)
-                            Text("使用 GitHub 登录").font(.subheadline.weight(.medium))
+                    loginButton("Google", loading: signingInWithGoogle) {
+                        signingInWithGoogle = true
+                    }.accessibilityIdentifier("googleLogin")
+                    loginButton("GitHub") {
+                        if account.api == nil {
+                            account.problem = AgentError.noService.localizedDescription
+                            showLoginError = true
+                        } else {
+                            github = true
                         }
-                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityIdentifier("signIn")
+                    }.accessibilityIdentifier("signIn")
                 }
-                .disabled(account.api == nil || account.busy || provider != nil)
+                .disabled(account.busy || signingInWithGoogle)
                 .padding(.top, 14)
-                if account.busy { ProgressView("正在验证登录…").font(.subheadline) }
+                if account.busy && !signingInWithGoogle { ProgressView("正在验证登录…").font(.subheadline) }
                 if account.api == nil {
                     Text("云端服务未配置").font(.footnote).foregroundStyle(.secondary)
-                } else if let problem = account.problem {
+                } else if let problem = account.problem, !showLoginError {
                     Text(problem).font(.footnote).foregroundStyle(.secondary)
                     if !account.busy { Button("重新验证已有登录") { Task { await account.verify() } }.font(.footnote) }
                 }
-                Text("不同登录方式对应独立账号。查看原来的对话，请使用 GitHub 登录。")
+                Text("Google 和 GitHub 账号相互独立。查看历史对话，请使用原来的登录方式。")
                     .font(.footnote).foregroundStyle(.secondary).padding(.top, 4)
             }
             .multilineTextAlignment(.center).frame(maxWidth: 390)
@@ -42,10 +45,22 @@ struct LoginView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: provider) {
-            guard let provider else { return }
-            await account.signIn(provider)
-            self.provider = nil
+        .task(id: signingInWithGoogle) {
+            guard signingInWithGoogle else { return }
+            await account.signIn(.google)
+            if !Task.isCancelled && account.problem != nil { showLoginError = true }
+            signingInWithGoogle = false
+        }
+        .alert("无法登录", isPresented: $showLoginError, presenting: account.problem) { _ in
+            if account.api != nil {
+                Button("使用 GitHub 登录") {
+                    account.problem = nil
+                    github = true
+                }
+            }
+            Button(account.api == nil ? "好" : "取消", role: .cancel) { account.problem = nil }
+        } message: { problem in
+            Text(problem)
         }
         .sheet(isPresented: $github) {
             if let api = account.api {
@@ -67,22 +82,23 @@ struct LoginView: View {
         }
     }
 
-    private func signInButton(_ option: LoginProvider, title: String, id: String) -> some View {
-        Button { provider = option } label: {
+    private func loginButton(_ name: String, loading: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 9) {
-                if option == .apple {
-                    Image(systemName: "apple.logo").font(.system(size: 21))
+                if loading {
+                    ProgressView().tint(.primary)
                 } else {
-                    Image("Google").resizable().frame(width: 21, height: 21)
+                    Image(name).resizable().frame(width: 21, height: 21)
                 }
-                Text(title).font(.body.weight(.medium))
+                Text(loading ? "正在通过 \(name) 登录…" : "使用 \(name) 登录")
+                    .font(.body.weight(.medium))
             }
-            .foregroundStyle(option == .apple ? Color.white : Color.black)
+            .foregroundStyle(.primary)
             .frame(maxWidth: .infinity, minHeight: 52)
-            .background(option == .apple ? Color.black : Color.white, in: Capsule())
+            .background(.background, in: Capsule())
             .overlay(Capsule().stroke(Color.gray.opacity(0.55), lineWidth: 1))
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain).accessibilityIdentifier(id)
+        .buttonStyle(.plain)
     }
 }

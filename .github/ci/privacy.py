@@ -5,8 +5,10 @@ import re
 import subprocess
 
 PRIVATE = re.compile(
+    r"^ios/(?:Config/Local\.xcconfig$|.*\.(?:p8|mobileprovision|ipa)$|(?:.*/)?(?:xcuserdata|DerivedData|\.build|[^/]+\.xcarchive)/)|"
+    r"^web/(?:(?:.*/)?(?:deploy|private|dist|node_modules|test-results|playwright-report)/|.*(?:deploy|runbook)[^/]*\.md$)|"
     r"(^|/)(\.env($|\.)|\.dev\.vars|\.ssh/|\.cloudflared/|\.wrangler/|credentials|"
-    r"wrangler[.].*(toml|jsonc?)$|id_(rsa|ed25519)|[^/]+\.(pem|key|pfx|p12|dump|sqlite|log|jsonl)$|"
+    r"wrangler.*\.(toml|jsonc?)$|id_(rsa|ed25519)|[^/]+\.(pem|key|pfx|p12|dump|sqlite|log|jsonl)$|"
     r"(docs|deploy)/private/|docs/([^/]*deploy[^/]*|webchat|cloud-ollama|oracle-actions)\.md$|"
     r"deploy/webchat/.*\.(service|sh|py|ya?ml)$)", re.I)
 CREDENTIAL = re.compile(

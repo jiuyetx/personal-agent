@@ -95,7 +95,7 @@ func (a *auth) exchange(r *http.Request, code, verifier string) (int64, error) {
 	var profile struct {
 		ID int64 `json:"id"`
 	}
-	if err := a.github(req, &profile); err != nil || profile.ID <= 0 {
+	if err := a.github(req, &profile); err != nil || profile.ID <= 0 || profile.ID >= socialOwnerBase {
 		return 0, errors.New("github identity failed")
 	}
 	return profile.ID, nil
@@ -120,6 +120,19 @@ func (a *auth) finish(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(401)
 		return
 	}
+	if a.issue(w, r, owner) == "" {
+		w.WriteHeader(503)
+		return
+	}
+	next := "/"
+	if tracePage {
+		next = "/trace"
+	}
+	http.Redirect(w, r, a.origin+next, http.StatusSeeOther)
+}
+
+// All providers use the same session lifecycle. Only the hash is retained.
+func (a *auth) issue(w http.ResponseWriter, r *http.Request, owner int64) string {
 	a.revoke(r)
 	token := opaque()
 	now := time.Now()
@@ -131,17 +144,12 @@ func (a *auth) finish(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(a.sessions) >= 10000 {
 		a.mu.Unlock()
-		w.WriteHeader(503)
-		return
+		return ""
 	}
 	a.sessions[sha256.Sum256([]byte(token))] = session{owner, now.Add(lifetime)}
 	a.mu.Unlock()
 	cookie(w, sessionCookie, token, lifetime)
-	next := "/"
-	if tracePage {
-		next = "/trace"
-	}
-	http.Redirect(w, r, a.origin+next, http.StatusSeeOther)
+	return token
 }
 
 func (a *auth) revoke(r *http.Request) {

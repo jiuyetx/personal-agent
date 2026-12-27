@@ -139,3 +139,34 @@
   .tr-metrics strong { font-size: 17px; }
   .tr-call .tr-pair { flex-wrap: wrap; gap: 2px 8px; }
 }
+
+.tr-approval { color: #9b5c0a; }
+.tr-closed { color: var(--tr-muted); }
+.tr-excluded { display: block; margin-top: 4px; }
+.tr-stage code { overflow-wrap: anywhere; }
+.tr-task {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 14px 0 18px;
+  padding: 12px;
+  border: 1px solid var(--tr-edge);
+  border-radius: 9px;
+  background: #f7f9f8;
+  font-size: 13px;
+}
+.tr-task span { padding: 2px 7px; background: #e8eeeb; border-radius: 5px; font-size: 12px; }
+.tr-events { margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.tr-events li { position: relative; padding: 6px 0 10px 22px; }
+.tr-events li:not(:last-child)::before {
+  content: ''; position: absolute; top: 15px; bottom: -15px; left: 5px;
+  border-left: 1px solid var(--tr-edge);
+}
+.tr-events li::after {
+  content: ''; position: absolute; top: 10px; left: 0; width: 8px; height: 8px;
+  border-radius: 50%; border: 2px solid white; background: var(--tr-green);
+}
+.tr-events li.tr-failed::after { background: currentColor; }
+.tr-events li > div { display: flex; gap: 0 12px; flex-wrap: wrap; font-size: 12px; color: var(--tr-muted); }
+.tr-events b { font-weight: 550; }

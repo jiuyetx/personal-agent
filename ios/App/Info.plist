@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>查看未来七天的系统日程，并在你确认后添加活动。应用不会将日程上传到 Personal Agent 服务器。</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>查看未完成的提醒事项，按你的操作新建或完成提醒。</string>
+    <key>NSHealthShareUsageDescription</key>
+    <string>在本机显示今天的步数、步行和跑步距离、活动能量和锻炼时间。不会将健康数据发送到云端。</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).login</string>
+        <key>CFBundleURLSchemes</key><array><string>personalagent-login</string></array>
+    </dict><dict>
+        <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).connectors</string>
+        <key>CFBundleURLSchemes</key><array><string>personalagent-connectors</string></array>
+    </dict></array>
+    <key>AgentHost</key>
+    <string>$(AGENT_HOST)</string>
+    <key>CFBundleDisplayName</key>
+    <string>Personal Agent</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh-Hans</string>
+    <key>UILaunchScreen</key>
+    <dict/>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+</dict>
+</plist>

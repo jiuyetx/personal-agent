@@ -85,3 +85,78 @@ test('architecture follows the selected request, reports partial usage and prese
   await expect(usage).toContainText('无用量记录')
   await expect(page.getByText(/暂时只有开始记录/)).toBeVisible()
 })
+
+test('task failure, policy, retries and compensation stay distinct from HTTP success and legacy traces', async ({page}) => {
+  const decision = {tool:'conversation.checklist', effect:'allow', reason:'approved', offset_us:400, duration_us:32}
+  const failure = {
+    ...sample, task_action:'retry', task_status:'failed', policy_decisions:[decision],
+    spans:[
+      { stage:'session', ok:true, offset_us:0, duration_us:100 },
+      { stage:'task.render', ok:true, offset_us:500, duration_us:130 },
+      { stage:'task.verify', ok:false, offset_us:660, duration_us:35 },
+      { stage:'task.compensate', ok:true, offset_us:720, duration_us:54 },
+    ],
+    task_events:[
+      {kind:'retry',attempt:2},
+      {kind:'claim',step:1,attempt:1},
+      {kind:'finish',step:1,attempt:1,code:'ok',duration_us:130},
+      {kind:'claim',step:2,attempt:1},
+      {kind:'finish',step:2,attempt:1,code:'no_data',duration_us:35},
+      {kind:'claim',step:1,compensating:true,attempt:1},
+      {kind:'compensate',step:1,compensating:true,attempt:1,code:'ok',duration_us:54},
+      {kind:'compensated',compensating:true,code:'ok'},
+    ].map((e,i) => ({...e,seq:i+1,at:sample.start})),
+  }
+  const pending = {...sample,trace_id:'3'.repeat(32),task_action:'create',task_status:'pending',
+    policy_decisions:[{...decision,effect:'require_approval',reason:'approval_required'}],spans:[failure.spans[0]]}
+  const denied = {...pending,trace_id:'4'.repeat(32),task_status:undefined,status:403,
+    policy_decisions:[{...decision,effect:'deny',reason:'disabled'}]}
+  await page.route('**/v1/session', r => r.fulfill({json:{session_id:'operator',operator:true}}))
+  await page.route('**/v1/traces', r => r.fulfill({json:[failure,pending,denied,rows[2]]}))
+  await page.goto('/trace')
+  const stats = page.getByLabel('当前列表统计')
+  await expect(stats).toContainText('33.3%')
+  await expect(stats).toContainText('待审批或已关闭 1 条')
+  await expect(page.getByTitle(failure.trace_id)).toContainText('任务失败 · HTTP 200')
+  const map = page.getByLabel('Personal Agent 架构图')
+  const node = key => map.locator('[data-node="'+key+'"]')
+  const log = page.getByLabel('任务执行记录')
+  const decisions = page.getByLabel('策略决策')
+  const detail = page.getByLabel('节点详情', {exact:true})
+  await expect(node('policy')).toContainText('允许')
+  await node('policy').click()
+  await expect(detail).toContainText('提取待办 · 审批通过')
+  await expect(node('executor')).toHaveAttribute('data-state','fail')
+  await node('executor').click()
+  await expect(detail).toContainText('失败补偿 · 成功')
+  await expect(detail).toContainText('重试 · 第 2 次')
+  await expect(log.locator('li')).toHaveCount(8)
+  await expect(log).toContainText('步骤 2 · 步骤结束 · 第 1 次 · 无可用数据')
+  await expect(log).toContainText('补偿完成 · 成功')
+  await expect(decisions).toContainText('32 μs')
+  await expect(page.getByLabel('本次 Token 消耗')).toHaveCount(0)
+  await page.setViewportSize({width:320,height:800})
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+  await page.getByRole('button',{name:'执行时间线'}).click()
+  await expect(page.locator('.tr-stage code')).toHaveText(['session','policy','task.render','task.verify','task.compensate'])
+  await expect(page.locator('.tr-waterfall')).toContainText('核验结果 · 失败')
+  await page.getByRole('button',{name:'架构图'}).click()
+  const filter = page.getByLabel('筛选链路状态')
+  for (const value of ['retry','compensation']) {
+    await filter.selectOption(value)
+    await expect(page.locator('.tr-list button')).toHaveCount(1)
+    await expect(page.getByTitle(failure.trace_id)).toBeVisible()
+  }
+  await filter.selectOption('failed')
+  await expect(page.locator('.tr-list button')).toHaveCount(2)
+  await filter.selectOption('denied')
+  await expect(node('policy')).toHaveAttribute('data-state','fail')
+  await expect(decisions).toContainText('未授权')
+  await filter.selectOption('approval')
+  await expect(node('policy')).toContainText('需审批')
+  await expect(node('executor')).toHaveAttribute('data-state','idle')
+  await expect(log).toHaveCount(0)
+  await filter.selectOption('ok')
+  await expect(node('policy')).toHaveAttribute('data-state','idle')
+  await expect(decisions).toHaveCount(0)
+})

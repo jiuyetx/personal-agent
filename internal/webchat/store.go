@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,8 +55,9 @@ var (
 )
 
 type store struct {
-	db   *pgxpool.Pool
-	aead cipher.AEAD
+	db        *pgxpool.Pool
+	aead      cipher.AEAD
+	socialKey []byte
 }
 
 func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
@@ -66,6 +69,10 @@ func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
 		return nil, err
 	}
 	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		return nil, err
+	}
+	socialKey, err := hkdf.Key(sha256.New, key, nil, "webchat/social-identity/v1", sha256.Size)
 	if err != nil {
 		return nil, err
 	}
@@ -82,16 +89,17 @@ func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
             AND NOT has_database_privilege(current_database(), 'CREATE')
             AND NOT has_schema_privilege('webchat','CREATE')
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = r.oid)
-            AND (SELECT count(*)=6 FROM pg_class
+            AND (SELECT count(*)=7 FROM pg_class
                  WHERE oid IN ('webchat.conversations'::regclass, 'webchat.turns'::regclass,
-                    'webchat.grants'::regclass, 'webchat.tasks'::regclass, 'webchat.memories'::regclass, 'webchat.google_connections'::regclass)
+                    'webchat.grants'::regclass, 'webchat.tasks'::regclass, 'webchat.memories'::regclass, 'webchat.google_connections'::regclass,
+                    'webchat.social_identities'::regclass)
                  AND relrowsecurity AND relforcerowsecurity AND relowner <> r.oid)
         FROM pg_roles r WHERE rolname=current_user`).Scan(&isolated)
 	if err != nil || !isolated {
 		db.Close()
 		return nil, errors.New("webchat database isolation check failed")
 	}
-	return &store{db, aead}, nil
+	return &store{db: db, aead: aead, socialKey: socialKey}, nil
 }
 
 // Scope lasts exactly one transaction, even when the pool reuses a connection.

@@ -123,3 +123,14 @@ func TestTraceOwnerAttribution(t *testing.T) {
 		t.Fatalf("owners %+v", got)
 	}
 }
+
+func TestSocialIDsNeverUseGitHubDirectory(t *testing.T) {
+	// An entry in the GitHub lookup cache must not be visible for social users.
+	s := &server{logins: map[int64]string{socialOwnerBase: "wrong-provider", 15: "legacy"}}
+	if got := s.loginFor(t.Context(), socialOwnerBase); got != "" {
+		t.Fatal("social identity attributed to GitHub")
+	}
+	if got := s.loginFor(t.Context(), 15); got != "legacy" {
+		t.Fatal("GitHub attribution changed")
+	}
+}

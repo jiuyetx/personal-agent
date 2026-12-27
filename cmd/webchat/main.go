@@ -54,6 +54,8 @@ func main() {
 		var closeDB func()
 		h, closeDB, err = webchat.Open(startup, webchat.Config{
 			GoogleClientID: env("WEBCHAT_GOOGLE_CLIENT_ID"), GoogleSecret: env("WEBCHAT_GOOGLE_CLIENT_SECRET"),
+			GoogleLoginID: env("WEBCHAT_GOOGLE_LOGIN_CLIENT_ID"), GoogleLoginSecret: env("WEBCHAT_GOOGLE_LOGIN_CLIENT_SECRET"),
+			AppleLoginID: env("WEBCHAT_APPLE_CLIENT_ID"), AppleLoginSecret: env("WEBCHAT_APPLE_CLIENT_SECRET"),
 			OperatorID: operator, Origin: env("WEBCHAT_ORIGIN"), ClientID: env("WEBCHAT_GITHUB_ID"), ClientSecret: env("WEBCHAT_GITHUB_SECRET"),
 			DatabaseURL: env("WEBCHAT_DATABASE_URL"), Key: key, Model: env("WEBCHAT_MODEL"),
 			OllamaURL: env("WEBCHAT_OLLAMA_URL"), TraceDir: env("WEBCHAT_TRACE_DIR"),

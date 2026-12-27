@@ -6,8 +6,8 @@ Webchat 用户可以分别连接 Gmail 和 Google 日历。每个用户最多有
 
 1. 在 Google Cloud 项目中启用 Gmail API 和 Google Calendar API。配置 OAuth 同意屏幕，测试期添加测试用户。创建 [Web 应用 OAuth 客户端](https://developers.google.com/identity/protocols/oauth2/web-server)。将已授权的重定向地址设为 `https://<Webchat 主机>/auth/google/connectors/callback`，主机需与 `WEBCHAT_ORIGIN` 一致。不要填写 iOS 回跳地址或 CLI 的回环地址。
 2. 只在 Webchat 服务的受保护环境中设置 `WEBCHAT_GOOGLE_CLIENT_ID` 和 `WEBCHAT_GOOGLE_CLIENT_SECRET`。两个值都留空时连接器返回 501，缺少其中之一会使服务拒绝启动。沿用原来的 `WEBCHAT_DATA_KEY`，不要把真实值保存到源码、日志或 iOS 包。
-3. 发布新版 Webchat 前，用已有的独立 Webchat 数据库管理流程应用内嵌迁移。命令形式为 `webchat migrate --db pa_webchat --socket /var/run/postgresql`，要求 postgres 身份和本地 5432 套接字。迁移 004 只在 Webchat 库创建 `webchat.google_connections` 和强制行级隔离策略。新版程序启动时会检查六张表的隔离设置，即使 Google 配置留空也应先迁移。原有应用角色没有建表权限。
-4. 确认实际提供域名服务的 Worker 已同步路由。独立 `personal-agent-web` 仓库的 `edge/worker.js` 和此仓库的 `web/edge/worker.js` 都有相同的连接器路径和方法白名单。保留手动重定向和禁止缓存，禁止记录回调查询字符串、认证头、请求体和响应体。Webchat 要能通过 HTTPS 访问 Google OAuth、用户信息、Gmail 和 Calendar API。
+3. 发布新版 Webchat 前，用已有的独立 Webchat 数据库管理流程应用内嵌迁移。命令形式为 `webchat migrate --db pa_webchat --socket /var/run/postgresql`，要求 postgres 身份和本地 5432 套接字。迁移 004 只在 Webchat 库创建 `webchat.google_connections` 和强制行级隔离策略。新版程序启动时还会检查迁移 005 的[登录身份表](ios-login.md)，即使 Google 配置留空也应先迁移。原有应用角色没有建表权限。
+4. 路由和请求方法白名单统一维护在 [web/edge/worker.js](../web/edge/worker.js)，发布流程见 [CI 与发布](ci.md)。保留手动重定向和禁止缓存，禁止记录回调查询字符串、认证头、请求体和响应体。Webchat 要能通过 HTTPS 访问 Google OAuth、用户信息、Gmail 和 Calendar API。
 5. 使用单独的测试账号验收。重新启动会清除内存中的 Webchat 会话、授权流程和发信预览，用户需要重新登录。已有 Google 连接保存在数据库。当前实现适合单实例，授权和确认步骤需在同一进程内完成。
 
 如需暂停功能，移除两个 Google 环境变量后重启服务，并关闭对应边缘路由。此操作不会删除已有授权记录。计划撤销访问时应先让用户断开连接，或在 [Google 账号](https://myaccount.google.com/connections) 撤销授权。

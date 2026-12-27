@@ -2,7 +2,9 @@
 // origin. Never forward OAuth codes, cookies or prompts to the assets binding.
 const pages = new Set(['/', '/chat', '/chat/', '/trace', '/trace/'])
 const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|session|traces(?:\/owners)?|conversations(?:\/(?:search|[0-9a-f]{32}))?|memories(?:\/[0-9a-f]{32})?|tasks(?:\/[0-9a-f]{32})?|grants))$/
-const connectors = new Map([
+const exactMethods = new Map([
+  ['/v1/auth/start', 'POST'], ['/v1/auth/finish', 'POST'],
+  ['/auth/google/login/callback', 'GET'], ['/auth/apple/login/callback', 'POST'],
   ['/auth/google/connectors/callback', 'GET'], ['/v1/connectors/accounts', 'GET'],
   ...['connect','finish','disconnect','list','get','modify','prepare','send','events','createEvent'].map(op => ['/v1/connectors/' + op, 'POST'])
 ])
@@ -17,9 +19,12 @@ export default {
     const url = new URL(request.url)
     if (url.hostname !== env.WEBCHAT_HOST || url.protocol !== 'https:') return reject(400)
     const path = url.pathname
-    if (connectors.has(path) && request.method !== connectors.get(path)) return reject(405)
-    if (api.test(path) || connectors.has(path)) {
+    const method = exactMethods.get(path)
+    if (method && request.method !== method) return reject(405)
+    if (api.test(path) || method) {
       if (!['GET','POST','DELETE'].includes(request.method)) return reject(405)
+      if ((path === '/v1/grants' && request.method !== 'POST') ||
+          (path === '/v1/tasks' && request.method === 'DELETE')) return reject(405)
       if (Number(request.headers.get('content-length')) > 32768) return reject(413)
       try {
         // Preserve Set-Cookie and the streaming body, including disconnects.
@@ -36,7 +41,10 @@ export default {
     headers.set('X-Content-Type-Options','nosniff')
     headers.set('X-Frame-Options','DENY')
     headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; connect-src 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
-    headers.set('Cache-Control', path.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache')
+    // Keep the audited HTML and bundles intact, including on CDNs that inject analytics.
+    headers.set('Cache-Control', path.startsWith('/assets/')
+      ? 'public, max-age=31536000, immutable, no-transform'
+      : 'no-cache, no-transform')
     return new Response(res.body, {status:res.status, headers})
   }
 }

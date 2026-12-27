@@ -18,7 +18,11 @@ func sessionTag(r *http.Request) string {
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256([]byte("webchat-page/" + c.Value))
+	return sessionTagForToken(c.Value)
+}
+
+func sessionTagForToken(token string) string {
+	sum := sha256.Sum256([]byte("webchat-page/" + token))
 	return hex.EncodeToString(sum[:16])
 }
 
@@ -117,6 +121,10 @@ func (s *server) traceOwners(w http.ResponseWriter, r *http.Request) {
 // (including misses) are cached for the process lifetime; the lookup is a
 // public profile read and never blocks the trace list on failure.
 func (s *server) loginFor(ctx context.Context, id int64) string {
+	// Social identities are internal. Never query GitHub with their IDs.
+	if id >= socialOwnerBase {
+		return ""
+	}
 	s.mu.Lock()
 	if login, ok := s.logins[id]; ok {
 		s.mu.Unlock()

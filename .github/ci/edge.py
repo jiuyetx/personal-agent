@@ -1,4 +1,4 @@
-"""The public build uses a reserved hostname. Only Actions may publish."""
+"""The public build uses a reserved hostname. Only trusted main builds receive production settings."""
 import json
 import os
 import re
@@ -23,7 +23,7 @@ def main(mode):
     env = os.environ
     if mode == "verify":
         settings = config("test-worker", "chat.example.test", "example.test")
-    elif (mode == "deploy" and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    elif (mode == "deploy" and env.get("GITHUB_EVENT_NAME") in {"workflow_dispatch", "push"}
           and env.get("GITHUB_REF") == "refs/heads/main" and env.get("GITHUB_ACTIONS") == "true"):
         keys = ["WORKER_NAME", "WEBCHAT_HOST", "WEBCHAT_ZONE", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"]
         if not all(env.get(k) for k in keys):

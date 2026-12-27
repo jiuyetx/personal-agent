@@ -1,0 +1,314 @@
+import CryptoKit
+import Foundation
+import Security
+
+enum AgentError: LocalizedError, Equatable {
+    case noService, invalidResponse, interrupted, oversized, keychain
+    case http(Int), unavailable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noService: "请在 Config/Local.xcconfig 配置云端服务域名，然后重新构建。"
+        case .oversized: "内容太长，请缩短后再发送。"
+        case .keychain: "无法访问钥匙串，请解锁设备后重试。"
+        case .invalidResponse: "服务返回了无法识别的数据，请稍后再试。"
+        case .interrupted: "回复中断，请先检查历史记录，避免重复发送。"
+        case .unavailable(let message): message
+        case .http(400): "消息格式有误，请缩短后再试。"
+        case .http(401): "登录已过期，请重新登录。"
+        case .http(403): "服务无法验证请求来源，请检查服务配置。"
+        case .http(404): "找不到这段对话，请重新打开历史记录。"
+        case .http(409): "对话已更新，请重新打开后再发言。"
+        case .http(429): "服务繁忙或用量已达上限，请稍后再试。"
+        case .http(502): "暂时无法连接云端模型。"
+        case .http(504): "回复超时，请先查看历史记录。"
+        case .http(let code): "服务暂时不可用（HTTP \(code)）。"
+        }
+    }
+}
+
+struct Conversation: Decodable, Identifiable, Sendable {
+    let conversationId: String
+    let title: String
+    let revision: Int
+    let updatedAt: String
+    var id: String { conversationId }
+}
+
+struct Turn: Codable, Identifiable, Sendable, Equatable {
+    let revision: Int
+    let question: String
+    let answer: String
+    var id: Int { revision }
+}
+
+struct CloudSession: Sendable {
+    let cookie: String
+    let tag: String
+}
+
+enum LoginProvider: String, Sendable {
+    case apple, google
+
+    fileprivate var authorizationEndpoint: String {
+        switch self {
+        case .apple: "https://appleid.apple.com/auth/authorize"
+        case .google: "https://accounts.google.com/o/oauth2/v2/auth"
+        }
+    }
+}
+
+struct LoginChallenge: Sendable {
+    let verifier: String
+    let challenge: String
+
+    init() throws {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw AgentError.unavailable("无法创建登录请求，请重试。")
+        }
+        verifier = Self.base64URL(Data(bytes))
+        challenge = Self.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+    }
+
+    private static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+}
+
+struct LoginStart: Decodable, Sendable {
+    let url: URL
+    let state: String
+
+    fileprivate func validate(_ provider: LoginProvider, endpoint: Endpoint) throws {
+        let redirect = endpoint.origin.appending(path: "auth/\(provider.rawValue)/login/callback")
+        guard Webchat.isToken(state), url.absoluteString.hasPrefix(provider.authorizationEndpoint + "?"),
+              url.fragment == nil,
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              items.filter({ $0.name == "state" }).map(\.value) == [state],
+              items.filter({ $0.name == "redirect_uri" }).map(\.value) == [redirect.absoluteString] else {
+            throw AgentError.invalidResponse
+        }
+    }
+
+    func ticket(from callback: URL) throws -> String {
+        guard callback.absoluteString.hasPrefix("personalagent-login://oauth/complete?"),
+              callback.fragment == nil, Webchat.isToken(state),
+              let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems,
+              items.count == 2, items.contains(URLQueryItem(name: "state", value: state)),
+              let result = items.first(where: { $0.name != "state" }) else {
+            throw AgentError.invalidResponse
+        }
+        if result.name == "cancelled", result.value == "1" { throw CancellationError() }
+        if result.name == "failed", result.value == "1" {
+            throw AgentError.unavailable("授权服务暂时无法完成登录，请稍后重试。")
+        }
+        guard result.name == "ticket", let ticket = result.value, Webchat.isToken(ticket) else {
+            throw AgentError.invalidResponse
+        }
+        return ticket
+    }
+}
+
+private struct SessionInfo: Decodable, Sendable {
+    let sessionId: String
+}
+
+struct Endpoint: Sendable, Equatable {
+    let origin: URL
+    var loginURL: URL { origin.appending(path: "auth/github") }
+
+    init?(host: String) {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count > 1, host.utf8.count <= 253,
+              labels.allSatisfy({ label in
+                  (1...63).contains(label.count) && label.first != "-" && label.last != "-" &&
+                  label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+              }), let url = URL(string: "https://" + host.lowercased()) else { return nil }
+        origin = url
+    }
+
+    static var configured: Endpoint? {
+        Endpoint(host: Bundle.main.object(forInfoDictionaryKey: "AgentHost") as? String ?? "")
+    }
+
+    func owns(_ url: URL) -> Bool {
+        url.scheme == "https" && url.host() == origin.host() && url.port == nil &&
+        url.user == nil && url.password == nil
+    }
+}
+
+private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? { nil }
+}
+
+struct Webchat: Sendable {
+    static let cookieName = "__Host-pa_session"
+    let endpoint: Endpoint
+    private let network: URLSession
+
+    init(endpoint: Endpoint, configuration: URLSessionConfiguration = .ephemeral) {
+        self.endpoint = endpoint
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 105
+        configuration.timeoutIntervalForResource = 115
+        network = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+    }
+
+    static func isID(_ value: String) -> Bool {
+        value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func isToken(_ token: String) -> Bool {
+        token.count == 43 && token.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+    }
+
+    func request(_ path: String, method: String = "GET", cookie: String, tag: String? = nil) throws -> URLRequest {
+        guard Self.isToken(cookie) else { throw AgentError.http(401) }
+        var request = URLRequest(url: endpoint.origin.appending(path: path))
+        request.httpMethod = method
+        request.setValue("\(Self.cookieName)=\(cookie)", forHTTPHeaderField: "Cookie")
+        request.setValue(tag, forHTTPHeaderField: "X-Webchat-Session")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if method != "GET" {
+            request.setValue(endpoint.origin.absoluteString, forHTTPHeaderField: "Origin")
+        }
+        return request
+    }
+
+    private func check(_ response: URLResponse, type: String? = "application/json") throws {
+        guard let http = response as? HTTPURLResponse, let url = http.url, endpoint.owns(url) else {
+            throw AgentError.invalidResponse
+        }
+        guard (200...299).contains(http.statusCode) else { throw AgentError.http(http.statusCode) }
+        if let type, http.mimeType != type { throw AgentError.invalidResponse }
+    }
+
+    func read<T: Decodable & Sendable>(_ request: URLRequest) async throws -> T {
+        let (data, response) = try await network.data(for: request)
+        try check(response)
+        return try decode(data)
+    }
+
+    private func decode<T: Decodable>(_ data: Data) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do { return try decoder.decode(T.self, from: data) }
+        catch { throw AgentError.invalidResponse }
+    }
+
+    private func login<T: Decodable & Sendable>(_ path: String, fields: [String: String]) async throws -> (T, HTTPURLResponse) {
+        var req = URLRequest(url: endpoint.origin.appending(path: path))
+        req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
+        req.setValue(endpoint.origin.absoluteString, forHTTPHeaderField: "Origin")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(fields)
+        let (data, response) = try await network.data(for: req)
+        try check(response)
+        guard let http = response as? HTTPURLResponse, http.url == req.url, http.statusCode == 200 else {
+            throw AgentError.invalidResponse
+        }
+        return (try decode(data), http)
+    }
+
+    func startLogin(_ provider: LoginProvider, challenge: LoginChallenge) async throws -> LoginStart {
+        let (start, _): (LoginStart, HTTPURLResponse) = try await login("v1/auth/start", fields: [
+            "provider": provider.rawValue, "challenge": challenge.challenge
+        ])
+        try start.validate(provider, endpoint: endpoint)
+        return start
+    }
+
+    func finishLogin(state: String, ticket: String, challenge: LoginChallenge) async throws -> CloudSession {
+        guard Self.isToken(state), Self.isToken(ticket) else { throw AgentError.invalidResponse }
+        let (info, response): (SessionInfo, HTTPURLResponse) = try await login("v1/auth/finish", fields: [
+            "state": state, "ticket": ticket, "verifier": challenge.verifier
+        ])
+        guard Self.isID(info.sessionId), let url = response.url,
+              let field = response.value(forHTTPHeaderField: "Set-Cookie") else { throw AgentError.invalidResponse }
+        // A __Host- cookie must explicitly cover "/" and omit Domain, even for the current host.
+        let attributes = field.split(separator: ";").dropFirst().map {
+            $0.prefix(while: { $0 != "=" }).trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": field], for: url)
+        guard attributes.filter({ $0 == "path" }).count == 1, !attributes.contains("domain"),
+              cookies.count == 1, let cookie = cookies.first, cookie.name == Self.cookieName,
+              cookie.domain == url.host, cookie.path == "/", cookie.isSecure, cookie.isHTTPOnly,
+              cookie.expiresDate.map({ $0 > .now }) ?? true, Self.isToken(cookie.value) else {
+            throw AgentError.invalidResponse
+        }
+        return CloudSession(cookie: cookie.value, tag: info.sessionId)
+    }
+
+    func authenticate(cookie: String) async throws -> CloudSession {
+        let info: SessionInfo = try await read(request("v1/session", cookie: cookie))
+        guard Self.isID(info.sessionId) else { throw AgentError.invalidResponse }
+        return CloudSession(cookie: cookie, tag: info.sessionId)
+    }
+
+    func conversations(_ session: CloudSession) async throws -> [Conversation] {
+        let rows: [Conversation] = try await read(request("v1/conversations", cookie: session.cookie, tag: session.tag))
+        guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
+        return rows
+    }
+
+    func history(_ session: CloudSession, id: String, before: Int? = nil) async throws -> [Turn] {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        var req = try request("v1/conversations/" + id, cookie: session.cookie, tag: session.tag)
+        if let before { req.url?.append(queryItems: [URLQueryItem(name: "before", value: String(before))]) }
+        let turns: [Turn] = try await read(req)
+        guard let first = turns.first, first.revision > 0,
+              zip(turns, turns.dropFirst()).allSatisfy({ $0.revision < $1.revision }),
+              before.map({ value in turns.allSatisfy { $0.revision < value } }) ?? true else {
+            throw AgentError.invalidResponse
+        }
+        return turns
+    }
+
+    func logout(_ session: CloudSession) async throws {
+        let req = try request("auth/logout", method: "POST", cookie: session.cookie, tag: session.tag)
+        let (_, response) = try await network.data(for: req)
+        try check(response, type: nil)
+    }
+
+    func chatRequest(_ session: CloudSession, id: String?, message: String) throws -> URLRequest {
+        if let id, !Self.isID(id) { throw AgentError.invalidResponse }
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AgentError.http(400) }
+        guard message.utf8.count <= 8192 else { throw AgentError.oversized }
+        var req = try request("v1/chat", method: "POST", cookie: session.cookie, tag: session.tag)
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload = ["message": message]
+        payload["conversation_id"] = id
+        let data = try JSONEncoder().encode(payload)
+        guard data.count <= 32 * 1024 else { throw AgentError.oversized }
+        req.httpBody = data
+        return req
+    }
+
+    func chat(_ session: CloudSession, id: String?, message: String,
+              delta: @MainActor @Sendable (String) -> Void) async throws -> Receipt {
+        let req = try chatRequest(session, id: id, message: message)
+        let (bytes, response) = try await network.bytes(for: req)
+        defer { bytes.task.cancel() }
+        try check(response, type: "text/event-stream")
+        var parser = ChatStream(expectedID: id)
+        for try await byte in bytes {
+            guard let event = try parser.push(byte) else { continue }
+            try Task.checkCancellation()
+            switch event {
+            case .text(let text): await delta(text)
+            case .done(let receipt): return receipt
+            }
+        }
+        throw AgentError.interrupted
+    }
+}

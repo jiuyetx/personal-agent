@@ -1,0 +1,391 @@
+import CryptoKit
+import Foundation
+import Testing
+@testable import PersonalAgent
+
+private let id = String(repeating: "a", count: 32)
+private let trace = String(repeating: "b", count: 32)
+private let token = String(repeating: "t", count: 43)
+private let header = #"{"conversation_id":"\#(id)","trace_id":"\#(trace)"}"#
+private let meta = "event: meta\ndata: \(header)\n\n"
+private let done = "event: done\ndata: {\"conversation_id\":\"\(id)\",\"trace_id\":\"\(trace)\",\"revision\":1}\n\n"
+private let chunk = "event: delta\ndata: {\"text\":\"中文🌱\\n\"}\n\n"
+private let fixture = CloudSession(cookie: token, tag: trace)
+
+private func parse(_ input: String, expectedID: String? = nil) throws -> [ChatStream.Event] {
+    var parser = ChatStream(expectedID: expectedID)
+    return try input.utf8.compactMap { try parser.push($0) }
+}
+
+@Test func streamBoundariesAndHeartbeats() throws {
+    for newline in ["\n", "\r\n", "\r"] {
+        let input = meta + ": keep-alive\n\nevent: future\ndata: 123\n\n" + chunk + done
+        let events = try parse(input.replacingOccurrences(of: "\n", with: newline))
+        #expect(events == [.text("中文🌱\n"), .done(Receipt(conversationId: id, traceId: trace, revision: 1))])
+    }
+}
+
+@Test func multipleDataLinesAndIncompleteFrames() throws {
+    let events = try parse(meta + "event: delta\ndata: {\ndata: \"text\":\"hi\"}\n\n" + done.dropLast())
+    #expect(events == [.text("hi")])
+}
+
+@Test func badSequenceAndIDsAreRejected() {
+    for bad in [chunk, done, meta + meta, meta + done.replacingOccurrences(of: trace, with: id),
+                meta + done.replacingOccurrences(of: id, with: trace),
+                meta + done.replacingOccurrences(of: ":1", with: ":0"),
+                meta.replacingOccurrences(of: id, with: "invalid"),
+                meta + "event: delta\ndata: {}\n\n",
+                String(repeating: "x", count: 256 * 1024 + 1)] {
+        #expect(throws: AgentError.invalidResponse) { try parse(bad) }
+    }
+    #expect(throws: AgentError.invalidResponse) { try parse(meta, expectedID: trace) }
+}
+
+@Test func serverErrorAfterPartialReply() {
+    #expect(throws: AgentError.http(429)) {
+        try parse(meta + chunk + "event: error\ndata: {\"status\":429,\"trace_id\":\"\(trace)\"}\n\n")
+    }
+}
+
+@Test func originAndCookiesAreRestricted() throws {
+    for host in ["", "https://site.example", "site.example/a", "site.example?x", "user@site.example", "a..b",
+                 "site.example:123", "site.example#x", "-site.example", "site.example\n", "another.example/.."] {
+        #expect(Endpoint(host: host) == nil)
+    }
+    let endpoint = try #require(Endpoint(host: "chat.example.org"))
+    #expect(endpoint.owns(endpoint.loginURL))
+    for url in ["http://chat.example.org", "https://chat.example.org.evil.invalid", "https://chat.example.org:444"] {
+        #expect(!endpoint.owns(try #require(URL(string: url))))
+    }
+    #expect(!Webchat.isToken(String(repeating: "x", count: 42) + "\n"))
+    #expect(!Webchat.isID(String(repeating: "x", count: 32)))
+}
+
+@Test func chatMatchesGoContract() throws {
+    let api = Webchat(endpoint: try #require(Endpoint(host: "chat.example.org")))
+    let request = try api.chatRequest(fixture, id: nil, message: "你好")
+    #expect(request.url?.absoluteString == "https://chat.example.org/v1/chat")
+    #expect(request.httpMethod == "POST")
+    #expect(request.value(forHTTPHeaderField: "Origin") == "https://chat.example.org")
+    #expect(request.value(forHTTPHeaderField: "X-Webchat-Session") == trace)
+    #expect(request.value(forHTTPHeaderField: "Cookie") == "__Host-pa_session=" + token)
+    #expect(request.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+    let newBody = try JSONDecoder().decode([String: String].self, from: #require(request.httpBody))
+    #expect(newBody == ["message": "你好"])
+    let next = try api.chatRequest(fixture, id: id, message: "继续")
+    let body = try JSONDecoder().decode([String: String].self, from: #require(next.httpBody))
+    #expect(body == ["message": "继续", "conversation_id": id])
+}
+
+@Test func limitsUseEncodedBytes() throws {
+    let api = Webchat(endpoint: try #require(Endpoint(host: "chat.example.org")))
+    _ = try api.chatRequest(fixture, id: nil, message: String(repeating: "a", count: 8192))
+    #expect(throws: AgentError.oversized) {
+        try api.chatRequest(fixture, id: nil, message: String(repeating: "你", count: 2731))
+    }
+    #expect(throws: AgentError.oversized) {
+        try api.chatRequest(fixture, id: nil, message: String(repeating: "\u{01}", count: 6100))
+    }
+    #expect(throws: AgentError.http(400)) { try api.chatRequest(fixture, id: nil, message: " \n") }
+    #expect(throws: AgentError.invalidResponse) { try api.chatRequest(fixture, id: "../auth", message: "hi") }
+}
+
+// Each case uses its own ephemeral session. No test contacts a live account.
+private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        var code = 200
+        var type = "application/json"
+        var body = ""
+        switch url.path {
+        case "/v1/session":
+            body = #"{"session_id":"\#(trace)","operator":false}"#
+        case "/v1/conversations":
+            body = #"[{"conversation_id":"\#(id)","title":"计划","revision":3,"updated_at":"2026-08-01T10:00:00Z"}]"#
+        case "/v1/conversations/" + id:
+            body = url.query == "before=2" ? #"[{"revision":1,"question":"a","answer":"b"}]"# : "[]"
+        case "/auth/logout": code = 204
+        case "/v1/chat":
+            type = "text/event-stream; charset=utf-8"
+            switch url.host {
+            case "denied.example.org": code = 401
+            case "offline.example.org", "slow.example.org": body = meta + chunk
+            case "changed.example.org": body = meta + chunk + done.replacingOccurrences(of: ":1", with: ":4")
+            case "busy.example.org": body = meta + chunk + "event: error\ndata: {\"status\":429}\n\n"
+            case "html.example.org": type = "text/html"
+            default: body = meta + chunk + done
+            }
+        default: code = 404
+        }
+        if request.value(forHTTPHeaderField: "Cookie") != "__Host-pa_session=" + token ||
+            (url.path != "/v1/session" && request.value(forHTTPHeaderField: "X-Webchat-Session") != trace) {
+            code = 401
+        }
+        let http = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: ["Content-Type": type])!
+        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        for byte in body.utf8 { client?.urlProtocol(self, didLoad: Data([byte])) }
+        if url.host != "slow.example.org" { client?.urlProtocolDidFinishLoading(self) }
+    }
+}
+
+private func client(_ name: String = "chat") -> Webchat {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [FixtureProtocol.self]
+    return Webchat(endpoint: Endpoint(host: name + ".example.org")!, configuration: config)
+}
+
+@Test func sessionListHistoryAndLogout() async throws {
+    let api = client()
+    let verified = try await api.authenticate(cookie: token)
+    #expect(verified.tag == trace)
+    let list = try await api.conversations(verified)
+    #expect(list.first?.title == "计划")
+    let rows = try await api.history(verified, id: id, before: 2)
+    #expect(rows == [Turn(revision: 1, question: "a", answer: "b")])
+    try await api.logout(verified)
+}
+
+@Test @MainActor func urlSessionStreaming() async throws {
+    var answer = ""
+    let receipt = try await client().chat(fixture, id: nil, message: "hello") { answer += $0 }
+    #expect(answer == "中文🌱\n")
+    #expect(receipt.conversationId == id)
+}
+
+@Test func failureBeforeAndAfterStreamStarts() async {
+    for (host, expected) in [("denied", AgentError.http(401)), ("busy", .http(429)),
+                             ("html", .invalidResponse), ("offline", .interrupted)] {
+        await #expect(throws: expected) {
+            try await client(host).chat(fixture, id: nil, message: "hello") { _ in }
+        }
+    }
+}
+
+#if !SWIFT_PACKAGE
+@MainActor
+private func waitUntil(_ condition: () -> Bool) async throws {
+    for _ in 0..<200 {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    Issue.record("View model failed to reach the expected state")
+}
+
+@Test @MainActor func cancellationDoesNotCommitAPartialResponse() async throws {
+    let model = ChatViewModel(api: client("slow"), session: fixture)
+    model.draft = "hello"
+    model.send()
+    try await waitUntil { !model.partial.isEmpty }
+    #expect(model.turns.isEmpty)
+    model.stop()
+    try await waitUntil { !model.busy }
+    #expect(model.turns.isEmpty)
+    #expect(model.conversationID == nil)
+    #expect(model.draft == "hello")
+    #expect(model.partial.isEmpty)
+}
+
+@Test @MainActor func onlyCommittedTurnsAreVisibleAsHistory() async throws {
+    let model = ChatViewModel(api: client(), session: fixture)
+    model.draft = "hello"
+    model.send()
+    model.send()
+    try await waitUntil { !model.busy }
+    #expect(model.turns == [Turn(revision: 1, question: "hello", answer: "中文🌱\n")])
+    #expect(model.conversationID == id)
+    model.clear()
+    #expect(model.turns.isEmpty)
+    #expect(model.conversationID == nil)
+}
+
+@Test @MainActor func expiredSessionAndChangedRevisionAreDistinct() async throws {
+    for host in ["denied", "changed", "busy"] {
+        let model = ChatViewModel(api: client(host), session: fixture)
+        model.draft = "hello"
+        model.send()
+        try await waitUntil { !model.busy }
+        #expect(model.expired == (host == "denied"))
+        #expect(model.needsRefresh == (host == "changed"))
+        #expect(model.turns.isEmpty)
+        #expect(model.problem != nil)
+        if host == "changed" {
+            model.draft = "next"
+            #expect(!model.canSend)
+        }
+    }
+}
+#endif
+
+private func proofDigest(_ verifier: String) -> String {
+    Data(SHA256.hash(data: Data(verifier.utf8))).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+}
+
+private final class LoginFixture: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    private func fields() -> [String: String] {
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var chunk = [UInt8](repeating: 0, count: 512)
+            while true {
+                let n = stream.read(&chunk, maxLength: chunk.count)
+                if n <= 0 { break }
+                data.append(contentsOf: chunk.prefix(n))
+            }
+        }
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+    }
+
+    override func startLoading() {
+        let url = request.url!
+        let host = url.host!
+        let origin = "https://" + host
+        let body = fields()
+        var headers = ["Content-Type": "application/json"]
+        var responseURL = url
+        var status = 200
+        var payload: [String: String] = [:]
+        if url.path == "/v1/session", request.httpMethod == "GET",
+           request.value(forHTTPHeaderField: "Cookie") == "__Host-pa_session=" + token {
+            payload = ["session_id": host.hasPrefix("disagree-") ? id : trace]
+        } else if url.path == "/auth/logout", request.httpMethod == "POST",
+                  request.value(forHTTPHeaderField: "Origin") == origin,
+                  request.value(forHTTPHeaderField: "X-Webchat-Session") == trace,
+                  request.value(forHTTPHeaderField: "Cookie") == "__Host-pa_session=" + token {
+            status = 204
+        } else if request.httpMethod != "POST" || request.value(forHTTPHeaderField: "Origin") != origin ||
+            request.value(forHTTPHeaderField: "Content-Type") != "application/json" ||
+            request.value(forHTTPHeaderField: "Cookie") != nil || request.value(forHTTPHeaderField: "X-Webchat-Session") != nil {
+            status = 403
+        } else if url.path == "/v1/auth/start", let provider = body["provider"], let state = body["challenge"], body.count == 2 {
+            var base = provider == "apple" ? "https://appleid.apple.com/auth/authorize" : "https://accounts.google.com/o/oauth2/v2/auth"
+            var redirect = origin + "/auth/" + provider + "/login/callback"
+            var query = "?state=" + state
+            switch host {
+            case "spoof.example.org": base = "https://accounts.google.com.invalid/o/oauth2/v2/auth"
+            case "mismatch.example.org": base = "https://appleid.apple.com/auth/authorize"
+            case "path.example.org": base += "/other"
+            case "redirect.example.org": redirect = "https://other.example.org/auth/google/login/callback"
+            case "repeated.example.org": query += "&state=" + state
+            case "wrong.example.org": query = "?state=" + token
+            case "disabled.example.org": status = 501
+            default: break
+            }
+            payload = ["url": base + query + "&redirect_uri=" + redirect, "state": state]
+        } else if url.path == "/v1/auth/finish", body.count == 3, body["ticket"] == token,
+                  let verifier = body["verifier"], body["state"] == proofDigest(verifier) {
+            // Test responses mirror Webchat's host-only development-session cookie.
+            payload = ["session_id": trace]
+            let pair = "__Host-pa_session=" + token
+            let cookie = pair + "; Path=/; Max-Age=43200; HttpOnly; Secure; SameSite=Lax"
+            headers["Set-Cookie"] = cookie
+            switch host {
+            case "missing.example.org": headers["Set-Cookie"] = nil
+            case "secure.example.org": headers["Set-Cookie"] = pair + "; Path=/; HttpOnly"
+            case "httponly.example.org": headers["Set-Cookie"] = pair + "; Path=/; Secure"
+            case "scoped.example.org": headers["Set-Cookie"] = pair + "; Path=/v1; Secure; HttpOnly"
+            case "domain.example.org": headers["Set-Cookie"] = cookie + "; Domain=" + host
+            case "expired.example.org": headers["Set-Cookie"] = pair + "; Path=/; Secure; HttpOnly; Max-Age=-1"
+            case "duplicate.example.org": headers["Set-Cookie"] = cookie + ", " + cookie
+            case "badcookie.example.org": headers["Set-Cookie"] = cookie.replacingOccurrences(of: token, with: "bad")
+            case "badtag.example.org": payload = ["session_id": "invalid"]
+            case "cross.example.org": responseURL = URL(string: "https://other.example.org/v1/auth/finish")!
+            case "wrongpath.example.org": responseURL = URL(string: origin + "/v1/session")!
+            case "redirected.example.org": status = 303
+            default: break
+            }
+        } else {
+            status = 400
+        }
+        let response = HTTPURLResponse(url: responseURL, statusCode: status, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: try! JSONEncoder().encode(payload))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+func loginClient(_ name: String = "chat") -> Webchat {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [LoginFixture.self]
+    return Webchat(endpoint: Endpoint(host: name + ".example.org")!, configuration: config)
+}
+
+@Test func appleAndGoogleUseFreshLoginChallengesAndBoundCookies() async throws {
+    for provider in [LoginProvider.apple, .google] {
+        let challenge = try LoginChallenge()
+        #expect(Webchat.isToken(challenge.verifier))
+        #expect(Webchat.isToken(challenge.challenge))
+        #expect(challenge.challenge == proofDigest(challenge.verifier))
+        #expect(try LoginChallenge().verifier != challenge.verifier)
+        let api = loginClient()
+        let start = try await api.startLogin(provider, challenge: challenge)
+        #expect(start.state == challenge.challenge)
+        #expect(start.url.host == (provider == .apple ? "appleid.apple.com" : "accounts.google.com"))
+        let callback = try #require(URL(string: "personalagent-login://oauth/complete?ticket=\(token)&state=\(start.state)"))
+        let ticket = try start.ticket(from: callback)
+        let session = try await api.finishLogin(state: start.state, ticket: ticket, challenge: challenge)
+        #expect(session.tag == trace)
+        #expect(session.cookie == token)
+    }
+}
+
+@Test func loginRejectsUntrustedAuthorizationURLsAndMissingProviders() async throws {
+    let challenge = try LoginChallenge()
+    for name in ["spoof", "mismatch", "path", "redirect", "repeated", "wrong"] {
+        await #expect(throws: AgentError.invalidResponse) {
+            try await loginClient(name).startLogin(.google, challenge: challenge)
+        }
+    }
+    await #expect(throws: AgentError.http(501)) {
+        try await loginClient("disabled").startLogin(.apple, challenge: challenge)
+    }
+}
+
+@Test func loginCallbackRejectsWrongStateExtraFieldsAndInvalidURLs() throws {
+    let start = LoginStart(url: URL(string: "https://appleid.apple.com/auth/authorize")!, state: token)
+    let base = "personalagent-login://oauth/complete"
+    let query = "?state=\(token)&ticket=\(token)"
+    let cancel = try #require(URL(string: base + "?state=\(token)&cancelled=1"))
+    #expect(throws: CancellationError.self) { try start.ticket(from: cancel) }
+    let failed = try #require(URL(string: base + "?state=\(token)&failed=1"))
+    #expect(throws: AgentError.unavailable("授权服务暂时无法完成登录，请稍后重试。")) {
+        try start.ticket(from: failed)
+    }
+    for text in [
+        base + "?state=wrong&cancelled=1", base + "?state=wrong&ticket=" + token,
+        base + "?state=\(token)&state=\(token)", base + query + "&code=secret",
+        base + query + "&ticket=" + token, base + query + "#unexpected", base + "?state=\(token)&ticket=bad",
+        base + "/other" + query, "personalagent-login://oauth:443/complete" + query,
+        "personalagent-login://other/complete" + query, "personalagent-connectors://oauth/complete" + query,
+    ] {
+        let callback = try #require(URL(string: text))
+        #expect(throws: AgentError.invalidResponse) { try start.ticket(from: callback) }
+    }
+}
+
+@Test func loginFinishRejectsInvalidCookiesTagsAndRedirects() async throws {
+    let c = try LoginChallenge()
+    for name in ["missing", "secure", "httponly", "scoped", "domain", "expired", "duplicate",
+                 "badcookie", "badtag", "cross", "wrongpath"] {
+        await #expect(throws: AgentError.invalidResponse) {
+            try await loginClient(name).finishLogin(state: c.challenge, ticket: token, challenge: c)
+        }
+    }
+    await #expect(throws: AgentError.http(303)) {
+        try await loginClient("redirected").finishLogin(state: c.challenge, ticket: token, challenge: c)
+    }
+    await #expect(throws: AgentError.invalidResponse) {
+        try await loginClient().finishLogin(state: "bad", ticket: token, challenge: c)
+    }
+}

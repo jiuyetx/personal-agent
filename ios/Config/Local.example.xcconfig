@@ -1,0 +1,2 @@
+// Duplicate this file as Local.xcconfig and enter the Webchat hostname.
+AGENT_HOST = chat.example.com

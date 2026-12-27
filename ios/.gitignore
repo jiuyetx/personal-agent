@@ -1,0 +1,23 @@
+.DS_Store
+*.xcuserstate
+xcuserdata/
+DerivedData/
+.build/
+build/
+*.xcresult
+*.xcarchive
+*.ipa
+*.p8
+*.p12
+*.mobileprovision
+Config/Local.xcconfig
+.env
+.env.*
+.swiftpm/
+
+# The repository root excludes local images and JSON exports.
+!/App/Assets.xcassets/**/Contents.json
+!/App/Assets.xcassets/**/*.png
+!/docs/home.png
+!/docs/login.png
+!/docs/connectors.png

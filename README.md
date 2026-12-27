@@ -53,6 +53,7 @@ go run ./cmd/personal-agent -temporary -index testdata/sample.ndjson
 | 模式 | 依赖 |
 | --- | --- |
 | 多用户网页 | 独立 Webchat API、PostgreSQL、GitHub OAuth、Cloudflare Worker、聊天专用模型中继 |
+| [iOS Google 连接器](docs/ios-connectors.md) | Webchat 登录、独立的 Google Web OAuth 客户端、Gmail API 与 Calendar API |
 | 本地检索 | Go 和 JSONL 索引。仓库内含 [样例数据](testdata/sample.ndjson) |
 | CLI 对话 | 已登录的 Codex CLI。持久模式还需 PostgreSQL |
 | 微信云端模式 | Linux 服务、微信扫码绑定、PostgreSQL、Redis、RabbitMQ，以及通过私有网络可达的 Ollama 网关 |

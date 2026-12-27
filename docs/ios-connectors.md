@@ -1,0 +1,48 @@
+# iOS Google 连接器
+
+Webchat 用户可以分别连接 Gmail 和 Google 日历。每个用户最多有 24 条连接，同一邮箱的两种服务各占一条。用相同服务和邮箱重新授权会替换原连接。个人 CLI 和微信的 Google 配置、数据库和令牌不会被 Webchat 访问。iPhone 的系统日历、提醒和健康数据由 iOS 直接处理，本服务不提供上传接口。
+
+## 准备服务
+
+1. 在 Google Cloud 项目中启用 Gmail API 和 Google Calendar API。配置 OAuth 同意屏幕，测试期添加测试用户。创建 [Web 应用 OAuth 客户端](https://developers.google.com/identity/protocols/oauth2/web-server)。将已授权的重定向地址设为 `https://<Webchat 主机>/auth/google/connectors/callback`，主机需与 `WEBCHAT_ORIGIN` 一致。不要填写 iOS 回跳地址或 CLI 的回环地址。
+2. 只在 Webchat 服务的受保护环境中设置 `WEBCHAT_GOOGLE_CLIENT_ID` 和 `WEBCHAT_GOOGLE_CLIENT_SECRET`。两个值都留空时连接器返回 501，缺少其中之一会使服务拒绝启动。沿用原来的 `WEBCHAT_DATA_KEY`，不要把真实值保存到源码、日志或 iOS 包。
+3. 发布新版 Webchat 前，用已有的独立 Webchat 数据库管理流程应用内嵌迁移。命令形式为 `webchat migrate --db pa_webchat --socket /var/run/postgresql`，要求 postgres 身份和本地 5432 套接字。迁移 004 只在 Webchat 库创建 `webchat.google_connections` 和强制行级隔离策略。新版程序启动时会检查六张表的隔离设置，即使 Google 配置留空也应先迁移。原有应用角色没有建表权限。
+4. 确认实际提供域名服务的 Worker 已同步路由。独立 `personal-agent-web` 仓库的 `edge/worker.js` 和此仓库的 `web/edge/worker.js` 都有相同的连接器路径和方法白名单。保留手动重定向和禁止缓存，禁止记录回调查询字符串、认证头、请求体和响应体。Webchat 要能通过 HTTPS 访问 Google OAuth、用户信息、Gmail 和 Calendar API。
+5. 使用单独的测试账号验收。重新启动会清除内存中的 Webchat 会话、授权流程和发信预览，用户需要重新登录。已有 Google 连接保存在数据库。当前实现适合单实例，授权和确认步骤需在同一进程内完成。
+
+如需暂停功能，移除两个 Google 环境变量后重启服务，并关闭对应边缘路由。此操作不会删除已有授权记录。计划撤销访问时应先让用户断开连接，或在 [Google 账号](https://myaccount.google.com/connections) 撤销授权。
+
+## 权限与网络协议
+
+每次连接只申请 `userinfo.email` 和下表中的一个作用域。表中省略共同前缀 `https://www.googleapis.com/auth/`。上线前核对 [Gmail 权限与验证要求](https://developers.google.com/workspace/gmail/api/auth/scopes)和 [Calendar 权限](https://developers.google.com/workspace/calendar/api/auth)。
+
+| 服务 | 只读 | 管理 | 应用开放的写操作 |
+| --- | --- | --- | --- |
+| gmail | gmail.readonly | gmail.modify | 星标、已读、归档及反向操作，确认后发送单收件人纯文本和回复 |
+| calendar | calendar.events.owned.readonly | calendar.events.owned | 在主日历新建有起止时间的活动，不添加参与者 |
+
+所有 `/v1/connectors/` 操作需要 Webchat 会话 Cookie 和对应 `X-Webchat-Session`。POST 还需精确匹配的 `Origin` 和 JSON 请求体，最大 32 KiB。调用者身份来自有效会话。业务请求的 `account` 为服务端返回的连接 ID。
+
+| 方法和路径 | 行为 |
+| --- | --- |
+| GET accounts | 返回 ID、类型、邮箱、模式，无令牌 |
+| POST connect | 传 kind 和 mode，返回 Google 系统浏览器授权 URL 和 flow。启用 PKCE，十分钟有效 |
+| GET /auth/google/connectors/callback | 唯一使用完整路径的外部回调。核对 state 后向 iOS 自定义协议传一次性 ticket，不传 Google code 或 token |
+| POST finish | 由发起会话提交 flow 和 ticket。交换授权码，检查 scope 和已验证的邮箱，完成加密存储 |
+| POST disconnect | 按用户和连接删除凭据。iOS 默认不要求 Google 全局撤销，避免影响同一账号的其他服务 |
+| POST list、get、modify | 按 query 和 page 分页，每次最多 15 封。详情和修改指定 id，修改限定 action 白名单 |
+| POST prepare、send | 预览绑定账号的当前授权、登录会话和正文。五分钟内用一次性 ticket 确认，发送前即消费，失败不重试 |
+| POST events、createEvent | 传 RFC 3339 格式的 start、end。查询支持 page，创建使用稳定的 32 位十六进制 id 和 subject，重复 ID 冲突时核查日历 |
+
+服务器使用 Webchat 数据密钥加密账号和令牌，附加认证数据绑定用户与连接 ID。条件更新防止旧刷新覆盖断开后重新授权的连接。邮件正文和日程仅按请求经过后端，发信预览在内存中短暂保留，不加入对话、记忆或追踪。发信结果不明时必须先检查已发送邮件。授权过期返回 428，过期或已消费的预览返回 409。
+
+## 隔离验证
+
+```sh
+go test ./...
+go vet ./...
+bash deploy/check-webchat.sh
+node --test web/test/worker.test.js
+```
+
+数据库脚本需要 PATH 上的 initdb 和 pg_ctl，在临时目录启动只监听 Unix 套接字的 PostgreSQL，重复执行迁移并运行竞态检测。Google 请求使用模拟传输层，覆盖多邮箱、权限隔离、跨会话回调、令牌刷新、预览重放、发送结果未知和日历请求。真实 Google 授权、外部邮件投递和线上路由需发布后单独验收。

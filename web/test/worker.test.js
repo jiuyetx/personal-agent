@@ -39,3 +39,25 @@ test('chat preserves streaming response and bypasses caches', async t => {
   })
   assert.equal(await worker.fetch(new Request(origin + '/v1/chat', { method: 'POST' }), env), response)
 })
+
+test('Google connectors use an exact route allowlist, no asset fallback or automatic redirects', async t => {
+  const seen = []
+  t.mock.method(globalThis, 'fetch', async (req, opts) => {
+    assert.equal(opts.cache, 'no-store')
+    assert.equal(opts.redirect, 'manual')
+    seen.push(req.url)
+    return new Response(null, {status: 204})
+  })
+  for (const [path,method,code] of [
+    ['/auth/google/connectors/callback?state=sample&code=synthetic','GET',204],
+    ['/v1/connectors/accounts','GET',204], ['/v1/connectors/connect','POST',204],
+    ['/v1/connectors/send','GET',405], ['/v1/connectors/send','DELETE',405],
+    ['/v1/connectors/invented','POST',404], ['/auth/google/connectors/callback','POST',405]
+  ]) {
+    assert.equal((await worker.fetch(new Request(origin + path,{method}),env)).status,code)
+  }
+  for (const op of ['finish','disconnect','list','get','modify','prepare','send','events','createEvent']) {
+    assert.equal((await worker.fetch(new Request(origin + '/v1/connectors/' + op, { method: 'POST' }), env)).status, 204)
+  }
+  assert.equal(seen.length, 12)
+})

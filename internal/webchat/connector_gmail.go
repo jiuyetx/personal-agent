@@ -1,0 +1,242 @@
+package webchat
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"html"
+	"mime"
+	"net/mail"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	gmail "google.golang.org/api/gmail/v1"
+	"google.golang.org/api/googleapi"
+
+	"personal-agent/internal/mailtext"
+)
+
+var googleMessageID = regexp.MustCompile("^[0-9a-fA-F]{1,64}$")
+var mailReference = regexp.MustCompile(`^<[a-zA-Z0-9._+%-]+@[a-zA-Z0-9.-]+>$`)
+
+type mailbox struct {
+	api     *gmail.Service
+	rec     grantRecord
+	owner   int64
+	session string
+}
+type mailRow struct {
+	ID                string `json:"id"`
+	From              string `json:"from"`
+	Subject           string `json:"subject"`
+	Preview           string `json:"preview"`
+	Body              string `json:"body,omitempty"`
+	ReplyTo           string `json:"reply_to,omitempty"`
+	Received          int64  `json:"received"`
+	Unread            bool   `json:"unread"`
+	Starred           bool   `json:"starred"`
+	Inbox             bool   `json:"inbox"`
+	thread, reference string
+}
+type mailPage struct {
+	Items []mailRow `json:"items"`
+	Next  string    `json:"next"`
+}
+
+func (b mailbox) get(ctx context.Context, id string, full bool) (mailRow, error) {
+	if !googleMessageID.MatchString(id) {
+		return mailRow{}, errInvalid
+	}
+	q := b.api.Users.Messages.Get("me", id)
+	if full {
+		q.Format("full")
+	} else {
+		q.Format("metadata").MetadataHeaders("From", "Subject", "Reply-To", "Message-ID")
+	}
+	m, err := q.Context(ctx).Do()
+	if err != nil {
+		return mailRow{}, err
+	}
+	if m.Id != id {
+		return mailRow{}, errModel
+	}
+	header := func(k string) string { return mailtext.Clean(mailtext.Header(m, k), 300) }
+	row := mailRow{ID: id, From: header("From"), Subject: header("Subject"), Preview: mailtext.Clean(html.UnescapeString(m.Snippet), 300),
+		Received: m.InternalDate, Unread: slices.Contains(m.LabelIds, "UNREAD"), Starred: slices.Contains(m.LabelIds, "STARRED"),
+		Inbox: slices.Contains(m.LabelIds, "INBOX"), thread: m.ThreadId, reference: header("Message-ID")}
+	target := header("Reply-To")
+	if target == "" {
+		target = row.From
+	}
+	if a, e := mail.ParseAddress(target); e == nil {
+		row.ReplyTo = a.Address
+	}
+	if full {
+		row.Body = mailtext.Text(m)
+		if row.Body == "" {
+			row.Body = "这封邮件没有可显示的正文。"
+		}
+	}
+	return row, nil
+}
+
+func (b mailbox) list(ctx context.Context, in connectorRequest) (mailPage, error) {
+	var result mailPage
+	if len(in.Query) > 1024 || len(in.Page) > 2048 {
+		return result, errInvalid
+	}
+	q := b.api.Users.Messages.List("me").Q(in.Query).MaxResults(15)
+	if in.Page != "" {
+		q.PageToken(in.Page)
+	}
+	items, err := q.Context(ctx).Do()
+	if err != nil {
+		return result, err
+	}
+	result.Next = items.NextPageToken
+	rows := make([]mailRow, len(items.Messages))
+	problems := make([]error, len(rows))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4)
+	for i, m := range items.Messages {
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			rows[i], problems[i] = b.get(ctx, m.Id, false)
+		})
+	}
+	wg.Wait()
+	result.Items = []mailRow{}
+	for i, e := range problems {
+		var api *googleapi.Error
+		if errors.As(e, &api) && api.Code == 404 {
+			continue
+		}
+		if e != nil {
+			return mailPage{}, e
+		}
+		result.Items = append(result.Items, rows[i])
+	}
+	return result, nil
+}
+
+func (b mailbox) modify(ctx context.Context, id, action string) (mailRow, error) {
+	if !googleMessageID.MatchString(id) {
+		return mailRow{}, errInvalid
+	}
+	change := &gmail.ModifyMessageRequest{}
+	switch action {
+	case "star":
+		change.AddLabelIds = []string{"STARRED"}
+	case "unstar":
+		change.RemoveLabelIds = []string{"STARRED"}
+	case "read":
+		change.RemoveLabelIds = []string{"UNREAD"}
+	case "unread":
+		change.AddLabelIds = []string{"UNREAD"}
+	case "archive":
+		change.RemoveLabelIds = []string{"INBOX"}
+	case "unarchive":
+		change.AddLabelIds = []string{"INBOX"}
+	default:
+		return mailRow{}, errInvalid
+	}
+	_, err := b.api.Users.Messages.Modify("me", id, change).Context(ctx).Do()
+	if err != nil {
+		return mailRow{}, err
+	}
+	return b.get(ctx, id, true)
+}
+
+type mailPreview struct {
+	From                        string `json:"from"`
+	To                          string `json:"to"`
+	Subject                     string `json:"subject"`
+	Body                        string `json:"body"`
+	Ticket                      string `json:"ticket"`
+	owner                       int64
+	session, epoch, thread, ref string
+	expires                     time.Time
+}
+
+func validConnectorLine(s string, limit int) bool {
+	return strings.TrimSpace(s) != "" && len(s) <= limit && strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
+	}) < 0
+}
+
+func (g *googlePlugin) prepare(ctx context.Context, b mailbox, in connectorRequest) (mailPreview, error) {
+	p := mailPreview{From: b.rec.Account.Email, To: strings.TrimSpace(in.To), Subject: strings.TrimSpace(in.Subject), Body: strings.TrimSpace(in.Body),
+		Ticket: opaque(), owner: b.owner, session: b.session, epoch: b.rec.Epoch, expires: time.Now().Add(5 * time.Minute)}
+	if in.ID != "" {
+		row, err := b.get(ctx, in.ID, false)
+		if err != nil {
+			return mailPreview{}, err
+		}
+		if row.ReplyTo != p.To || !googleMessageID.MatchString(row.thread) {
+			return mailPreview{}, errInvalid
+		}
+		p.Subject = row.Subject
+		if !strings.HasPrefix(strings.ToLower(p.Subject), "re:") {
+			p.Subject = "Re: " + p.Subject
+		}
+		p.thread = row.thread
+		if mailReference.MatchString(row.reference) {
+			p.ref = row.reference
+		}
+	}
+	addr, e := mail.ParseAddress(p.To)
+	if e != nil || addr.Address != p.To || !validConnectorLine(p.To, 254) || strings.ContainsAny(p.To, "<>\",; ") ||
+		!validConnectorLine(p.Subject, 998) || p.Body == "" || len(p.Body) > 16000 {
+		return mailPreview{}, errInvalid
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for key, old := range g.previews {
+		if old.session == p.session {
+			delete(g.previews, key)
+		}
+	}
+	if len(g.previews) >= 1024 {
+		return mailPreview{}, errBusy
+	}
+	ticket := p.Ticket
+	g.previews[ticket] = p
+	time.AfterFunc(5*time.Minute, func() { g.mu.Lock(); delete(g.previews, ticket); g.mu.Unlock() })
+	return p, nil
+}
+
+// Consume the exact preview once before I/O. An uncertain transport result
+// requires checking Sent, never automatic resubmission. Restart expires tickets.
+func (g *googlePlugin) send(ctx context.Context, b mailbox, ticket string) (any, error) {
+	g.mu.Lock()
+	p, ok := g.previews[ticket]
+	if !ok || p.owner != b.owner || p.session != b.session || p.epoch != b.rec.Epoch || time.Now().After(p.expires) {
+		g.mu.Unlock()
+		return nil, errConflict
+	}
+	delete(g.previews, ticket)
+	g.mu.Unlock()
+	headers := []string{"From: " + p.From, "To: " + p.To, "Subject: " + mime.QEncoding.Encode("UTF-8", p.Subject),
+		"Message-ID: <" + randomID() + "@personal-agent.invalid>", "MIME-Version: 1.0", "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64"}
+	if p.ref != "" {
+		headers = append(headers, "In-Reply-To: "+p.ref, "References: "+p.ref)
+	}
+	lines := []string{}
+	for data := base64.StdEncoding.EncodeToString([]byte(p.Body)); len(data) > 0; {
+		n := min(76, len(data))
+		lines = append(lines, data[:n])
+		data = data[n:]
+	}
+	raw := strings.Join(headers, "\r\n") + "\r\n\r\n" + strings.Join(lines, "\r\n") + "\r\n"
+	m := &gmail.Message{ThreadId: p.thread, Raw: base64.RawURLEncoding.EncodeToString([]byte(raw))}
+	result, e := b.api.Users.Messages.Send("me", m).Context(ctx).Do()
+	if e != nil || result.Id == "" {
+		return nil, context.DeadlineExceeded
+	}
+	return map[string]string{"id": result.Id}, nil
+}

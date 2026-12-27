@@ -2,6 +2,10 @@
 // origin. Never forward OAuth codes, cookies or prompts to the assets binding.
 const pages = new Set(['/', '/chat', '/chat/', '/trace', '/trace/'])
 const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|session|traces(?:\/owners)?|conversations(?:\/(?:search|[0-9a-f]{32}))?|memories(?:\/[0-9a-f]{32})?|tasks(?:\/[0-9a-f]{32})?|grants))$/
+const connectors = new Map([
+  ['/auth/google/connectors/callback', 'GET'], ['/v1/connectors/accounts', 'GET'],
+  ...['connect','finish','disconnect','list','get','modify','prepare','send','events','createEvent'].map(op => ['/v1/connectors/' + op, 'POST'])
+])
 const staticFiles = /^\/(?:lake\.svg|mark\.svg|assets\/[\w.-]+\.(?:js|css|svg|woff2))$/
 
 function reject(status) {
@@ -13,7 +17,8 @@ export default {
     const url = new URL(request.url)
     if (url.hostname !== env.WEBCHAT_HOST || url.protocol !== 'https:') return reject(400)
     const path = url.pathname
-    if (api.test(path)) {
+    if (connectors.has(path) && request.method !== connectors.get(path)) return reject(405)
+    if (api.test(path) || connectors.has(path)) {
       if (!['GET','POST','DELETE'].includes(request.method)) return reject(405)
       if (Number(request.headers.get('content-length')) > 32768) return reject(413)
       try {

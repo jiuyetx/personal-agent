@@ -35,10 +35,26 @@ iPhone 的系统日历、提醒事项和健康独立于 Google 服务。连接�
 | POST finish | 由发起会话提交 flow 和 ticket。交换授权码，检查 scope 和已验证的邮箱，完成加密存储 |
 | POST disconnect | 按用户和连接删除凭据。iOS 默认不要求 Google 全局撤销，避免影响同一账号的其他服务 |
 | POST list、get、modify | 按 query 和 page 分页，每次最多 15 封。详情和修改指定 id，修改限定 action 白名单 |
+| POST alerts | Gmail 只读增量检查。首次请求仅需 account，后续带 cursor。前台传 action=watch，后台省略或传空值。返回 cursor、ids 和 reset |
 | POST prepare、send | 预览绑定账号的当前授权、登录会话和正文。五分钟内用一次性 ticket 确认，发送前即消费，失败不重试 |
 | POST events、createEvent | 传 RFC 3339 格式的 start、end。查询支持 page，创建使用稳定的 32 位十六进制 id 和 subject，重复 ID 冲突时核查日历 |
 
 服务器使用 Webchat 数据密钥加密账号和令牌，附加认证数据绑定用户与连接 ID。条件更新防止旧刷新覆盖断开后重新授权的连接。邮件正文和日程仅按请求经过后端，发信预览在内存中短暂保留，不加入对话、记忆或追踪。发信结果不明时必须先检查已发送邮件。授权过期返回 428，过期或已消费的预览返回 409。
+
+## Gmail 分类与本地提醒
+
+先部署 Go Webchat 及 Worker 的 `POST /v1/connectors/alerts` 路由，再安装 iOS 客户端。沿用 Gmail 只读或管理授权，无需额外数据库迁移、APNs 密钥或其他通知服务。旧版服务未返回分类时，iOS 仍可收发邮件。
+
+- `list`、`get` 和 `modify` 的邮件记录新增 `category`、`priority`。分类器按 Gmail 标签和邮件元数据识别求职、财务、出行、安全、工作等类别。Gmail 重要标记和时效词可提升优先级，推广标签固定为低。Go 只调用只读接口做检查，不执行邮件内指令。启用聊天工具时，在 iOS 里问「最近有哪些高优先级未读邮件」，邮件搜索和读取工具也会返回分类与优先级。单次搜索最多 15 封，模型只能根据实际查到的结果回答。
+- 开启时以邮箱当前 `historyId` 建立基线。前台长轮询立即查询一次，空闲时每隔 15 秒再查一次，最多再查三次。每次只查一页，按顺序处理最多 15 条变更记录，下一轮从最后处理的记录继续。请求结束后前台客户端重新连接，失败时退避。没有客户端请求时，服务端不会持续扫描。参见 [Gmail 变更记录协议](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.history/list)。
+- 仅对 `messageAdded` 读取当前元数据，通知条件为收件箱、未读且高优先级。只返回匹配的邮件 ID，通知预览不含邮箱、主题或验证码。每个登录会话按邮箱分别保存游标和最近 128 个已通知 ID，部分投递失败时保留已投递 ID，整批成功后推进游标。Gmail 返回历史过期时重设基线并在邮箱显示补查提示，过期期间的历史需手动核对。
+- 进入后台后由 [BGAppRefreshTask](https://developer.apple.com/documentation/backgroundtasks/bgapprefreshtask) 尝试每个已开启账号各检查一页，最早执行时间设为 15 分钟后。[实际执行由 iOS 调度](https://developer.apple.com/forums/thread/685525)。冷启动且锁屏时钥匙串可能不可用，保留原凭据保护并等待下次刷新。回到前台立即补查。
+
+### 自研验收
+
+1. 用测试邮箱开启提醒。确认旧邮件不触发通知，收件箱的分类切换和高优先级筛选可用。
+2. 停在对话页，向测试邮箱投递一封主题为「面试邀请」的新邮件。预期只有一条通用通知，点开后进入对应邮件。另测已读、归档及推广邮件均不提醒。
+3. 断网后恢复连接，确认补查和去重。关闭提醒、断开邮箱或退出登录后核对不再投递。后台调度和锁屏通知需在真机验证。
 
 ## 隔离验证
 

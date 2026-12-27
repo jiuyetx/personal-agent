@@ -47,7 +47,13 @@ cp -n Config/Local.example.xcconfig Config/Local.xcconfig
 
 **Google 账号**　先登录 Personal Agent，再通过系统浏览器选择 Google 账号。服务端需启用 Webchat 的 Google 连接器和 Cloudflare 路由。Google Web 客户端和密钥仅配置在服务端，Google 回调为 `https://<AGENT_HOST>/auth/google/connectors/callback`。iOS 通过 `personalagent-connectors://oauth/complete` 接收一次性票据，交给原登录会话完成绑定。Google 令牌保存在 Webchat 的加密存储中。已登录的用户可以在连接器详情点击「断开账号」删除对应凭据。要在 Google 撤销授权，请到 [Google 账号连接管理](https://myaccount.google.com/connections)，这可能同时影响同一账号的其他 Google 连接。
 
-**邮件摘要**　支持本机模型的设备可手动汇总当前账号在本地当天收到的最近 15 封收件箱邮件，输入限于发件人、主题和预览。单封邮件可以从正文节选中提取要点和待办。重要邮件使用 Gmail 的 `is:important` 标记。当前不在后台定时生成摘要，也不会自动创建提醒或把连接器内容发给聊天模型。离开页面后不单独持久化邮件或健康数据。
+**邮件分类与提醒**　从「连接器 → 已连接 → Gmail」选择邮箱。只读授权即可在列表和详情看到优先级、分类。分类来自 Gmail 系统标签、发件人、主题和预览的规则匹配，可能误判。分类筛选和「只看高优先级」作用于已加载的邮件，点「加载更多」可扩大范围。「重要」仍按 Gmail 标记筛选。分类不会改写邮箱标签。
+
+在每个需要提醒的账号中打开「重要未读邮件提醒」，允许系统通知。首次仅记录当前位置。新到的收件箱邮件在检查时仍未读、优先级高且未被 Gmail 标记为推广，才会触发本地通知。点通知可打开对应邮件。退出登录或断开账号会关闭相关提醒，重新登录需重新开启。
+
+应用在前台时自动检查，即使当前停在对话页也能收到提醒。后台依赖系统安排的 App 刷新，锁屏、强制退出或后台刷新受限时可能收不到及时提醒，重新打开后会补查。当前版本没有接入 APNs。使用前需同步部署新版 Webchat 服务和边缘 Worker，详见[连接器协议及验收步骤](../docs/ios-connectors.md#gmail-分类与本地提醒)。
+
+**邮件摘要**　支持本机模型的设备可手动汇总当前账号在本地当天收到的最近 15 封收件箱邮件，输入限于发件人、主题和预览。单封邮件可以从正文节选中提取要点和待办。目前不在后台定时生成摘要，也不会自动创建系统提醒事项或把连接器内容发给聊天模型。本地只为已开启的邮件提醒保存同步位置和近期去重 ID，不保存邮件正文。
 
 ## 登录配置
 
@@ -81,6 +87,7 @@ Google 登录仅请求 `openid` 身份权限。服务端通过 `personalagent-lo
 | GET | `/v1/connectors/accounts` | 列出当前用户的连接 |
 | POST | `/v1/connectors/{connect,finish,disconnect}` | 请求授权、完成绑定、断开账号 |
 | POST | `/v1/connectors/{list,get,modify,prepare,send}` | 邮件检索、详情、改标记、预览和发送 |
+| POST | `/v1/connectors/alerts` | 建立 Gmail 同步位置、前台长轮询与后台增量检查 |
 | POST | `/v1/connectors/{events,createEvent}` | Google 主日历的查询和新建 |
 | POST | `/v1/device/tool-result` | 回传设备工具在本机执行的结果 |
 
@@ -112,7 +119,7 @@ xcodebuild build -project PersonalAgent.xcodeproj -scheme PersonalAgent \
 - `'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG CHECK_LOGIN_PAGE'` 检查 GitHub 登录表单。
 - `'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG CHECK_DISABLED_SOCIAL_LOGIN'` 仅用于 Google 登录返回 501 的环境，检查错误弹窗和切换到 GitHub 登录的流程。
 
-连接器测试覆盖多账号、会话请求、授权回调、日历时区、摘要输入范围、搜索和授权前状态。可在一次性模拟器上额外运行 `testDeviceConnectorRoundTrip`。仅在该模拟器上预先给测试应用授予 calendar 和 reminders 权限，再在测试命令附加 `'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG CONNECTOR_SIMULATOR_QA'`。该用例会在模拟器里新建日程和提醒，验证回读、完成提醒并断开。普通测试不执行这些写入。
+连接器测试覆盖多账号、会话请求、授权回调、日历时区、摘要输入范围、邮件分类、通知去重与失败重试、搜索和授权前状态。可在一次性模拟器上额外运行 `testDeviceConnectorRoundTrip`。仅在该模拟器上预先给测试应用授予 calendar 和 reminders 权限，再在测试命令附加 `'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG CONNECTOR_SIMULATOR_QA'`。该用例会在模拟器里新建日程和提醒，验证回读、完成提醒并断开。普通测试不执行这些写入。
 
 真机验收还需检查 Google 和 GitHub 回调，分别测试浏览器已登录和未登录 Google 的情况，确认取消不会发送草稿。再检查 HealthKit 分项授权、实际流式回复、Apple 智能推理、Siri 和快捷指令调用。设备端模型可用性取决于设备、系统和 Apple 智能设置。
 

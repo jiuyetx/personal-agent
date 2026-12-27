@@ -16,6 +16,10 @@
         <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).connectors</string>
         <key>CFBundleURLSchemes</key><array><string>personalagent-connectors</string></array>
     </dict></array>
+    <key>UIBackgroundModes</key>
+    <array><string>fetch</string></array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array><string>$(PRODUCT_BUNDLE_IDENTIFIER).mail-refresh</string></array>
     <key>AgentHost</key>
     <string>$(AGENT_HOST)</string>
     <key>CFBundleDisplayName</key>

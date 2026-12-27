@@ -42,7 +42,7 @@ struct ConnectorResult: Decodable, Sendable { let id: String }
 struct DisconnectResult: Decodable, Sendable { let revoked: Bool }
 
 enum ConnectorRoute: String, Sendable {
-    case accounts, connect, finish, disconnect, list, get, modify, prepare, send, events, createEvent
+    case accounts, connect, finish, disconnect, list, alerts, get, modify, prepare, send, events, createEvent
 }
 
 extension Webchat {
@@ -120,6 +120,7 @@ final class GoogleConnections {
         guard let session = account.session, let api = account.api else { throw AgentError.http(401) }
         let _: DisconnectResult = try await api.connector(.disconnect, session: session, fields: ["account": link.id])
         if session.tag == account.session?.tag {
+            account.mailAlerts.disable(link.id)
             updateID = UUID()
             loading = false
             accounts.removeAll { $0.id == link.id }

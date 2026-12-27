@@ -1,5 +1,6 @@
 import Foundation
 import HealthKit
+import UserNotifications
 import Testing
 @testable import PersonalAgent
 
@@ -51,10 +52,12 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
         var code = 200
         var json = ""
         let tag = String(repeating: "b", count: 32)
-        if request.value(forHTTPHeaderField: "X-Webchat-Session") != tag ||
+        if url.path == "/v1/session" {
+            json = #"{"session_id":"\#(tag)"}"#
+        } else if request.value(forHTTPHeaderField: "X-Webchat-Session") != tag ||
             request.value(forHTTPHeaderField: "Cookie") != "__Host-pa_session=" + String(repeating: "t", count: 43) {
             code = 401
-        } else if request.httpMethod == "POST" && request.value(forHTTPHeaderField: "Origin") != "https://chat.example.org" {
+        } else if request.httpMethod == "POST" && request.value(forHTTPHeaderField: "Origin") != "https://" + (url.host ?? "") {
             code = 403
         } else {
             switch url.path {
@@ -69,6 +72,19 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
                 {"id":"abc","from":"Unit","subject":"Hello","preview":"demo","body":"Demo body","reply_to":"a@example.test",
                 "received":1000,"starred":false,"unread":true,"inbox":true}
                 """
+            case "/v1/connectors/alerts":
+                var data = request.httpBody ?? Data()
+                if let stream = request.httpBodyStream {
+                    stream.open()
+                    defer { stream.close() }
+                    var buffer = [UInt8](repeating: 0, count: 1024)
+                    let count = stream.read(&buffer, maxLength: 1024)
+                    if count > 0 { data = Data(buffer.prefix(count)) }
+                }
+                let input = try? JSONDecoder().decode([String: String].self, from: data)
+                if input?["account"] != String(repeating: "a", count: 32) { code = 403 }
+                else if input?["cursor"] == nil { json = #"{"cursor":"100","ids":[],"reset":false}"# }
+                else { json = #"{"cursor":"102","ids":["abc","abc","def"],"reset":false}"# }
             case "/v1/connectors/events":
                 json = """
                 {"items":[{"id":"evt","title":"日程","start":"2026-08-10","end":"2026-08-11","location":"","all_day":true}],"next":""}
@@ -162,4 +178,98 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
     #expect(input.contains("Mail 15"))
     #expect(!input.contains("Mail 16"))
     #expect(!input.contains("PRIVATE BODY"))
+}
+
+@Test func mailCheckpointDeduplicatesAndRecoversExpiredHistory() throws {
+    var checkpoint = MailCheckpoint(cursor: "9007199254740993")
+    let next = MailAlertBatch(cursor: "9007199254740995", ids: ["abc", "abc", "d"], reset: false)
+    #expect(try checkpoint.consume(next) == ["abc", "d"])
+    let saved = try JSONEncoder().encode(checkpoint)
+    checkpoint = try JSONDecoder().decode(MailCheckpoint.self, from: saved)
+    #expect(try checkpoint.consume(next).isEmpty)
+    #expect(throws: AgentError.invalidResponse) {
+        try checkpoint.consume(MailAlertBatch(cursor: "1", ids: [], reset: false))
+    }
+    #expect(checkpoint.cursor == next.cursor)
+    #expect(try checkpoint.consume(MailAlertBatch(cursor: "5", ids: [], reset: true)).isEmpty)
+    #expect(checkpoint.reset)
+    #expect(checkpoint.cursor == "5")
+    let ids = (0..<200).map(String.init)
+    #expect(try checkpoint.consume(MailAlertBatch(cursor: "8", ids: ids, reset: false)) == ids)
+    #expect(checkpoint.recent.count == 128)
+}
+
+@Test func mailNotificationRoutingRejectsMalformedIDs() throws {
+    let tag = String(repeating: "a", count: 32)
+    let account = String(repeating: "b", count: 32)
+    let target = MailTarget(tag: tag, account: account, message: "1af2")
+    #expect(MailTarget(identifier: target.id) == target)
+    for invalid in [target.id + ".suffix", "mail.aa.bb.cc", "mail.\(tag).\(account).../", target.id + "x"] {
+        #expect(MailTarget(identifier: invalid) == nil)
+    }
+}
+
+@Test func mailClassificationSupportsOldAndNewServers() throws {
+    let json = """
+    {"id":"abc","from":"Unit","subject":"面试","preview":"demo",
+     "received":1000,"starred":false,"unread":true,"inbox":true,"category":"求职","priority":"高"}
+    """
+    let item = try JSONDecoder().decode(GmailItem.self, from: Data(json.utf8))
+    #expect(item.category == "求职")
+    #expect(item.priority == "高")
+}
+
+@MainActor private final class MockMailNotices: MailNotificationSink {
+    var permitted = false
+    var sent: [UNNotificationRequest] = []
+    var failSecond = true
+    var removed: [String] = []
+    func remove(_ ids: [String]) { removed += ids }
+
+    func allowed(request: Bool) async throws -> Bool { permitted }
+    func post(_ notice: UNNotificationRequest) async throws {
+        if sent.count == 1 && failSecond { throw AgentError.interrupted }
+        sent.append(notice)
+    }
+}
+
+@Test @MainActor func alertsRespectPermissionResumeAfterFailureAndIsolateLogins() async throws {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.protocolClasses = [GoogleFixture.self]
+    let api = Webchat(endpoint: try #require(Endpoint(host: UUID().uuidString.lowercased() + ".example.org")), configuration: cfg)
+    defer { try? Keychain(endpoint: api.endpoint).clear() }
+    let sink = MockMailNotices()
+    let alerts = MailAlerts(notifications: sink)
+    let account = Account(api: api, mailAlerts: alerts)
+    await account.verify(cookie: String(repeating: "t", count: 43))
+    let tag = try #require(account.session?.tag)
+    defer { alerts.bind(nil) }
+    let id = String(repeating: "a", count: 32)
+    let link = GoogleLink(id: id, kind: .gmail, email: "test@example.org", mode: "read")
+    let service = LinkedGoogleAPI(link: link, account: account, tag: tag)
+    await alerts.enable(service)
+    #expect(!alerts.enabled(id))
+    sink.permitted = true
+    await alerts.enable(service)
+    #expect(alerts.enabled(id))
+    #expect(sink.sent.isEmpty)
+    await alerts.run(account, foreground: false)
+    #expect(sink.sent.count == 1)
+    #expect(alerts.problems[id] != nil)
+    sink.failSecond = false
+    let restored = MailAlerts(notifications: sink)
+    restored.bind(tag)
+    await restored.run(account, foreground: false)
+    await restored.run(account, foreground: false)
+    #expect(restored.problems[id] == nil)
+    #expect(sink.sent.compactMap { MailTarget(identifier: $0.identifier)?.message } == ["abc", "def"])
+    let notice = try #require(sink.sent.first)
+    #expect(!notice.content.body.contains(link.email))
+    restored.target = MailTarget(identifier: notice.identifier)
+    #expect(restored.target?.account == id)
+    restored.bind(String(repeating: "c", count: 32))
+    #expect(sink.removed == sink.sent.map(\.identifier))
+    restored.target = MailTarget(identifier: notice.identifier)
+    #expect(restored.target == nil)
+    #expect(!restored.enabled(id))
 }

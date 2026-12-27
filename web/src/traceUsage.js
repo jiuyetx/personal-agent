@@ -1,3 +1,5 @@
+import { isTask } from './traceActivity.js'
+
 // A blocked attempt never reached the provider. A legacy trace with no usage
 // counters is unknown, even when its inference span completed successfully.
 export function callTokens(call) {
@@ -11,7 +13,7 @@ export function usageFor(rows) {
   const calls = []
   let measured = 0, input = 0, output = 0, estimated = 0, missing = 0, blocked = 0
   for (const row of rows) {
-    if (!row.model_calls?.length) missing++
+    if (!row.model_calls?.length && !isTask(row)) missing++
     for (const call of row.model_calls ?? []) {
       if (call.failure === 'budget') {
         blocked++
@@ -57,4 +59,7 @@ export const stages = {
   history: '会话准备',
   'ollama.chat': '模型推理',
   commit: '保存对话',
+  'task.render': '生成结果',
+  'task.verify': '核验结果',
+  'task.compensate': '失败补偿',
 }

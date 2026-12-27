@@ -6,20 +6,21 @@ import {
   SlidersHorizontal, Terminal, Wrench, X,
 } from 'lucide-react'
 import { callTokens, count, elapsed, stages, usageLabel } from './traceUsage'
+import { decisionEffect, decisionLabel, eventLabel, eventFailed, timeline, taskStatus } from './traceActivity'
 import './TraceMap.css'
 
-// These are logical layers. Only a Web Chat span or an explicit model record
+// These are logical layers. Only recorded Web Chat operations
 // can light a component. Architecture links are not parent/child spans.
 const nodes = {
   cli: [Terminal, 'CLI', '命令行', '个人终端的链路保存在本机。'],
   wechat: [MessagesSquare, '微信', '个人私聊', '微信链路由个人服务独立保存。'],
   web: [MessageSquareText, 'Web Chat', '网页聊天', '当前记录来自 Web Chat。网页聊天与个人数据隔离。'],
-  identity: [ShieldCheck, '身份与数据隔离', 'Identity & Isolation', '校验网页会话和请求来源。此处的耗时仅涵盖身份校验。', ['session']],
+  identity: [ShieldCheck, '身份与数据隔离', 'Identity & Isolation', '校验网页会话、请求来源、参数与并发限制。', ['session','validate','admission']],
   memory: [Brain, '长期记忆', 'Memory', '网页聊天不读取个人长期记忆。'],
   planner: [GitBranch, '任务规划', 'Planner', '网页聊天不调用个人任务规划器。'],
   context: [Database, '上下文管理', 'Context', '只准备当前会话的上下文，并在回答完成后保存这一轮对话。', ['history','commit']],
-  policy: [SlidersHorizontal, '权限、审批与风险控制', 'Policy Engine', '网页端检查请求参数和并发限制。个人工具审批属于独立流程。', ['validate','admission']],
-  executor: [Play, '任务执行', 'Task Executor', '异步任务的恢复、重试和补偿属于个人任务执行层。'],
+  policy: [SlidersHorizontal, '权限、审批与风险控制', 'Policy Engine', '按服务端策略判定本次操作是否获准，逐次审批仅对指定任务有效。', ['policy']],
+  executor: [Play, '任务执行', 'Task Executor', '在当前用户的会话内生成并核验结果。补偿用于清理未通过核验的草稿。', ['task.render','task.verify','task.compensate']],
   registry: [Wrench, '工具注册', 'Tool Registry', '个人工具由独立的工具注册表管理，网页聊天没有调用权限。'],
   notes: [BookOpen, 'Obsidian', '', '个人知识库不向网页聊天开放。'],
   email: [Mail, 'Email', '', '网页聊天不能访问个人邮箱。'],
@@ -59,11 +60,17 @@ export function Usage({ usage }) {
 
 export default function TraceMap({ trace, usage }) {
   const [selected, select] = useState(null)
-  const spans = trace.spans ?? []
+  const spans = timeline(trace)
+  const decisions = trace.policy_decisions ?? []
+  const events = trace.task_events ?? []
   const calls = trace.model_calls ?? []
   const entries = key => spans.filter(s => nodes[key][4]?.includes(s.stage))
   function state(key) {
     const parts = entries(key)
+    if (key === 'executor' && (parts.length || events.length)) {
+      return trace.task_status === 'failed' || events.some(e => e.kind === 'compensation_failed') ||
+        (trace.task_status !== 'completed' && parts.some(s => !s.ok)) ? 'fail' : 'hit'
+    }
     if (parts.some(s => !s.ok) || (key === 'web' && trace.status >= 400)) return 'fail'
     if (parts.length || key === 'web' || key === 'trace') return 'hit'
     if (key === 'cost' && usage.total != null) return 'hit'
@@ -72,6 +79,8 @@ export default function TraceMap({ trace, usage }) {
   }
   function metric(key) {
     const parts = entries(key)
+    if (key === 'policy' && decisions.length) return decisions.length === 1 ? decisionEffect(decisions[0]) : decisions.length + ' 次决策'
+    if (key === 'executor' && events.length && trace.task_status) return taskStatus(trace)
     if (key === 'trace') return spans.length + ' 阶段'
     if (key === 'web' && trace.status) return elapsed(trace.duration_us)
     if (key === 'cost') return usage.total == null ? '未记录' : count(usage.total) + ' Token'
@@ -101,7 +110,13 @@ export default function TraceMap({ trace, usage }) {
       <button type="button" aria-label="收起节点详情" onClick={() => select(null)}><X size={15}/></button>
       <strong>{nodes[key][1]} · {{hit:'已记录',fail:'失败',idle:'本次无记录'}[state(key)]}</strong>
       <p>{nodes[key][3]}</p>
-      {parts.map((s,i) => <div key={i} className={s.ok ? '' : 'tr-failed'}>
+      {key === 'policy' && decisions.map((d,i) => <div key={i} className={d.effect === 'deny' ? 'tr-failed' : ''}>
+        <span>{decisionLabel(d)} · {decisionEffect(d)}</span>
+        <span>+{elapsed(d.offset_us)} · {elapsed(d.duration_us)}</span>
+      </div>)}
+      {key === 'executor' && events.filter(e => e.kind === 'retry' || e.compensating || e.kind === 'compensation_failed').map((e,i) =>
+        <div key={'e'+i} className={eventFailed(e) ? 'tr-failed' : ''}>{eventLabel(e)}</div>)}
+      {key !== 'policy' && parts.map((s,i) => <div key={i} className={s.ok ? '' : 'tr-failed'}>
         <span>{stages[s.stage]} · {s.ok ? '成功' : '失败'}</span>
         <span>+{elapsed(s.offset_us)} · {elapsed(s.duration_us)}</span>
       </div>)}
@@ -134,7 +149,7 @@ export default function TraceMap({ trace, usage }) {
         {branch(['memory','planner','context'])}
       </div>
       {single('policy')}
-      <i className="tm-link"/>
+      <i className={'tm-link' + (state('executor') !== 'idle' && state('policy') !== 'idle' ? ' tm-active-link' : '')}/>
       {single('executor')}
       <i className="tm-link"/>
       {single('registry')}

@@ -14,8 +14,15 @@ test('static assets never receive query data, cookies or OAuth state', async () 
   const result = await worker.fetch(new Request(origin + '/chat?code=synthetic', {
     headers: { Cookie: 'private=synthetic' },
   }), { ...env, ASSETS })
-  assert.equal(result.headers.get('cache-control'), 'no-cache')
+  assert.equal(result.headers.get('cache-control'), 'no-cache, no-transform')
+  assert.match(result.headers.get('content-security-policy'), /script-src 'self';/)
   assert.equal(result.headers.get('referrer-policy'), 'no-referrer')
+})
+
+test('hashed assets stay immutable and cannot be transformed by intermediaries', async () => {
+  const ASSETS = { async fetch() { return new Response('bundle') } }
+  const result = await worker.fetch(new Request(origin + '/assets/index-test.js'), { ...env, ASSETS })
+  assert.equal(result.headers.get('cache-control'), 'public, max-age=31536000, immutable, no-transform')
 })
 
 test('edge rejects unexpected hosts, paths and oversized bodies', async () => {
@@ -40,6 +47,33 @@ test('chat preserves streaming response and bypasses caches', async t => {
   assert.equal(await worker.fetch(new Request(origin + '/v1/chat', { method: 'POST' }), env), response)
 })
 
+test('task management only forwards supported routes, preserving the session binding', async t => {
+  const id = 'a'.repeat(32)
+  const forwarded = []
+  t.mock.method(globalThis, 'fetch', async (req, opts) => {
+    assert.equal(req.headers.get('X-Webchat-Session'), 'page')
+    assert.equal(opts.cache, 'no-store')
+    forwarded.push(req.method + ' ' + new URL(req.url).pathname)
+    return new Response(null, { status: 204 })
+  })
+  const send = async (method, path) => worker.fetch(new Request(origin + path,
+    { method, headers: { 'X-Webchat-Session': 'page' } }), env)
+  for (const [path, methods] of [['/v1/grants',['POST']], ['/v1/tasks',['GET','POST']], ['/v1/tasks/'+id,['GET','POST','DELETE']],
+      ['/v1/traces/owners',['GET']], ['/v1/conversations/search',['GET']], ['/v1/conversations/'+id,['GET','DELETE']],
+      ['/v1/memories',['GET','POST']], ['/v1/memories/'+id,['DELETE']]]) {
+    for (const method of methods) {
+      assert.equal((await send(method, path)).status, 204)
+      assert.equal(forwarded.at(-1), method + ' ' + path)
+    }
+  }
+  assert.equal((await send('DELETE','/v1/tasks')).status, 405)
+  assert.equal((await send('GET','/v1/grants')).status, 405)
+  for (const path of ['/v1/grants/other', '/v1/tasks/other', '/v1/tasks/'+id+'/approve']) {
+    assert.equal((await send('POST',path)).status, 404)
+  }
+  assert.equal(forwarded.length, 13)
+})
+
 test('Google connectors use an exact route allowlist, no asset fallback or automatic redirects', async t => {
   const seen = []
   t.mock.method(globalThis, 'fetch', async (req, opts) => {
@@ -60,4 +94,52 @@ test('Google connectors use an exact route allowlist, no asset fallback or autom
     assert.equal((await worker.fetch(new Request(origin + '/v1/connectors/' + op, { method: 'POST' }), env)).status, 204)
   }
   assert.equal(seen.length, 12)
+})
+
+test('social login forwards only exact methods, preserving callbacks and the Webchat cookie', async t => {
+  const redirect = 'personalagent-login://oauth/complete?state=sample&ticket=example'
+  const cookie = '__Host-pa_session=sample; Path=/; Secure; HttpOnly; SameSite=Lax'
+  const forward = t.mock.method(globalThis, 'fetch', async (req, opts) => {
+    assert.equal(opts.cache, 'no-store')
+    assert.equal(opts.redirect, 'manual')
+    if (new URL(req.url).pathname.endsWith('/callback')) {
+      return new Response(null, { status: 303, headers: { Location: redirect } })
+    }
+    return new Response('{}', { headers: { 'Set-Cookie': cookie } })
+  })
+
+  for (const [path, method, body] of [
+    ['/v1/auth/start', 'POST', '{"provider":"google","challenge":"sample"}'],
+    ['/v1/auth/finish', 'POST', '{"state":"sample","ticket":"example","verifier":"test"}'],
+    ['/auth/google/login/callback?state=sample&code=synthetic', 'GET'],
+    ['/auth/apple/login/callback', 'POST', 'state=sample&code=synthetic%2Bvalue'],
+  ]) {
+    const headers = path.startsWith('/v1/')
+      ? { 'Content-Type': 'application/json', Origin: origin }
+      : body ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}
+    const request = new Request(origin + path, { method, body, headers })
+    const result = await worker.fetch(request, env)
+    const sent = forward.mock.calls.at(-1).arguments[0]
+    assert.equal(sent.url, origin + path)
+    assert.equal(sent.method, method)
+    for (const [header, value] of Object.entries(headers)) assert.equal(sent.headers.get(header), value)
+    if (body) assert.equal(await sent.text(), body)
+    if (path.startsWith('/auth/')) {
+      assert.equal(result.status, 303)
+      assert.equal(result.headers.get('location'), redirect)
+    } else {
+      assert.equal(result.headers.get('set-cookie'), cookie)
+    }
+    for (const wrong of ['GET', 'POST', 'HEAD', 'DELETE'].filter(m => m !== method)) {
+      assert.equal((await worker.fetch(new Request(origin + path, { method: wrong }), env)).status, 405)
+    }
+  }
+  for (const path of ['/v1/auth/unknown', '/v1/auth/start/', '/auth/other/login/callback', '/auth/apple/login/callback/']) {
+    assert.equal((await worker.fetch(new Request(origin + path, { method: 'POST' }), env)).status, 404)
+  }
+  const tooLarge = new Request(origin + '/auth/apple/login/callback', {
+    method: 'POST', headers: { 'content-length': '32769' },
+  })
+  assert.equal((await worker.fetch(tooLarge, env)).status, 413)
+  assert.equal(forward.mock.callCount(), 4)
 })

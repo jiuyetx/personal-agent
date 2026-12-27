@@ -22,16 +22,19 @@ import (
 )
 
 type Config struct {
-	OperatorID                     int64
-	GoogleClientID, GoogleSecret   string
-	Origin, ClientID, ClientSecret string
-	DatabaseURL                    string
-	Key                            []byte
-	Model, OllamaURL, TraceDir     string
+	OperatorID                       int64
+	GoogleClientID, GoogleSecret     string
+	AppleLoginID, AppleLoginSecret   string
+	GoogleLoginID, GoogleLoginSecret string
+	Origin, ClientID, ClientSecret   string
+	DatabaseURL                      string
+	Key                              []byte
+	Model, OllamaURL, TraceDir       string
 }
 
 type server struct {
 	googleApps *googlePlugin
+	social     *socialLogin
 	fast       string
 	dailyLimit int
 	meter      dailyUsage
@@ -57,7 +60,7 @@ func client(timeout time.Duration) *http.Client {
 
 func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	origin, err := url.Parse(c.Origin)
-	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || c.Origin != "https://"+origin.Host || c.ClientID == "" || c.ClientSecret == "" {
+	if c.OperatorID >= socialOwnerBase || err != nil || origin.Scheme != "https" || origin.Hostname() == "" || c.Origin != "https://"+origin.Host || c.ClientID == "" || c.ClientSecret == "" {
 		return nil, nil, errors.New("invalid origin or GitHub credentials")
 	}
 	u, err := url.Parse(c.OllamaURL)
@@ -78,9 +81,10 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	s := &server{
 		operatorID: c.OperatorID, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), dailyLimit: limit,
-		tools: os.Getenv("WEBCHAT_NO_TOOLS") == "",
-		auth:  &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
-		store: db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
+		tools:  os.Getenv("WEBCHAT_NO_TOOLS") == "",
+		auth:   &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
+		social: newSocialLogin(c, db, client(12*time.Second)),
+		store:  db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool),
 	}
 	if (c.GoogleClientID == "") != (c.GoogleSecret == "") {
@@ -102,6 +106,10 @@ func privateHeaders(w http.ResponseWriter) {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/auth/start", s.loginStart)
+	mux.HandleFunc("POST /v1/auth/finish", s.loginFinish)
+	mux.HandleFunc("GET "+googleLoginCallback, s.loginCallback)
+	mux.HandleFunc("POST "+appleLoginCallback, s.loginCallback)
 	mux.HandleFunc("GET /auth/google/connectors/callback", s.googleCallback)
 	mux.HandleFunc("GET /v1/connectors/accounts", s.connectorAPI)
 	mux.HandleFunc("POST /v1/connectors/{op}", s.connectorAPI)

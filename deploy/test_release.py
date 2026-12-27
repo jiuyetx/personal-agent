@@ -77,6 +77,28 @@ class ReleaseTest(unittest.TestCase):
             http.return_value.request.assert_called_once_with("GET", "/v1/session")
             http.return_value.close.assert_called_once()
 
+    def test_isolated_cluster_port(self):
+        for dsn, port in (
+            ("dbname=pa_webchat", "5432"),
+            ("host=/var/run/postgresql port=55432 dbname=pa_webchat", "55432"),
+            ("postgresql://localhost:55432/pa_webchat", "55432"),
+            ("postgres:///pa_webchat?port=55432", "55432"),
+        ):
+            with self.subTest(dsn=dsn):
+                self.assertEqual(receiver.migration_target(dsn), ("pa_webchat", port))
+        for dsn in ("dbname=postgres", "dbname=pa_webchat port=0", "dbname=pa_webchat port=65536",
+                    "postgres:///pa_webchat?port=other", "dbname=pa_webchat-test"):
+            with self.assertRaises(ValueError):
+                receiver.migration_target(dsn)
+
+    def test_migrate_forwards_only_database_and_port(self):
+        env = 'WEBCHAT_DATABASE_URL="host=/var/run/postgresql port=55432 user=pa_webchat dbname=pa_webchat"'
+        with patch.object(receiver, "systemctl", side_effect=[env, ""]), \
+             patch.object(receiver.subprocess, "run", return_value=Mock(returncode=0)) as run:
+            receiver.migrate_webchat()
+        self.assertEqual(run.call_args.args[0], ["runuser", "-u", "postgres", "--",
+                         str(receiver.WEBCHAT), "migrate", "--db", "pa_webchat", "--port", "55432"])
+
     def test_verify(self):
         self.simulate(b"verify")
 

@@ -1,0 +1,111 @@
+# Personal Agent for iOS
+
+打开应用直接进入云端对话窗口。可以先写问题，发送时再登录，也可以从输入框旁的拼图进入连接器。应用使用 Swift 6、SwiftUI、MVVM、URLSession 和 SSE，无第三方运行时依赖。
+
+<img src="docs/home.png" width="245" alt="云端对话首页"> <img src="docs/login.png" width="245" alt="Apple、Google 和 GitHub 登录选项"> <img src="docs/connectors.png" width="245" alt="连接器中心">
+
+## 运行
+
+使用 Xcode 26 或更高版本，部署目标为 iOS 17。打开 `PersonalAgent.xcodeproj`，选择共享方案 `PersonalAgent` 和一台 iPhone 模拟器，按 ⌘R。真机安装需要在 Signing & Capabilities 中选定自己的开发团队，并按需修改应用标识符。
+
+云端复用 personal-agent 的 Webchat 服务。首次克隆后，如需登录，请在仓库的 `ios/` 目录创建本机配置。密钥只在服务端配置，详见[登录接入](../docs/ios-login.md)和[发布说明](../docs/ci.md)。
+
+```sh
+cp -n Config/Local.example.xcconfig Config/Local.xcconfig
+```
+
+把 `Config/Local.xcconfig` 中的 `AGENT_HOST` 替换为实际域名，只填主机名，省略协议、端口和路径。重新构建后，点右上角「登录」。未配置服务时仍可使用设备连接器。Apple 和 Google 登录需要后端及边缘路由配套更新，具体见下方「登录配置」。
+
+本机配置已被 Git 忽略。域名会写入应用的 Info.plist，可在「设置」里查看。请勿把令牌、OAuth 密钥、数据库连接串或个人网关凭据放进工程和安装包。
+
+## 功能和数据边界
+
+| 入口 | 处理与存储 |
+| --- | --- |
+| 云端对话 | 点建议会把内容填入输入框。未登录时点发送会打开登录页，草稿只保留在当前窗口。登录成功后仍需主动发送。支持流式回复和停止。 |
+| 左上角菜单 | 新建对话、查看云端历史、续聊、加载更早的消息、打开连接器和设置。退出登录会清空当前窗口，保留云端历史。 |
+| 登录身份 | Apple、Google、GitHub 各自对应独立账号，不按邮箱合并。访问原 GitHub 对话时请沿用 GitHub 登录。登录不授权邮箱或日历。 |
+| 系统操作 | [App Intents](https://developer.apple.com/documentation/appintents/) 保留「在本机整理文本」，通过 [Foundation Models](https://developer.apple.com/foundation-models-framework/) 提取摘要和待办，要求本机身份验证。 |
+
+已移除本机对话、随手记和新建笔记的快捷操作。升级后应用不再打开旧 SwiftData 笔记库，也不会主动删除或上传旧笔记。
+
+## 连接器
+
+点输入框左侧的拼图图标，或从左上角菜单进入「连接器」。可以搜索中英文名称，在「可连接」与「已连接」之间切换。下拉可刷新连接状态。
+
+| 连接器 | 可执行的操作 | 授权与数据范围 |
+| --- | --- | --- |
+| Gmail | 添加、切换或断开多个账号。按收件箱、未读、重要、星标、已发送筛选，支持 Gmail 搜索语法和分页。管理模式可更改星标和已读状态、归档或移回收件箱、写信和回复。 | 按账号选择只读或管理权限。正文为纯文本节选，不加载远程图片和附件。每次发送需先预览并明确确认，结果不明时请到已发送中核实。 |
+| Google 日历 | 查看主日历从今天起七天内的活动，含全天活动。管理模式可以新建带起止时间的活动。 | 单独授权，可与 Gmail 使用不同账号。当前只操作主日历，不邀请其他人。 |
+| 系统日历 | 浏览从今天起七天的活动，新建到系统默认日历。 | [EventKit](https://developer.apple.com/documentation/eventkit/accessing-the-event-store) 日历完整访问。 |
+| 提醒事项 | 查看未完成列表、添加带时间和闹钟的提醒、确认完成。连接后还可从 Gmail 详情带入邮件标题，编辑并确认后保存。 | EventKit 提醒事项完整访问。新提醒写入系统默认列表。 |
+| 健康 | 查看今天的步数、步行和跑步距离、活动能量和锻炼时间。 | 仅请求 [HealthKit 读取权限](https://developer.apple.com/documentation/healthkit/authorizing-access-to-health-data)。用户可按指标选择。无记录或未授权的指标显示「暂无数据」，不会推断为零。 |
+
+**设备权限**　系统日历、提醒事项和健康无需登录。选中连接器后，再点连接才会请求系统授权。应用只在本机处理这些数据。系统日历与提醒事项的同步由对应的系统账户设置决定。断开会停止本应用访问，系统权限可在系统设置或「健康」App 中单独管理。真机签名时需要为应用标识符启用 HealthKit，并使用包含对应权限的描述文件。
+
+**Google 账号**　先登录 Personal Agent，再通过系统浏览器选择 Google 账号。服务端需启用 Webchat 的 Google 连接器和 Cloudflare 路由。Google Web 客户端和密钥仅配置在服务端，Google 回调为 `https://<AGENT_HOST>/auth/google/connectors/callback`。iOS 通过 `personalagent-connectors://oauth/complete` 接收一次性票据，交给原登录会话完成绑定。Google 令牌保存在 Webchat 的加密存储中。已登录的用户可以在连接器详情点击「断开账号」删除对应凭据。要在 Google 撤销授权，请到 [Google 账号连接管理](https://myaccount.google.com/connections)，这可能同时影响同一账号的其他 Google 连接。
+
+**邮件摘要**　支持本机模型的设备可手动汇总当前账号在本地当天收到的最近 15 封收件箱邮件，输入限于发件人、主题和预览。单封邮件可以从正文节选中提取要点和待办。重要邮件使用 Gmail 的 `is:important` 标记。当前不在后台定时生成摘要，也不会自动创建提醒或把连接器内容发给聊天模型。离开页面后不单独持久化邮件或健康数据。
+
+## 登录配置
+
+Apple 和 Google 通过 [ASWebAuthenticationSession](https://developer.apple.com/documentation/authenticationservices/authenticating-a-user-through-a-web-service) 打开官方授权页。系统浏览器可以复用已有登录状态，应用不会要求每次重新输入密码。只在 Gmail 或系统邮件中添加过 Google 账号时，浏览器可能仍要求登录。账号选择、二次验证和授权提示由对应服务控制。
+
+使用 Webchat 的 HTTPS 域名注册下表中的回调。环境变量只写入 Webchat 服务端。Google 登录使用 Web 应用客户端，和连接器分开配置。Apple 使用关联到已启用「通过 Apple 登录」的主 App ID 的 Services ID，客户端密钥为预先签发的 JWT，到期前应更新。
+
+| 登录方式 | 服务端变量 | 服务端回调 |
+| --- | --- | --- |
+| Google | `WEBCHAT_GOOGLE_LOGIN_CLIENT_ID`、`WEBCHAT_GOOGLE_LOGIN_CLIENT_SECRET` | `https://<AGENT_HOST>/auth/google/login/callback` |
+| Apple | `WEBCHAT_APPLE_CLIENT_ID`、`WEBCHAT_APPLE_CLIENT_SECRET` | `https://<AGENT_HOST>/auth/apple/login/callback` |
+
+启用前需在独立的 Webchat 库应用迁移 `005_social_identities.sql`，沿用既有数据密钥，并更新 Webchat 与实际提供该域名的 Cloudflare Worker。缺少某个提供方的配置时，该登录方式不可用。保留原有 GitHub 配置。
+
+## 云端协议
+
+Apple 和 Google 仅请求 `openid` 身份权限。服务端通过 `personalagent-login://oauth/complete` 回传状态和一次性票据，应用再用发起登录时生成的随机校验值换取 Webchat 会话。GitHub 沿用临时 WKWebView。所有登录方式都通过 `/v1/session` 验证服务端 Cookie，成功后存入按服务隔离的本机钥匙串。注销时清除本地凭据并请求服务端撤销会话。Webchat 会话存于内存，重启或到期后需要重新登录。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/v1/auth/start`、`/v1/auth/finish` | 发起 Apple 或 Google 登录、兑换一次性票据 |
+| GET | `/auth/google/login/callback` | Google 身份回调 |
+| POST | `/auth/apple/login/callback` | Apple 身份回调，使用 form_post |
+| GET | `/auth/github`、`/auth/github/callback` | GitHub 网页授权与回调 |
+| GET | `/v1/session` | 验证 Cookie，取得非凭据的会话标签 |
+| GET | `/v1/conversations` | 最近 100 条对话 |
+| GET | `/v1/conversations/{id}?before={revision}` | 每页最多 20 轮，第一页省略 before |
+| POST | `/v1/chat` | 发送 message，续聊时包含 conversation_id |
+| POST | `/auth/logout` | 撤销当前会话 |
+| GET | `/v1/connectors/accounts` | 列出当前用户的连接 |
+| POST | `/v1/connectors/{connect,finish,disconnect}` | 请求授权、完成绑定、断开账号 |
+| POST | `/v1/connectors/{list,get,modify,prepare,send}` | 邮件检索、详情、改标记、预览和发送 |
+| POST | `/v1/connectors/{events,createEvent}` | Google 主日历的查询和新建 |
+
+URLSession 关闭自动 Cookie 存储、URL 缓存和重定向。已验证请求绑定 `X-Webchat-Session`，写操作携带精确的 `Origin`。问题最多 8192 个 UTF-8 字节，JSON 请求体最多 32 KiB。SSE 按 `meta → delta → done` 处理，校验对话 ID、Trace ID 和轮次。收到 `error` 或提前断流时保留草稿，不自动重发。停止后可从历史记录核对是否已提交。
+
+## 测试
+
+在 `ios/` 目录使用完整 Xcode 的命令行工具。运行 `bash ../.github/ci/ios.sh` 可复现 CI 检查并自动清理一次性模拟器。也可以分步执行，下面的命令只在当前终端会话选择 Xcode，模拟器名称可按本机安装情况替换。
+
+```sh
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+swift test
+xcodebuild test -project PersonalAgent.xcodeproj -scheme PersonalAgent \
+  -destination 'platform=iOS Simulator,name=iPhone 17' -parallel-testing-enabled NO
+xcodebuild build -project PersonalAgent.xcodeproj -scheme PersonalAgent \
+  -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+```
+
+`Package.swift` 单独运行网络协议测试。Xcode 测试还覆盖钥匙串、对话状态、授权和界面。界面测试通过 Debug 参数 `-SkipSessionRestore` 跳过已有登录，验证首页、草稿、历史入口和连接器。默认使用合成数据。如需额外检查已配置的线上 GitHub 登录表单，可在上面的模拟器测试命令末尾追加 `'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG CHECK_LOGIN_PAGE'`。该检查会访问站点并打开登录页，不会填写凭据或发消息。
+
+连接器测试覆盖多账号、会话请求、授权回调、日历时区、摘要输入范围、搜索和授权前状态。可在一次性模拟器上额外运行 `testDeviceConnectorRoundTrip`。仅在该模拟器上预先给测试应用授予 calendar 和 reminders 权限，再在测试命令附加 `'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG CONNECTOR_SIMULATOR_QA'`。该用例会在模拟器里新建日程和提醒，验证回读、完成提醒并断开。普通测试不执行这些写入。
+
+真机验收还需检查 Apple、Google 和 GitHub 回调，分别测试浏览器已登录和未登录 Google 的情况，确认取消不会发送草稿。再检查 HealthKit 分项授权、实际流式回复、Apple 智能推理、Siri 和快捷指令调用。设备端模型可用性取决于设备、系统和 Apple 智能设置。
+
+## 目录
+
+- `App/Connectors` 包含连接器中心、Google 授权与业务页面、EventKit 和 HealthKit。
+- `App/Cloud` 包含 Webchat 请求、SSE 解析和钥匙串存储。
+- `App/ViewModels` 管理登录和对话状态，`App/Views` 包含 SwiftUI 页面与临时登录页。
+- `App/Intelligence` 包含设备端结构化摘要和系统快捷操作。
+- 应用标志和 GitHub 登录图标沿用 Personal Agent 网页端的现有资源。[Google 登录图标](https://www.gstatic.com/images/branding/product/2x/googleg_48dp.png)来自 Google。
+- [Gmail 图标](https://www.gstatic.com/images/branding/product/2x/gmail_2020q4_48dp.png)和 [Google 日历图标](https://www.gstatic.com/images/branding/product/2x/calendar_2020q4_48dp.png)来自 Google 产品资源，用于在连接器中标识相应服务。

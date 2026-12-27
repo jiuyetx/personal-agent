@@ -4,6 +4,16 @@
 
 网页聊天支持 GitHub 登录、SSE 流式回复和运维链路查询。聊天按账号隔离，无法访问或同步个人笔记。
 
+## 仓库结构
+
+| 组件 | 入口 | 验证方式 |
+| --- | --- | --- |
+| Go 服务 | `cmd/personal-agent`、`cmd/webchat`、`internal/` | 在根目录运行 `go test ./...` |
+| [Web 与 Cloudflare Worker](web/README.md) | `web/src/`、`web/edge/worker.js` | 在 `web/` 运行 `npm ci --ignore-scripts`、`npm test`、`npm run test:e2e` |
+| [iOS](ios/README.md) | `ios/PersonalAgent.xcodeproj` | 在 `ios/` 运行 `bash ../.github/ci/ios.sh` |
+
+三个组件共用一套 [CI 与发布流程](docs/ci.md)。PR 运行检查。合并到 main 后，检查通过且生产环境配置齐全时，依次发布 Oracle Cloud 的 Webchat、Agent 和 Cloudflare Worker。iOS 运行模拟器测试及未签名构建。
+
 ## 快速体验
 
 需要 **Go 1.25+**。在仓库根目录执行以下命令，直接用随附的虚构笔记试跑离线检索。
@@ -53,6 +63,7 @@ go run ./cmd/personal-agent -temporary -index testdata/sample.ndjson
 | 模式 | 依赖 |
 | --- | --- |
 | 多用户网页 | 独立 Webchat API、PostgreSQL、GitHub OAuth、Cloudflare Worker、聊天专用模型中继 |
+| [iOS 登录](docs/ios-login.md) | Apple 和 Google 身份验证，复用 Webchat 会话和云端对话 |
 | [iOS Google 连接器](docs/ios-connectors.md) | Webchat 登录、独立的 Google Web OAuth 客户端、Gmail API 与 Calendar API |
 | 本地检索 | Go 和 JSONL 索引。仓库内含 [样例数据](testdata/sample.ndjson) |
 | CLI 对话 | 已登录的 Codex CLI。持久模式还需 PostgreSQL |

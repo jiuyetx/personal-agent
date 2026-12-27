@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { request, streamChat, explain } from './api'
 import Message from './Message'
+import Tasks from './Tasks'
 
 const suggestions = [
   [Lightbulb, '探索新知识', '用生活中的例子，帮我理解'],
@@ -67,7 +68,7 @@ function ConfirmDelete({ remove, close }) {
   useEffect(() => { dialog.current.showModal() }, [])
   return <dialog className="pa-dialog" ref={dialog} onCancel={close} aria-labelledby="pa-confirm">
     <h2 id="pa-confirm">删除这段对话？</h2>
-    <p>全部消息将被删除，无法撤销。</p>
+    <p>全部消息、相关任务和结果将被删除，无法撤销。</p>
     <div>
       <button onClick={close} autoFocus>取消</button>
       <button className="pa-danger" onClick={remove}>确认删除</button>
@@ -83,6 +84,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
   const [draft, setDraft] = useState('')
   const [phase, setPhase] = useState('')
   const [error, setError] = useState('')
+  const [tasksOpen, setTasksOpen] = useState(false)
   const [deleting, setDeleting] = useState('')
   const [pendingTurn, setPendingTurn] = useState(null)
   const [sidebar, setSidebar] = useState(() => matchMedia('(min-width: 761px)').matches)
@@ -119,7 +121,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
     const desktop = matchMedia('(min-width: 761px)')
     const onBreakpoint = () => setSidebar(desktop.matches)
     desktop.addEventListener('change', onBreakpoint)
-    function closeSidebar(e) { if (e.key === 'Escape') setSidebar(false) }
+    function closeSidebar(e) { if (e.key === 'Escape' && !e.target.closest('dialog')) setSidebar(false) }
     document.addEventListener('keydown', closeSidebar)
     return () => {
       desktop.removeEventListener('change', onBreakpoint)
@@ -275,6 +277,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
         <header>
           {!sidebar && <button aria-label="打开导航" onClick={() => setSidebar(true)}><Menu size={20}/></button>}
           <span>{current?.title || (active ? '历史对话' : '新对话')}</span>
+          <button className="pa-task-open" aria-haspopup="dialog" onClick={() => setTasksOpen(true)}><ListChecks size={17}/>任务与授权</button>
           <button aria-label="新建对话" onClick={() => select('')}><SquarePen size={18}/></button>
         </header>
         <div className={'pa-workspace' + (empty ? ' pa-empty' : '')}>
@@ -317,6 +320,8 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
           </div>
         </div>
       </main>
+      {tasksOpen && <Tasks session={session} onUnauthorized={onUnauthorized} close={() => setTasksOpen(false)}
+        conversations={list} active={active} revision={!busy && turns.at(-1)?.revision}/>}
       {deleting && <ConfirmDelete close={() => setDeleting('')} remove={remove}/>}
     </div>
   )

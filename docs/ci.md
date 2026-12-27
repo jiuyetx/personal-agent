@@ -1,0 +1,34 @@
+# 单仓库检查与发布
+
+Go 服务保留在仓库根目录，[Web 和 Worker](../web/README.md) 位于 `web/`，[iOS](../ios/README.md) 位于 `ios/`。同一项功能的接口、客户端和测试可以放在同一个 PR 中。统一入口为 [oracle.yml](../.github/workflows/oracle.yml)。
+
+## 事件与结果
+
+| 事件 | 行为 |
+| --- | --- |
+| 向 main 提交 PR | 运行隐私与发布脚本测试、Go 静态分析、竞态测试和构建、PostgreSQL 隔离、Web 浏览器测试、Worker 离线打包、iOS 模拟器测试和未签名构建。生成 PR 审查报告。没有生产发布步骤。 |
+| 合并到 main | GitHub 收到 push 后重新检查合并提交。通过 `Monorepo checks` 后检查 Cloudflare 配置，依次验证 Oracle 两个接收目标、更新 Webchat、更新 Agent、发布 Worker 和静态资源、校验线上页面与匿名访问。 |
+| 手动 verify | 在 main 选择 agent 或 webchat 只验证上传，不替换二进制、不重启。选择 edge 只执行 Wrangler 离线验证。 |
+| 手动 deploy | 在 main 单独选择 agent、webchat 或 edge，检查通过后只发布所选目标。 |
+
+自动发布覆盖每次正常的 main 更新，包括仅修改文档或 iOS 的合并。iOS 不会签名、安装到设备或上传 TestFlight。GitHub 跳过指令（例如 `[skip actions]`）会阻止触发，合并时应检查最终提交消息。要保留 CI 并暂停自动和手动生产更新，在仓库级 Actions Variables 设置 `PAUSE_DEPLOY=true`。恢复后需重新运行对应工作流或触发新的 main 更新。
+
+## 首次切换
+
+1. 在主仓库 Settings → Environments 中使用 `oracle-cloud`，只允许 main 分支。GitHub 不会把另一个仓库的环境密钥随代码转移。以下变量全部使用 Environment secrets，禁止写入源码、日志和应用包。
+
+   | 目标 | 名称 |
+   | --- | --- |
+   | Oracle Cloud | `OCI_SSH_HOST`、`OCI_DEPLOY_KEY`、`OCI_HOST_KEY` |
+   | Cloudflare | `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN`、`WORKER_NAME`、`WEBCHAT_HOST`、`WEBCHAT_ZONE` |
+
+2. 从受信任的原配置重新录入 Worker 名称、账号、主机名和区域。若原令牌不可用，请为目标账号和区域签发专用令牌，权限限 Workers Scripts 编辑、Workers Routes 编辑和 Zone 读取。密钥名称可通过 `gh secret list --env oracle-cloud` 核对。预检会检查五项 Cloudflare 配置是否存在，不能验证其值或线上权限。
+3. 确认 Oracle 已安装支持 `verify-webchat` 及 `deploy-webchat` 的 [受限接收器](../deploy/pa-release)，并完成服务端的 [Apple 和 Google 登录](ios-login.md)及 [Google 连接器](ios-connectors.md) 配置。服务端自动执行 Webchat 内嵌迁移，发布不会同步本机配置、OAuth 密钥或更新主机上的接收器。
+4. 切换发布来源前，在旧 Web 仓库设置仓库变量 `PAUSE_DEPLOY=true`，避免两个工作流覆盖同一 Worker。等待旧发布结束。确认新流程成功后再决定旧仓库的保留方式。
+5. 首次 PR 出现 `Monorepo checks` 后，可在 main 的 Ruleset 中将它设为必要状态检查。工作流本身会阻止未通过检查的部署，合并按钮能否使用由分支规则控制。
+
+## 验收与恢复
+
+每次上传前校验 main 当前 SHA，Oracle 只接收带 SHA-256 校验的 Linux ARM64 程序。Webchat 重启可能要求用户重新登录。Agent 更新的是 `personal-agent.service`，不重启单独运行的 Telegram 服务。Cloudflare 使用已通过测试的 `web/dist` 和同一提交的 Worker，发布后比较页面、静态文件和受保护接口的匿名响应。
+
+两个云服务无法进行跨平台事务回滚。任一步失败会停止后续步骤，已成功的目标可能保留新版本。接收器可回退当前失败的二进制，数据库迁移不会自动回退。检查失败步骤和当前 main 版本，修复后重跑或手动发布相应目标。

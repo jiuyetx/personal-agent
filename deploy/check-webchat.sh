@@ -13,3 +13,5 @@ trap cleanup EXIT
 initdb -D "$stage/db" -A trust -U postgres -E UTF8 --locale=C >/dev/null
 pg_ctl -D "$stage/db" -l "$stage/server.log" -o "-k $stage -h '' -p 55179" -w start
 WEBCHAT_TEST_SOCKET="$stage" go test -race -count=1 -v ./internal/webchat
+# Exercise the real CLI against the isolated database provisioned by TestIsolatedPostgres.
+go run ./cmd/webchat migrate --db pa_webchat_test --socket "$stage" --port 55179

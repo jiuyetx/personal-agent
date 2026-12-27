@@ -1,10 +1,11 @@
-name: Oracle Cloud
+name: Personal Agent CI and release
 
 on:
   push:
     # The main branch ruleset requires pull requests for updates.
     branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       mode:
@@ -23,6 +24,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  WRANGLER_SEND_METRICS: 'false'
 
 jobs:
   checks:
@@ -192,18 +196,105 @@ jobs:
       - name: Validate Worker bundle offline
         run: python3 ../.github/ci/edge.py verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'edge' && inputs.mode == 'deploy'
+        if: >-
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'workflow_dispatch' && inputs.target == 'edge' && inputs.mode == 'deploy'))
         with:
           name: web-dist
           path: web/dist
           if-no-files-found: error
           retention-days: 1
 
-  edge:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.target == 'edge' && inputs.mode == 'deploy'
-    needs: [checks, staticcheck, build, postgres, web]
+  ios:
+    name: iOS tests and unsigned build
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Swift protocol, simulator and device builds
+        working-directory: ios
+        run: bash ../.github/ci/ios.sh
+
+  gate:
+    name: Monorepo checks
+    needs: [checks, staticcheck, build, postgres, web, ios]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require all checks to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+
+  release:
+    name: Production preflight and Oracle Cloud
+    needs: gate
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && vars.PAUSE_DEPLOY != 'true') ||
+       (github.event_name == 'workflow_dispatch' &&
+        ((inputs.mode == 'verify' && inputs.target != 'edge') ||
+         (inputs.mode == 'deploy' && vars.PAUSE_DEPLOY != 'true'))))
     environment: oracle-cloud
-    concurrency: edge-release
+    concurrency:
+      group: oracle-cloud
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Require Cloudflare settings before changing Oracle
+        if: github.event_name == 'push' || inputs.target == 'edge'
+        env:
+          READY: >-
+            ${{ secrets.WORKER_NAME != '' && secrets.WEBCHAT_HOST != '' &&
+                secrets.WEBCHAT_ZONE != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' &&
+                secrets.CLOUDFLARE_API_TOKEN != '' }}
+        run: |
+          if [[ "$READY" != true ]]; then
+            echo "::error::Missing Cloudflare settings in oracle-cloud. See docs/ci.md."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' || inputs.target != 'edge'
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy/send-release.sh
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'push' || inputs.target != 'edge'
+        with:
+          name: linux-arm64
+          path: bin
+      - run: sha256sum --check SHA256SUMS
+        working-directory: bin
+        if: github.event_name == 'push' || inputs.target != 'edge'
+      - name: Verify or publish to the restricted receiver
+        if: github.event_name == 'push' || inputs.target != 'edge'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ github.event_name == 'push' && 'all' || inputs.target }}
+          MODE: ${{ github.event_name == 'push' && 'deploy' || inputs.mode }}
+          SSH_HOST: ${{ secrets.OCI_SSH_HOST }}
+          SSH_KEY: ${{ secrets.OCI_DEPLOY_KEY }}
+          HOST_KEY: ${{ secrets.OCI_HOST_KEY }}
+        working-directory: bin
+        run: bash ../deploy/send-release.sh
+
+  edge:
+    name: Publish to Cloudflare
+    needs: release
+    if: >-
+      github.ref == 'refs/heads/main' && vars.PAUSE_DEPLOY != 'true' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.target == 'edge' && inputs.mode == 'deploy'))
+    environment: oracle-cloud
+    concurrency:
+      group: edge-release
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -232,55 +323,8 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: python3 ../.github/ci/edge.py deploy
-
-  release:
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' ||
-       (github.event_name == 'workflow_dispatch' && (inputs.target == 'agent' || inputs.target == 'webchat')))
-    needs: [checks, staticcheck, build, postgres, web]
-    environment: oracle-cloud
-    concurrency:
-      group: oracle-cloud
-      cancel-in-progress: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux-arm64
-      - run: sha256sum --check SHA256SUMS
-      - name: Require the current main commit
+      - name: Check live assets and anonymous access
+        working-directory: web
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
-      - name: Transfer to restricted receiver
-        env:
-          TARGET: ${{ github.event_name == 'push' && 'agent' || inputs.target }}
-          MODE: ${{ github.event_name == 'push' && 'deploy' || inputs.mode }}
-          SSH_HOST: ${{ secrets.OCI_SSH_HOST }}
-          SSH_KEY: ${{ secrets.OCI_DEPLOY_KEY }}
-          HOST_KEY: ${{ secrets.OCI_HOST_KEY }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "$MODE" == verify || "$MODE" == deploy ]]
-          [[ "$SSH_HOST" =~ ^[0-9.]+$ && -n "$SSH_KEY" && "$HOST_KEY" == ssh-ed25519\ * ]]
-          case "$TARGET" in
-            agent) ;;
-            webchat) MODE="$MODE-webchat" ;;
-            *) exit 1 ;;
-          esac
-          umask 077
-          dir=$(mktemp -d)
-          trap 'rm -rf -- "$dir"' EXIT
-          printf '%s\n' "$SSH_KEY" > "$dir/key"
-          printf 'oracle-cloud %s\n' "$HOST_KEY" > "$dir/hosts"
-          unset SSH_KEY HOST_KEY
-          sha=$(sha256sum "$TARGET" | cut -d' ' -f1)
-          { printf '%s %s\n' "$MODE" "$sha"; cat "$TARGET"; } |
-            ssh -T -F /dev/null -o BatchMode=yes -o LogLevel=ERROR -o IdentitiesOnly=yes \
-              -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=6 \
-              -o UserKnownHostsFile="$dir/hosts" -o HostKeyAlias=oracle-cloud \
-              -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 \
-              -i "$dir/key" "pa-deploy@$SSH_HOST" 2>/dev/null | grep -Fx "$MODE $sha OK"
+          WEBCHAT_HOST: ${{ secrets.WEBCHAT_HOST }}
+        run: python3 ../.github/ci/smoke.py

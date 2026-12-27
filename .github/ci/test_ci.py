@@ -14,6 +14,13 @@ class Checks(unittest.TestCase):
         self.assertTrue(privacy.sensitive("https://" + ".".join(["192", "0", "2", "4"])))
         self.assertTrue(privacy.PRIVATE.search("docs/production-deploy.md"))
         self.assertTrue(privacy.PRIVATE.search("web/wrangler.toml"))
+        for filename in ("ios/Config/Local.xcconfig", "ios/Config/signing.p8",
+                         "ios/App.mobileprovision", "ios/build/App.xcarchive/a",
+                         "web/dist/index.html", "web/private/host", "web/wrangler-test.jsonc"):
+            self.assertTrue(privacy.PRIVATE.search(filename), filename)
+        for filename in ("ios/Config/Local.example.xcconfig", "ios/App/Info.plist",
+                         "ios/PersonalAgent.xcodeproj/project.pbxproj", "web/package.json"):
+            self.assertIsNone(privacy.PRIVATE.search(filename), filename)
         self.assertFalse(privacy.sensitive("http://127.0.0.1:8888"))
 
     def test_coverage(self):

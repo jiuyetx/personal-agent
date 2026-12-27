@@ -236,9 +236,9 @@ private struct GmailDetail: View {
                         if reminderSaved { Text("已保存提醒。").foregroundStyle(Color.agentGreen) }
                     }
                     if let summary {
-                        Text(summary).markdown().padding().background(Color.agentGreen.opacity(0.09), in: .rect(cornerRadius: 16))
+                        Text(MarkdownRenderer.render(summary)).padding().background(Color.agentGreen.opacity(0.09), in: .rect(cornerRadius: 16))
                     }
-                    Text(content.isEmpty ? "没有可显示的正文。" : content).markdown().lineSpacing(5).textSelection(.enabled)
+                    Text(MarkdownRenderer.render(content.isEmpty ? "没有可显示的正文。" : content)).lineSpacing(5).textSelection(.enabled)
                     Text("显示纯文本节选，不加载外部图片或附件。").font(.footnote).foregroundStyle(.secondary)
                 } else if !busy { Button("重新载入") { Task { await update() } } }
             }.padding(20).frame(maxWidth: 720, alignment: .leading)

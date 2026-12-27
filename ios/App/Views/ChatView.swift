@@ -134,7 +134,7 @@ struct ChatView: View {
             HStack(alignment: .top, spacing: 10) {
                 Image("Brand").resizable().frame(width: 26, height: 26)
                 if answer.isEmpty { ProgressView().padding(.top, 3) }
-                else { Text(answer).markdown().lineSpacing(5).textSelection(.enabled) }
+                else { Text(MarkdownRenderer.render(answer)).lineSpacing(5).textSelection(.enabled) }
             }
         }
     }

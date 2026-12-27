@@ -259,9 +259,31 @@ struct Webchat: Sendable {
     }
 
     func authenticate(cookie: String) async throws -> CloudSession {
-        let info: SessionInfo = try await read(request("v1/session", cookie: cookie))
-        guard Self.isID(info.sessionId) else { throw AgentError.invalidResponse }
-        return CloudSession(cookie: cookie, tag: info.sessionId)
+        var req = try request("v1/session", cookie: cookie)
+        req.timeoutInterval = 10
+        // A deploy can briefly interrupt the origin. Only retry this read,
+        // never a login ticket exchange, chat or other write.
+        var delays = [Duration.seconds(1), .seconds(2)].makeIterator()
+        while true {
+            do {
+                let info: SessionInfo = try await read(req)
+                guard Self.isID(info.sessionId) else { throw AgentError.invalidResponse }
+                return CloudSession(cookie: cookie, tag: info.sessionId)
+            } catch {
+                guard Self.canRetryVerification(error), let delay = delays.next() else { throw error }
+                try await Task.sleep(for: delay)
+            }
+        }
+    }
+
+    private static func canRetryVerification(_ error: Error) -> Bool {
+        if let error = error as? URLError {
+            return [.networkConnectionLost, .cannotConnectToHost, .timedOut].contains(error.code)
+        }
+        switch error as? AgentError {
+        case .http(502), .http(503), .http(504): return true
+        default: return false
+        }
     }
 
     func conversations(_ session: CloudSession) async throws -> [Conversation] {

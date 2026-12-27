@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Testing
 @testable import PersonalAgent
 
@@ -111,6 +112,8 @@ private func parse(_ input: String, expectedID: String? = nil) throws -> [ChatSt
 
 // Each case uses its own ephemeral session. No test contacts a live account.
 private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
+    private static let attempts = OSAllocatedUnfairLock(initialState: [String: Int]())
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -122,6 +125,14 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         var body = ""
         switch url.path {
         case "/v1/session":
+            if let host = url.host, host.hasPrefix("restart-") || host.hasPrefix("revoked-") {
+                let first = Self.attempts.withLock { counts in
+                    counts[host, default: 0] += 1
+                    return counts[host] == 1
+                }
+                if first { code = host.hasPrefix("restart-") ? 503 : 401 }
+            }
+            if url.host?.hasPrefix("outage-") == true { code = 502 }
             body = #"{"session_id":"\#(trace)","operator":false}"#
         case "/v1/conversations":
             body = #"[{"conversation_id":"\#(id)","title":"计划","revision":3,"updated_at":"2026-08-01T10:00:00Z"}]"#
@@ -170,6 +181,30 @@ private func client(_ name: String = "chat") -> Webchat {
     #expect(rows == [Turn(revision: 1, question: "a", answer: "b")])
     try await api.logout(verified)
 }
+
+@Test func interruptedVerificationRetriesOnlyTemporaryFailures() async throws {
+    let name = UUID().uuidString.lowercased()
+    let restored = try await client("restart-" + name).authenticate(cookie: token)
+    #expect(restored.tag == trace && restored.cookie == token)
+    await #expect(throws: AgentError.http(401)) {
+        try await client("revoked-" + name).authenticate(cookie: token)
+    }
+}
+
+#if !SWIFT_PACKAGE
+@Test @MainActor func restorationKeepsKeychainDuringOutageAndClearsRevokedCookie() async throws {
+    for scenario in ["outage-", "revoked-"] {
+        let api = client(scenario + UUID().uuidString.lowercased())
+        let keychain = Keychain(endpoint: api.endpoint)
+        defer { try? keychain.clear() }
+        try keychain.save(token)
+        let account = Account(api: api)
+        await account.verify()
+        #expect(account.session == nil && !account.busy && account.problem != nil)
+        #expect(try keychain.read() == (scenario == "outage-" ? token : nil))
+    }
+}
+#endif
 
 @Test @MainActor func urlSessionStreaming() async throws {
     var answer = ""

@@ -8,7 +8,7 @@
 
 使用 Xcode 26 或更高版本，部署目标为 iOS 17。打开 `PersonalAgent.xcodeproj`，选择共享方案 `PersonalAgent` 和一台 iPhone 模拟器，按 ⌘R。真机安装需要在 Signing & Capabilities 中选定自己的开发团队，并按需修改应用标识符。
 
-云端复用 personal-agent 的 Webchat 服务。首次克隆后，如需登录，请在仓库的 `ios/` 目录创建本机配置。密钥只在服务端配置，详见[登录接入](../docs/ios-login.md)和[发布说明](../docs/ci.md)。
+iOS 直接调用 Go 后端 Webchat 的 HTTPS API，聊天请求不经过网页前端。首次克隆后，如需登录，请在仓库的 `ios/` 目录创建本机配置。密钥只在服务端配置，详见[登录接入](../docs/ios-login.md)和[发布说明](../docs/ci.md)。
 
 ```sh
 cp -n Config/Local.example.xcconfig Config/Local.xcconfig
@@ -60,13 +60,13 @@ Google 登录通过 [ASWebAuthenticationSession](https://developer.apple.com/doc
 | Google | `WEBCHAT_GOOGLE_LOGIN_CLIENT_ID`、`WEBCHAT_GOOGLE_LOGIN_CLIENT_SECRET` | `https://<AGENT_HOST>/auth/google/login/callback` |
 | GitHub | `WEBCHAT_GITHUB_ID`、`WEBCHAT_GITHUB_SECRET` | `https://<AGENT_HOST>/auth/github/callback` |
 
-启用前需在独立的 Webchat 库应用迁移 `005_social_identities.sql`，沿用既有数据密钥，并更新 Webchat 与实际提供该域名的 Cloudflare Worker。保留原有 GitHub 配置。
+启用前需在独立的 Webchat 库应用全部内嵌迁移，包括 `005_social_identities.sql` 和 `006_sessions.sql`，沿用既有数据密钥，并更新 Webchat 与实际提供该域名的 Cloudflare Worker。保留原有 GitHub 配置。
 
 点击「使用 Google 登录」后，按钮会显示登录进度。系统授权页只在 Webchat 返回有效地址后打开。看到「云端服务未配置」时，检查当前工作树的 `Config/Local.xcconfig` 并重新构建。弹窗提示 Google 登录尚未启用时，可以取消或选择 GitHub 登录。服务端接入步骤、状态检查命令及排查表见[登录接入说明](../docs/ios-login.md)。
 
 ## 云端协议
 
-Google 登录仅请求 `openid` 身份权限。服务端通过 `personalagent-login://oauth/complete` 回传状态和一次性票据，应用再用发起登录时生成的随机校验值换取 Webchat 会话。GitHub 沿用临时 WKWebView。所有登录方式都通过 `/v1/session` 验证服务端 Cookie，成功后存入按服务隔离的本机钥匙串。注销时清除本地凭据并请求服务端撤销会话。Webchat 会话存于内存，重启或到期后需要重新登录。
+Google 登录仅请求 `openid` 身份权限。服务端通过 `personalagent-login://oauth/complete` 回传状态和一次性票据，应用再用发起登录时生成的随机校验值换取 Webchat 会话。GitHub 沿用临时 WKWebView。所有登录方式都通过 `/v1/session` 验证服务端 Cookie，成功后存入按服务隔离的本机钥匙串。注销时清除本地凭据并请求服务端撤销会话。Webchat 会话保存在独立的 PostgreSQL 库，有效期为 12 小时。首次从内存版升级时需要重新登录一次，此后的重新部署会保留有效会话。短暂断线时应用会重试会话验证，详见[会话恢复与发布验收](../docs/ios-login.md#会话恢复与发布验收)。
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |

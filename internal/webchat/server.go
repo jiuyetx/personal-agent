@@ -82,10 +82,15 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	authn, err := newAuth(c, db)
+	if err != nil {
+		db.db.Close()
+		return nil, nil, err
+	}
 	s := &server{
 		operatorID: c.OperatorID, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), dailyLimit: limit,
 		tools:  os.Getenv("WEBCHAT_NO_TOOLS") == "",
-		auth:   &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret, client: client(10 * time.Second), sessions: make(map[[32]byte]session)},
+		auth:   authn,
 		social: newSocialLogin(c, db, client(12*time.Second)),
 		store:  db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool),
@@ -151,11 +156,11 @@ func (s *server) authorize(r *http.Request) (int64, error) {
 	if r.Method != "GET" && r.Method != "HEAD" && r.Header.Get("Origin") != s.auth.origin {
 		return 0, errOrigin
 	}
-	owner := s.auth.owner(r)
-	if bound := r.Header.Get("X-Webchat-Session"); owner == 0 || (bound != "" && bound != sessionTag(r)) {
+	if bound := r.Header.Get("X-Webchat-Session"); bound != "" && bound != sessionTag(r) {
 		return 0, errUnauthenticated
 	}
-	return owner, nil
+	// Only invalid credentials should make clients discard their saved cookie.
+	return s.auth.owner(r)
 }
 
 func status(err error) int {
@@ -204,7 +209,10 @@ func (s *server) manage(w http.ResponseWriter, r *http.Request) {
 	var data any
 	switch {
 	case r.Method == "POST":
-		s.auth.revoke(r)
+		if err := s.auth.sessions.revokeSession(ctx, s.auth.requestDigest(r)); err != nil {
+			reply(w, status(err), nil)
+			return
+		}
 		cookie(w, sessionCookie, "", -time.Second)
 		w.WriteHeader(204)
 		return

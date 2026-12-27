@@ -95,9 +95,12 @@ struct LoginStart: Decodable, Sendable {
     }
 
     func ticket(from callback: URL) throws -> String {
+        // The system browser can preserve a trailing "#" after Google redirects.
+        // All callback data must still come from the query, never the fragment.
         guard callback.absoluteString.hasPrefix("personalagent-login://oauth/complete?"),
-              callback.fragment == nil, Webchat.isToken(state),
-              let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems,
+              let parts = URLComponents(url: callback, resolvingAgainstBaseURL: false),
+              (parts.percentEncodedFragment ?? "").isEmpty, Webchat.isToken(state),
+              let items = parts.queryItems,
               items.count == 2, items.contains(URLQueryItem(name: "state", value: state)),
               let result = items.first(where: { $0.name != "state" }) else {
             throw AgentError.invalidResponse

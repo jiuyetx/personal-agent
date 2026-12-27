@@ -102,7 +102,10 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 			return answer, len(answer), err
 		})
 	}
-	fast := s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
+	// The fast, one-shot prompt explicitly denies tool access. Don't let it
+	// answer a short device question before the tool loop gets a chance.
+	deviceQuery := s.tools && s.store != nil && device && events != nil && mayNeedDevice(q)
+	fast := !deviceQuery && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
 	if fast {
 		answer, e := attempt("fast", s.fast, false)
 		if e == nil || emitted || ctx.Err() != nil || !errors.Is(e, errModel) {
@@ -125,7 +128,9 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 			}
 			return answer, nil
 		}
-		if ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
+		// A tool-less retry cannot recover device data. Report the failure
+		// instead of saving a misleading answer about device access.
+		if deviceQuery || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
 			return "", e
 		}
 	}
@@ -139,7 +144,7 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn
 	base := promptMessages(h, q, nil, true)
 	tools := s.agentTools(owner, conv)
 	if device && events != nil {
-		tools = append(tools, s.deviceTools(owner, events)...)
+		tools = append(tools, s.deviceTools(t, owner, events)...)
 	}
 	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
 		messages := append([]message{}, base...)

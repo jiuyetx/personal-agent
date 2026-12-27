@@ -32,6 +32,15 @@ struct ChatView: View {
         .onChange(of: model.expired) {
             if model.expired && account.session?.tag == model.session?.tag { account.expire() }
         }
+        .alert("为这次回答分享健康数据？", isPresented: Binding(
+            get: { model.healthPreview != nil },
+            set: { if !$0 { model.respondToHealthRequest(allow: false) } }
+        ), presenting: model.healthPreview) { _ in
+            Button("仅本次发送") { model.respondToHealthRequest(allow: true) }
+            Button("不发送", role: .cancel) { model.respondToHealthRequest(allow: false) }
+        } message: { summary in
+            Text("今日活动\n\(summary)\n\n以上数据将发送给云端模型，回复会保存在对话历史中。")
+        }
     }
 
     private var introduction: some View {

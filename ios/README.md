@@ -41,7 +41,9 @@ cp -n Config/Local.example.xcconfig Config/Local.xcconfig
 | 提醒事项 | 查看未完成列表、添加带时间和闹钟的提醒、确认完成。连接后还可从 Gmail 详情带入邮件标题，编辑并确认后保存。 | EventKit 提醒事项完整访问。新提醒写入系统默认列表。 |
 | 健康 | 查看今天的步数、步行和跑步距离、活动能量和锻炼时间。 | 仅请求 [HealthKit 读取权限](https://developer.apple.com/documentation/healthkit/authorizing-access-to-health-data)。用户可按指标选择。无记录或未授权的指标显示「暂无数据」，不会推断为零。 |
 
-**设备权限**　系统日历、提醒事项和健康无需登录。选中连接器后，再点连接才会请求系统授权。应用只在本机处理这些数据。系统日历与提醒事项的同步由对应的系统账户设置决定。断开会停止本应用访问，系统权限可在系统设置或「健康」App 中单独管理。真机签名时需要为应用标识符启用 HealthKit，并使用包含对应权限的描述文件。
+**设备权限**　系统日历、提醒事项和健康无需登录。选中连接器后，再点连接才会请求系统授权。连接器详情在本机显示数据。系统日历与提醒事项的同步由对应的系统账户设置决定。断开会停止本应用访问，系统权限可在系统设置或「健康」App 中单独管理。真机签名时需要为应用标识符启用 HealthKit，并使用包含对应权限的描述文件。
+
+**在对话里查步数**　先在「连接器 → 已连接 → 健康」确认今天有步数记录。登录后问「我今天走了多少步」，App 会显示本次要发送的步数。点击「仅本次发送」后，云端模型才能读取这个数值。选择「不发送」或确认超时都不会发送数值。授权只适用于当前问题，回复会保存在云端对话历史中。无需连接 Google 服务。
 
 **Google 账号**　先登录 Personal Agent，再通过系统浏览器选择 Google 账号。服务端需启用 Webchat 的 Google 连接器和 Cloudflare 路由。Google Web 客户端和密钥仅配置在服务端，Google 回调为 `https://<AGENT_HOST>/auth/google/connectors/callback`。iOS 通过 `personalagent-connectors://oauth/complete` 接收一次性票据，交给原登录会话完成绑定。Google 令牌保存在 Webchat 的加密存储中。已登录的用户可以在连接器详情点击「断开账号」删除对应凭据。要在 Google 撤销授权，请到 [Google 账号连接管理](https://myaccount.google.com/connections)，这可能同时影响同一账号的其他 Google 连接。
 
@@ -84,7 +86,9 @@ Google 登录仅请求 `openid` 身份权限。服务端通过 `personalagent-lo
 
 URLSession 关闭自动 Cookie 存储、URL 缓存和重定向。已验证请求绑定 `X-Webchat-Session`，写操作携带精确的 `Origin`。问题最多 8192 个 UTF-8 字节，JSON 请求体最多 32 KiB。SSE 按 `meta → delta → done` 处理，校验对话 ID、Trace ID 和轮次。收到 `error` 或提前断流时保留草稿，不自动重发。停止后可从历史记录核对是否已提交。
 
-聊天请求带 `X-Webchat-Device: ios` 以启用设备工具。服务端 Agent 需要设备数据时会在 SSE 中发出 `device_request` 事件（`request_id`、`tool`），应用在本机执行后通过 `/v1/device/tool-result` 回传文本，模型再继续生成回复。支持的工具为 `device_activity`（今日健康四项指标）、`device_events`（未来七天系统日程）和 `device_reminders`（未完成提醒），均只读且要求对应连接器已启用。设备数据只在这次对话中发送给云端模型，不写入连接器存储；结果超时或回传失败时模型按无数据处理。
+聊天请求带 `X-Webchat-Device: ios` 以启用设备工具。服务端 Agent 需要设备数据时会在 SSE 中发出 `device_request` 事件（`request_id`、`tool`），应用在本机执行后通过 `/v1/device/tool-result` 回传文本，模型再继续生成回复。支持的工具为 `device_activity`（今日健康指标）、`device_events`（未来七天系统日程）和 `device_reminders`（未完成提醒），均只读且要求对应连接器已启用。日程和提醒事项按需发送给云端模型，健康数值须先在本机确认。工具结果不单独存入连接器库，回答中引用的内容会随对话保存。
+
+排查设备问题时，确认 Webchat 和 Mac 上的 `webchat-model` 都已更新并启用工具。遇到步数等设备问题，iOS 流式请求应走主模型的 `tools.loop`。跟踪记录中的 `device.roundtrip` 只表示设备请求是否收到回应，无法据此判断具体权限或数值。
 
 服务端另有四个 Google 只读工具（`google_accounts`、`gmail_search`、`gmail_read`、`google_calendar`），复用已保存的连接令牌，网页端同样可用。它们只读取邮件列表/正文和日程，不执行发送、改标记或新建等写操作。
 

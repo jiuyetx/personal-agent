@@ -136,7 +136,9 @@ func TestInferOffersDeviceToolsOnlyToiOS(t *testing.T) {
 		t.Fatal("device tool offered without opt-in")
 	}
 
-	// With opt-in the round trip runs end to end through the real endpoint.
+	// A short first question must still be able to use tools when the fast
+	// model is configured, as it is in production.
+	s.fast = "fast"
 	events := make(chan [2]any, 1)
 	var requestID string
 	emit := func(name string, value any) error {
@@ -148,7 +150,7 @@ func TestInferOffersDeviceToolsOnlyToiOS(t *testing.T) {
 	answerCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		answer, err := s.infer(context.Background(), tr, 1001, nil, nil, "steps today?", "", nil, emit, true)
+		answer, err := s.infer(context.Background(), tr, 1001, nil, nil, "我今天走了多少步", "", nil, emit, true)
 		answerCh <- answer
 		errCh <- err
 	}()
@@ -175,9 +177,62 @@ func TestInferOffersDeviceToolsOnlyToiOS(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatal(err)
 	}
+	if len(tr.Calls) != 2 || tr.Calls[0].Tier != "primary" || len(bodies) != 4 || !strings.Contains(bodies[2], "device_activity") {
+		t.Fatal("short iOS question bypassed the device tools")
+	}
+	raw, _ := json.Marshal(tr)
+	if !strings.Contains(string(raw), "device.roundtrip") || strings.Contains(string(raw), "steps today: 4321") {
+		t.Fatal("expected only device round trip metadata in trace")
+	}
 	// The opted-in request offered the tool; the tool result reached round two.
 	last := bodies[len(bodies)-1]
 	if !strings.Contains(last, "steps today: 4321") {
 		t.Fatal("tool result missing", last)
+	}
+}
+
+func TestShortDeviceRouting(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string
+			Tools []json.RawMessage
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if len(body.Tools) != 0 {
+			w.WriteHeader(http.StatusBadRequest) // old relay
+			return
+		}
+		fmt.Fprintf(w, `{"message":{"role":"assistant","content":%q},"done":true}`, body.Model)
+	}))
+	defer upstream.Close()
+	s := testServer(t, &fakeStore{}, upstream.URL)
+	s.fast, s.tools = "fast", true
+	events := func(string, any) error { return nil }
+	for _, tc := range []struct {
+		q              string
+		ios, needsTool bool
+	}{
+		{"我今天走了多少步", true, true},
+		{"How many steps today?", true, true},
+		{"今天消耗了多少千卡", true, true},
+		{"今天有日程吗", true, true},
+		{"查看提醒事项", true, true},
+		{"你好", true, false},
+		{"我今天走了多少步", false, false},
+	} {
+		tr := &trace{ID: randomID(), Start: time.Now()}
+		answer, err := s.infer(t.Context(), tr, 1001, nil, nil, tc.q, "", nil, events, tc.ios)
+		if len(tr.Calls) != 1 {
+			t.Fatalf("%q unexpected retry: %+v", tc.q, tr.Calls)
+		}
+		if tc.needsTool {
+			if !errors.Is(err, errModel) || answer != "" || tr.Calls[0].Tier != "primary" {
+				t.Fatalf("%q fell back to a tool-less answer", tc.q)
+			}
+		} else if err != nil || answer != "fast" {
+			t.Fatalf("%q lost fast routing: %s %v", tc.q, answer, err)
+		}
 	}
 }

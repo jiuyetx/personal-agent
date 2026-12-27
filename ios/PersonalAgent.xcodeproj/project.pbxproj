@@ -10,6 +10,7 @@
 		21AD4FB98D4D6D41EE50B0FF /* GitHubLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2D1660E06FFA9310485DE3C /* GitHubLogin.swift */; };
 		25F05236A9E89507355D15D5 /* AgentAvatar.swift in Sources */ = {isa = PBXBuildFile; fileRef = C372456C3B8D0F389140BF77 /* AgentAvatar.swift */; };
 		2B5812A1FABC0645A485408B /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A7B7922423CF9CAA1819712 /* ChatView.swift */; };
+		696E899C61638D0788BBEA88 /* MarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9036C93EF49F72CC1E701271 /* MarkdownView.swift */; };
 		341DEEB03AEE11801AC71DA8 /* PersonalAgentUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC35B12E2B5F6020EC9DE158 /* PersonalAgentUITests.swift */; };
 		4C12FE1495DAC0DC0C27D705 /* GoogleConnectors.swift in Sources */ = {isa = PBXBuildFile; fileRef = BEE505A9B60CA631D75F8ACC /* GoogleConnectors.swift */; };
 		4DB53D53CB83F4C2FDC1243D /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06D6A6A472503309B9EA408B /* HomeView.swift */; };
@@ -67,6 +68,7 @@
 		808E0DBAD3E1E48CD4EB8596 /* Webchat.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Webchat.swift; sourceTree = "<group>"; };
 		8493DFFED62FBF02DAF63247 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		8A7B7922423CF9CAA1819712 /* ChatView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
+		9036C93EF49F72CC1E701271 /* MarkdownView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MarkdownView.swift; sourceTree = "<group>"; };
 		935B41ACFF62A0D1EA9559F0 /* DeviceConnectors.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DeviceConnectors.swift; sourceTree = "<group>"; };
 		948F5773ACE71871EE949021 /* ChatStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatStream.swift; sourceTree = "<group>"; };
 		9704A65595E389FA44B6AA5D /* CloudView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CloudView.swift; sourceTree = "<group>"; };
@@ -201,6 +203,7 @@
 			isa = PBXGroup;
 			children = (
 				8A7B7922423CF9CAA1819712 /* ChatView.swift */,
+				9036C93EF49F72CC1E701271 /* MarkdownView.swift */,
 				9704A65595E389FA44B6AA5D /* CloudView.swift */,
 				B2D1660E06FFA9310485DE3C /* GitHubLogin.swift */,
 				06D6A6A472503309B9EA408B /* HomeView.swift */,
@@ -374,6 +377,7 @@
 				56B077481CA809A967EE02CA /* Account.swift in Sources */,
 				AE57D1DF47BDA84245C59FB5 /* ChatViewModel.swift in Sources */,
 				2B5812A1FABC0645A485408B /* ChatView.swift in Sources */,
+				696E899C61638D0788BBEA88 /* MarkdownView.swift in Sources */,
 				B72816AD8ECA6448D838AFDE /* CloudView.swift in Sources */,
 				21AD4FB98D4D6D41EE50B0FF /* GitHubLogin.swift in Sources */,
 				4DB53D53CB83F4C2FDC1243D /* HomeView.swift in Sources */,

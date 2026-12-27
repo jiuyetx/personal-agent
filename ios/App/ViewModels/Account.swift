@@ -33,7 +33,8 @@ final class Account {
 
     func signIn(_ provider: LoginProvider,
                 authorize: @MainActor (URL) async throws -> URL = AuthBrowser.login) async {
-        guard let api, !busy, session == nil else { return }
+        guard !busy, session == nil else { return }
+        guard let api else { problem = AgentError.noService.localizedDescription; return }
         busy = true
         defer { busy = false }
         problem = nil
@@ -57,11 +58,16 @@ final class Account {
     }
 
     static func loginError(_ error: Error, provider: LoginProvider) -> String {
-        let name = provider == .apple ? "Apple" : "Google"
+        let name = provider.displayName
+        if let networkError = error as? URLError, networkError.code == .timedOut {
+            return "\(name) 登录请求超时，请检查网络后重试。"
+        }
         switch error as? AgentError {
         case .http(404), .http(405), .http(501):
             return "当前服务器尚未启用 \(name) 登录。可以先使用 GitHub 登录。"
-        case .http(400), .http(401), .http(403), .invalidResponse:
+        case .http(403):
+            return "服务器拒绝了 \(name) 登录请求，请检查云端服务域名和请求来源配置。"
+        case .http(400), .http(401), .invalidResponse:
             return "未能验证这次登录，请重新授权。"
         case .http(502), .http(503), .http(504):
             return "暂时无法通过 \(name) 登录，请稍后重试。"

@@ -2,13 +2,62 @@ import XCTest
 
 @MainActor
 final class PersonalAgentUITests: XCTestCase {
-    private func launch() -> XCUIApplication {
+    private func launch(extraArguments: [String] = []) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["-SkipSessionRestore", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchArguments += extraArguments
         app.launch()
         return app
     }
+
+    private func assertLoginOptions(_ app: XCUIApplication) {
+        XCTAssertTrue(app.buttons["googleLogin"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["signIn"].exists)
+        XCTAssertFalse(app.buttons["appleLogin"].exists)
+        XCTAssertFalse(app.buttons["通过 Apple 登录"].exists)
+    }
+
+    #if targetEnvironment(simulator)
+    func testLoginButtonsExplainMissingService() {
+        let app = launch(extraArguments: ["-NoCloudService"])
+        XCTAssertTrue(app.buttons["login"].waitForExistence(timeout: 10))
+        app.buttons["login"].tap()
+        assertLoginOptions(app)
+        XCTAssertTrue(app.staticTexts["云端服务未配置"].waitForExistence(timeout: 5))
+        for id in ["googleLogin", "signIn"] {
+            let button = app.buttons[id]
+            XCTAssertTrue(button.isEnabled)
+            button.tap()
+            let alert = app.alerts["无法登录"]
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS 'Local.xcconfig'")).element.exists)
+            alert.buttons["好"].tap()
+            XCTAssertTrue(alert.waitForNonExistence(timeout: 3))
+        }
+    }
+    #endif
+
+    #if CHECK_DISABLED_SOCIAL_LOGIN
+    // Opt in only against a Webchat instance with Google login disabled.
+    func testServerDisabledLoginOffersAnotherMethod() {
+        let app = launch()
+        XCTAssertTrue(app.buttons["login"].waitForExistence(timeout: 10))
+        app.buttons["login"].tap()
+        assertLoginOptions(app)
+        let google = app.buttons["googleLogin"]
+        google.tap()
+        let alert = app.alerts["无法登录"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 20))
+        XCTAssertTrue(alert.staticTexts["当前服务器尚未启用 Google 登录。可以先使用 GitHub 登录。"].exists)
+        alert.buttons["使用 GitHub 登录"].tap()
+        XCTAssertTrue(app.navigationBars["GitHub 登录"].waitForExistence(timeout: 5))
+        app.navigationBars["GitHub 登录"].buttons["取消"].tap()
+        XCTAssertTrue(google.waitForExistence(timeout: 5))
+        XCTAssertTrue(google.isEnabled)
+        XCTAssertFalse(app.buttons["重新验证已有登录"].exists)
+    }
+    #endif
 
     private func capture(_ app: XCUIApplication, named name: String) {
         let photo = XCTAttachment(screenshot: app.screenshot())
@@ -27,9 +76,7 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertFalse(app.buttons["cloudChat"].exists)
         capture(app, named: "Chat-Home")
         app.buttons["login"].tap()
-        XCTAssertTrue(app.buttons["appleLogin"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["googleLogin"].exists)
-        XCTAssertTrue(app.buttons["signIn"].exists)
+        assertLoginOptions(app)
         capture(app, named: "Account-Options")
         #if CHECK_LOGIN_PAGE
         app.buttons["signIn"].tap()
@@ -65,10 +112,22 @@ final class PersonalAgentUITests: XCTestCase {
         let history = app.buttons["历史记录"]
         XCTAssertTrue(history.waitForExistence(timeout: 5))
         history.tap()
-        XCTAssertTrue(app.buttons["googleLogin"].waitForExistence(timeout: 5))
+        assertLoginOptions(app)
         app.buttons["closeLogin"].tap()
         XCTAssertTrue(app.buttons["login"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.navigationBars["云端历史"].exists)
+    }
+
+    func testSettingsSignInOptions() {
+        let app = launch()
+        XCTAssertTrue(app.buttons["chatMenu"].waitForExistence(timeout: 10))
+        app.buttons["chatMenu"].tap()
+        XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 5))
+        app.buttons["设置"].tap()
+        let login = app.buttons["登录 Personal Agent"]
+        XCTAssertTrue(login.waitForExistence(timeout: 5))
+        login.tap()
+        assertLoginOptions(app)
     }
 }
 
@@ -94,8 +153,7 @@ extension PersonalAgentUITests {
         XCTAssertTrue(app.buttons["connector-gmail"].exists)
         XCTAssertFalse(app.buttons["connector-events"].exists)
         app.buttons["connector-gmail"].tap()
-        XCTAssertTrue(app.buttons["googleLogin"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["appleLogin"].exists)
+        assertLoginOptions(app)
     }
 
     func testHealthStartsWithConsent() {

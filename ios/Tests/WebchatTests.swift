@@ -42,6 +42,23 @@ private func parse(_ input: String, expectedID: String? = nil) throws -> [ChatSt
     #expect(throws: AgentError.invalidResponse) { try parse(meta, expectedID: trace) }
 }
 
+@Test func deviceRequestEvent() throws {
+    let request = "event: device_request\ndata: {\"request_id\":\"\(id)\",\"tool\":\"device_activity\"}\n\n"
+    let events = try parse(meta + request + chunk + done)
+    #expect(events == [.device(ChatStream.DeviceCall(requestID: id, tool: "device_activity")),
+                       .text("中文🌱\n"),
+                       .done(Receipt(conversationId: id, traceId: trace, revision: 1))])
+    // The event requires meta first and a well-formed tool name.
+    #expect(throws: AgentError.invalidResponse) { try parse(request + done) }
+    for bad in [#"{"request_id":"bad","tool":"device_activity"}"#,
+                #"{"request_id":"\#(id)","tool":"Bad Name!"}"#,
+                #"{"request_id":"\#(id)"}"#] {
+        #expect(throws: AgentError.invalidResponse) {
+            try parse(meta + "event: device_request\ndata: \(bad)\n\n")
+        }
+    }
+}
+
 @Test func serverErrorAfterPartialReply() {
     #expect(throws: AgentError.http(429)) {
         try parse(meta + chunk + "event: error\ndata: {\"status\":429,\"trace_id\":\"\(trace)\"}\n\n")
@@ -71,6 +88,7 @@ private func parse(_ input: String, expectedID: String? = nil) throws -> [ChatSt
     #expect(request.value(forHTTPHeaderField: "X-Webchat-Session") == trace)
     #expect(request.value(forHTTPHeaderField: "Cookie") == "__Host-pa_session=" + token)
     #expect(request.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+    #expect(request.value(forHTTPHeaderField: "X-Webchat-Device") == "ios")
     let newBody = try JSONDecoder().decode([String: String].self, from: #require(request.httpBody))
     #expect(newBody == ["message": "你好"])
     let next = try api.chatRequest(fixture, id: id, message: "继续")
@@ -115,11 +133,14 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             switch url.host {
             case "denied.example.org": code = 401
             case "offline.example.org", "slow.example.org": body = meta + chunk
+            case "device.example.org":
+                body = meta + "event: device_request\ndata: {\"request_id\":\"\(id)\",\"tool\":\"device_activity\"}\n\n" + chunk + done
             case "changed.example.org": body = meta + chunk + done.replacingOccurrences(of: ":1", with: ":4")
             case "busy.example.org": body = meta + chunk + "event: error\ndata: {\"status\":429}\n\n"
             case "html.example.org": type = "text/html"
             default: body = meta + chunk + done
             }
+        case "/v1/device/tool-result": body = #"{"ok":true}"#
         default: code = 404
         }
         if request.value(forHTTPHeaderField: "Cookie") != "__Host-pa_session=" + token ||
@@ -153,6 +174,16 @@ private func client(_ name: String = "chat") -> Webchat {
 @Test @MainActor func urlSessionStreaming() async throws {
     var answer = ""
     let receipt = try await client().chat(fixture, id: nil, message: "hello") { answer += $0 }
+    #expect(answer == "中文🌱\n")
+    #expect(receipt.conversationId == id)
+}
+
+@Test @MainActor func deviceRoundTrip() async throws {
+    var calls: [ChatStream.DeviceCall] = []
+    var answer = ""
+    let receipt = try await client("device").chat(fixture, id: nil, message: "steps",
+        device: { call in calls.append(call); return "steps today: 4321" }) { answer += $0 }
+    #expect(calls == [ChatStream.DeviceCall(requestID: id, tool: "device_activity")])
     #expect(answer == "中文🌱\n")
     #expect(receipt.conversationId == id)
 }

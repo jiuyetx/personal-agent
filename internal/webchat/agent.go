@@ -91,7 +91,7 @@ func traceStage(t *trace) func(context.Context, string, func(context.Context) (i
 // chatService wires one chat request into the shared chat.Service pipeline.
 // The snapshot is preloaded by the caller so history validation still happens
 // before any stream starts; memories stay best-effort as before.
-func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snapshot, emit func(string) error) *chat.Service {
+func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snapshot, emit func(string) error, events func(string, any) error, device bool) *chat.Service {
 	return &chat.Service{
 		Store:          convStore{s.store, owner, conv},
 		ID:             conv,
@@ -106,7 +106,7 @@ func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snap
 			return memoryTexts(rankMemories(entries, question, memoryPromptCount)), nil
 		},
 		Answer: func(ctx context.Context, req chat.Request) (string, error) {
-			answer, err := s.infer(ctx, t, owner, wireTurns(req.History), wireMemories(req.Memories), req.Question, conv, emit)
+			answer, err := s.infer(ctx, t, owner, wireTurns(req.History), wireMemories(req.Memories), req.Question, conv, emit, events, device)
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}

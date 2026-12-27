@@ -19,6 +19,7 @@ final class ChatViewModel {
     var canSend: Bool { !busy && !needsRefresh && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private lazy var device = DeviceConnections()
 
     init(api: Webchat? = nil, session: CloudSession? = nil) {
         self.api = api
@@ -33,6 +34,7 @@ final class ChatViewModel {
         partial = ""
         problem = nil
         generating = true
+        let device = self.device
         task = Task { [self] in
             defer {
                 generating = false
@@ -42,7 +44,8 @@ final class ChatViewModel {
             }
             do {
                 try Task.checkCancellation()
-                let receipt = try await api.chat(session, id: conversationID, message: message) { [weak self] text in
+                let receipt = try await api.chat(session, id: conversationID, message: message,
+                    device: { call in await device.deviceTool(call.tool) }) { [weak self] text in
                     self?.partial += text
                 }
                 try Task.checkCancellation()

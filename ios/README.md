@@ -79,8 +79,13 @@ Apple 和 Google 仅请求 `openid` 身份权限。服务端通过 `personalagen
 | POST | `/v1/connectors/{connect,finish,disconnect}` | 请求授权、完成绑定、断开账号 |
 | POST | `/v1/connectors/{list,get,modify,prepare,send}` | 邮件检索、详情、改标记、预览和发送 |
 | POST | `/v1/connectors/{events,createEvent}` | Google 主日历的查询和新建 |
+| POST | `/v1/device/tool-result` | 回传设备工具在本机执行的结果 |
 
 URLSession 关闭自动 Cookie 存储、URL 缓存和重定向。已验证请求绑定 `X-Webchat-Session`，写操作携带精确的 `Origin`。问题最多 8192 个 UTF-8 字节，JSON 请求体最多 32 KiB。SSE 按 `meta → delta → done` 处理，校验对话 ID、Trace ID 和轮次。收到 `error` 或提前断流时保留草稿，不自动重发。停止后可从历史记录核对是否已提交。
+
+聊天请求带 `X-Webchat-Device: ios` 以启用设备工具。服务端 Agent 需要设备数据时会在 SSE 中发出 `device_request` 事件（`request_id`、`tool`），应用在本机执行后通过 `/v1/device/tool-result` 回传文本，模型再继续生成回复。支持的工具为 `device_activity`（今日健康四项指标）、`device_events`（未来七天系统日程）和 `device_reminders`（未完成提醒），均只读且要求对应连接器已启用。设备数据只在这次对话中发送给云端模型，不写入连接器存储；结果超时或回传失败时模型按无数据处理。
+
+服务端另有四个 Google 只读工具（`google_accounts`、`gmail_search`、`gmail_read`、`google_calendar`），复用已保存的连接令牌，网页端同样可用。它们只读取邮件列表/正文和日程，不执行发送、改标记或新建等写操作。
 
 ## 测试
 

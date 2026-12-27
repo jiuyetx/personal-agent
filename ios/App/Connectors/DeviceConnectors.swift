@@ -153,6 +153,53 @@ final class DeviceConnections {
         (.appleExerciseTime, "锻炼时间", .minute(), "分钟", "figure.run")
     ]
 
+    /// Answers a server-side device tool call during chat. The returned text
+    /// goes to the cloud model, so it stays a compact data summary. Errors are
+    /// reported as text so the model can explain the missing data itself.
+    func deviceTool(_ tool: String) async -> String {
+        refreshPermissions()
+        do {
+            switch tool {
+            case "device_activity":
+                try requireAccess(.health)
+                let rows = try await today()
+                var lines = ["iPhone HealthKit today:"]
+                for metric in rows {
+                    let value = metric.value.map { $0.formatted(.number.precision(.fractionLength(0...2))) } ?? "no data"
+                    lines.append("- \(metric.title): \(value) \(metric.unit)")
+                }
+                return lines.joined(separator: "\n")
+            case "device_events":
+                try requireAccess(.events)
+                let rows = try upcoming()
+                guard !rows.isEmpty else { return "iPhone calendar: no events in the next seven days." }
+                var lines = ["iPhone calendar, next seven days:"]
+                for item in rows.prefix(15) {
+                    let when = item.date.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "no time"
+                    lines.append("- \(when) \(item.title) (\(item.detail))")
+                }
+                if rows.count > 15 { lines.append("- … and \(rows.count - 15) more") }
+                return lines.joined(separator: "\n")
+            case "device_reminders":
+                try requireAccess(.reminders)
+                let rows = try await pending()
+                guard !rows.isEmpty else { return "iPhone reminders: nothing incomplete." }
+                var lines = ["iPhone reminders, incomplete:"]
+                for item in rows.prefix(15) {
+                    let when = item.date.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "no due date"
+                    lines.append("- \(item.title) — \(when) (\(item.detail))")
+                }
+                if rows.count > 15 { lines.append("- … and \(rows.count - 15) more") }
+                return lines.joined(separator: "\n")
+            default:
+                return "error: unknown device tool"
+            }
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return "Device data unavailable: \(message)"
+        }
+    }
+
     func today() async throws -> [ActivityMetric] {
         try requireAccess(.health)
         let health = HKHealthStore()
@@ -292,7 +339,9 @@ struct DeviceConnectorView: View {
                         .disabled(busy).accessibilityIdentifier("requestDeviceAccess")
                     }
                 }
-            } footer: { Label("仅在本机使用，不上传到 Personal Agent。", systemImage: "lock") }
+            } footer: {
+                Label("默认仅在本机展示；对话中被 Agent 按需读取的数据会发送给云端模型。", systemImage: "iphone")
+            }
             if let problem { Text(problem).foregroundStyle(.secondary) }
             if connected {
                 if kind == .health {

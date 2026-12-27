@@ -285,6 +285,8 @@ struct Webchat: Sendable {
         guard message.utf8.count <= 8192 else { throw AgentError.oversized }
         var req = try request("v1/chat", method: "POST", cookie: session.cookie, tag: session.tag)
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        // Opt in to client-executed device tools (HealthKit/EventKit).
+        req.setValue("ios", forHTTPHeaderField: "X-Webchat-Device")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var payload = ["message": message]
         payload["conversation_id"] = id
@@ -294,7 +296,19 @@ struct Webchat: Sendable {
         return req
     }
 
+    func deviceResult(_ session: CloudSession, requestID: String, result: String) async throws {
+        guard Self.isID(requestID) else { throw AgentError.invalidResponse }
+        var req = try request("v1/device/tool-result", method: "POST", cookie: session.cookie, tag: session.tag)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // The server accepts at most 16 KiB; stay well under it after encoding.
+        let clipped = String(result.prefix(4000))
+        req.httpBody = try JSONEncoder().encode(["request_id": requestID, "result": clipped])
+        let (_, response) = try await network.data(for: req)
+        try check(response)
+    }
+
     func chat(_ session: CloudSession, id: String?, message: String,
+              device: (@MainActor @Sendable (ChatStream.DeviceCall) async -> String)? = nil,
               delta: @MainActor @Sendable (String) -> Void) async throws -> Receipt {
         let req = try chatRequest(session, id: id, message: message)
         let (bytes, response) = try await network.bytes(for: req)
@@ -306,6 +320,11 @@ struct Webchat: Sendable {
             try Task.checkCancellation()
             switch event {
             case .text(let text): await delta(text)
+            case .device(let call):
+                let result = await device?(call) ?? "error: device tools are not available on this client"
+                // A failed post leaves the server waiting out its timeout;
+                // never abort the chat over a device round trip.
+                try? await deviceResult(session, requestID: call.requestID, result: result)
             case .done(let receipt): return receipt
             }
         }

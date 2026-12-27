@@ -82,7 +82,7 @@ func (s *server) modelRound(ctx context.Context, owner int64, tier, reason strin
 	return text, err
 }
 
-func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q, conv string, emit func(string) error) (string, error) {
+func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q, conv string, emit func(string) error, events func(string, any) error, device bool) (string, error) {
 	ctx = observe.New(ctx, "web", t.ID, t.Start)
 	defer func() { t.Calls = observe.Snapshot(ctx, 200).Calls }()
 	reason := observe.Decide("", q, len(h) > 0)
@@ -114,7 +114,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 	// endpoint rejects the tool protocol (old relay, unsupported model), fall
 	// back to the one-shot path.
 	if s.tools && s.store != nil {
-		answer, e := s.inferTools(ctx, t, owner, h, q, conv, reason)
+		answer, e := s.inferTools(ctx, t, owner, h, q, conv, reason, events, device)
 		if e == nil {
 			if emit != nil {
 				// Tool rounds are non-streaming; deliver the final answer as
@@ -135,9 +135,12 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 // inferTools runs the chat.Agent loop against Ollama's native tool calling.
 // Every round is a separate bounded upstream call; the agent feeds tool
 // results back until the model produces a final answer.
-func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn, q, conv, reason string) (string, error) {
+func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn, q, conv, reason string, events func(string, any) error, device bool) (string, error) {
 	base := promptMessages(h, q, nil, true)
 	tools := s.agentTools(owner, conv)
+	if device && events != nil {
+		tools = append(tools, s.deviceTools(owner, events)...)
+	}
 	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
 		messages := append([]message{}, base...)
 		messages = append(messages, toolMessages(tr.Results)...)

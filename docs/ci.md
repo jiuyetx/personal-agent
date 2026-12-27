@@ -6,12 +6,14 @@ Go 服务保留在仓库根目录，[Web 和 Worker](../web/README.md) 位于 `w
 
 | 事件 | 行为 |
 | --- | --- |
-| 向 main 提交 PR | 运行隐私与发布脚本测试、Go 静态分析、竞态测试和构建、PostgreSQL 隔离、Web 浏览器测试、Worker 离线打包、iOS 模拟器测试和未签名构建。生成 PR 审查报告。没有生产发布步骤。 |
+| 向 main 提交 PR | 运行隐私与发布脚本测试、Go 静态分析、竞态测试和构建、PostgreSQL 隔离、Web 浏览器测试和 Worker 离线打包。生成 PR 审查报告。没有生产发布步骤。 |
 | 合并到 main | GitHub 收到 push 后重新检查合并提交。通过 `Monorepo checks` 后检查 Cloudflare 配置，依次验证 Oracle 两个接收目标、更新 Webchat、更新 Agent、发布 Worker 和静态资源、校验线上页面与匿名访问。 |
 | 手动 verify | 在 main 选择 agent 或 webchat 只验证上传，不替换二进制、不重启。选择 edge 只执行 Wrangler 离线验证。 |
 | 手动 deploy | 在 main 单独选择 agent、webchat 或 edge，检查通过后只发布所选目标。 |
 
-自动发布覆盖每次正常的 main 更新，包括仅修改文档或 iOS 的合并。iOS 不会签名、安装到设备或上传 TestFlight。GitHub 跳过指令（例如 `[skip actions]`）会阻止触发，合并时应检查最终提交消息。要保留 CI 并暂停自动和手动生产更新，在仓库级 Actions Variables 设置 `PAUSE_DEPLOY=true`。恢复后需重新运行对应工作流或触发新的 main 更新。
+iOS 测试和构建仅在本地按需运行。在 Mac 上进入 `ios/`，执行 `bash ../.github/ci/ios.sh` 即可运行 Swift 和模拟器测试并构建未签名应用。GitHub Actions 不依赖 macOS 运行器，也不签名或上传 TestFlight。
+
+自动发布覆盖每次正常的 main 更新，包括仅修改文档或 iOS 的合并。GitHub 跳过指令（例如 `[skip actions]`）会阻止触发，合并时应检查最终提交消息。要保留 CI 并暂停自动和手动生产更新，在仓库级 Actions Variables 设置 `PAUSE_DEPLOY=true`。恢复后需重新运行对应工作流或触发新的 main 更新。
 
 ## 首次切换
 

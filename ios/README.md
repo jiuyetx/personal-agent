@@ -84,7 +84,7 @@ URLSession 关闭自动 Cookie 存储、URL 缓存和重定向。已验证请求
 
 ## 测试
 
-在 `ios/` 目录使用完整 Xcode 的命令行工具。运行 `bash ../.github/ci/ios.sh` 可复现 CI 检查并自动清理一次性模拟器。也可以分步执行，下面的命令只在当前终端会话选择 Xcode，模拟器名称可按本机安装情况替换。
+在 `ios/` 目录使用完整 Xcode 的命令行工具。运行 `bash ../.github/ci/ios.sh` 可在本地执行 Swift 测试、模拟器测试和未签名构建，并自动清理一次性模拟器。GitHub Actions 不运行这些检查。也可以分步执行，下面的命令只在当前终端会话选择 Xcode，模拟器名称可按本机安装情况替换。
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer

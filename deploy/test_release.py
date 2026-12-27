@@ -22,8 +22,71 @@ class ReleaseTest(unittest.TestCase):
     def test_reject_bad_input(self):
         for stream in (packet(b"shell"), packet(b"deploy-other"), packet(b"deploy", bytes(64)),
                        io.BytesIO(packet(b"deploy").getvalue()[:-1])):
+            header = stream.readline(256)
             with tempfile.TemporaryFile() as out, self.assertRaises(ValueError):
-                receiver.receive(stream, out)
+                receiver.receive(stream, out, header)
+
+    def simulate_sql(self, header, payload, files=None, applied=()):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            mig = root / "migrations"
+            mig.mkdir()
+            for name, content in (files or {}).items():
+                (mig / name).write_text(content)
+            stream = io.BytesIO(header + payload)
+            psql = Mock(return_value=Mock(returncode=0, stdout=""))
+            with (patch.multiple(receiver, ROOT=root, MIGRATIONS=mig,
+                                 AGENT_DB_CONFIG=root / "postgres.json",
+                                 agent_db=Mock(return_value="personal_agent"),
+                                 psql=psql, applied_names=Mock(return_value=set(applied))),
+                  patch.object(receiver.sys, "stdin", Mock(buffer=stream)),
+                  patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
+                ops.umask = Mock()
+                receiver.release()
+            files_out = {p.name: p.read_bytes() for p in mig.iterdir()}
+            return files_out, psql
+
+    def test_sql_store_and_apply(self):
+        sql = b"CREATE TABLE agent.t (id int);\n"
+        sha = hashlib.sha256(sql).hexdigest()
+        mig, _ = self.simulate_sql(b"sql 017_new.sql " + sha.encode() + b"\n", sql)
+        self.assertEqual(mig["017_new.sql"], sql)
+        for bad in (b"sql evil.sql " + sha.encode() + b"\n",
+                    b"sql 017_new.sql " + b"0" * 64 + b"\n"):
+            with self.assertRaises((ValueError, RuntimeError)):
+                self.simulate_sql(bad, sql)
+
+        mig, psql = self.simulate_sql(b"sql-apply\n", b"", files={"017_new.sql": "SELECT 1;\n"})
+        calls = psql.call_args_list
+        self.assertTrue(any("-f" in c.args and "017_new.sql" in c.args[-1] for c in calls))
+        self.assertTrue(any("release_migrations" in c.args[-1] and "017_new.sql" in c.args[-1] for c in calls))
+
+        # Already-applied files are skipped entirely.
+        _, psql = self.simulate_sql(b"sql-apply\n", b"", files={"017_new.sql": "SELECT 1;\n"},
+                                    applied={"017_new.sql"})
+        self.assertFalse(any("-f" in c.args for c in psql.call_args_list))
+
+    def test_sql_baseline(self):
+        payload = b"001_sessions.sql\n017_new.sql\n"
+        sha = hashlib.sha256(payload).hexdigest()
+        _, psql = self.simulate_sql(b"sql-baseline " + sha.encode() + b"\n", payload,
+                                    files={"017_new.sql": "SELECT 1;\n"})
+        inserts = [c.args[-1] for c in psql.call_args_list if "INSERT" in c.args[-1]]
+        self.assertEqual(len(inserts), 2)
+        self.assertTrue(any("017_new.sql" in i and ",baseline" not in i for i in inserts))
+
+    def test_agent_db_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "postgres.json"
+            with patch.object(receiver, "AGENT_DB_CONFIG", cfg):
+                with self.assertRaises(RuntimeError):
+                    receiver.agent_db()
+                cfg.write_text('{"database":"personal_agent"}')
+                self.assertEqual(receiver.agent_db(), "personal_agent")
+                for bad in ("postgres", "template0", "PG;DROP", "a" * 70):
+                    cfg.write_text('{"database":"%s"}' % bad)
+                    with self.assertRaises(ValueError):
+                        receiver.agent_db()
 
     def simulate(self, mode, failed=False, migrate_fails=False):
         with tempfile.TemporaryDirectory() as d:

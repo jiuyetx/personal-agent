@@ -1,4 +1,5 @@
 """Run the production sender against local fakes. No network or credentials."""
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,19 @@ import edge
 
 
 SENDER = Path(__file__).resolve().parents[2] / "deploy/send-release.sh"
+REPO = Path(__file__).resolve().parents[2]
+AGENT_SHA = hashlib.sha256(b"agent").hexdigest()
+WEBCHAT_SHA = hashlib.sha256(b"webchat").hexdigest()
+
+
+def sql_ops():
+    ops = []
+    for f in sorted((REPO / "migrations").glob("*.sql")):
+        ops.append(f"sql {f.name} {hashlib.sha256(f.read_bytes()).hexdigest()}")
+    base = REPO / "deploy" / "sql-baseline.txt"
+    ops.append("sql-baseline " + hashlib.sha256(base.read_bytes()).hexdigest())
+    ops.append("sql-apply")
+    return ops
 
 
 class OracleFlow(unittest.TestCase):
@@ -21,12 +35,12 @@ class OracleFlow(unittest.TestCase):
             for command, program in {
                 "gh": 'echo "${LATEST:-$GITHUB_SHA}"',
                 "ssh": """
-                    read -r operation digest
-                    binary=$(cat)
-                    echo "$operation $binary" >> sent
+                    read -r operation rest
+                    cat > /dev/null
+                    if [ -n "$rest" ]; then echo "$operation $rest" >> sent; else echo "$operation" >> sent; fi
                     test "$operation" != "$FAIL_AT" || exit 1
                     test -z "${SSH_KEY:-}${HOST_KEY:-}${GH_TOKEN:-}" || exit 1
-                    echo "$operation $digest OK"
+                    if [ -n "$rest" ]; then echo "$operation $rest OK"; else echo "$operation OK"; fi
                 """,
             }.items():
                 script = root / command
@@ -45,10 +59,13 @@ class OracleFlow(unittest.TestCase):
             self.assertFalse(any(p.is_dir() for p in root.iterdir()))
 
     def test_main_checks_both_receivers_before_any_restart(self):
-        self.simulate(["verify agent", "verify-webchat webchat", "deploy-webchat webchat", "deploy agent"])
-        self.simulate(["verify agent", "verify-webchat webchat"], False, FAIL_AT="verify-webchat")
-        self.simulate(["verify agent", "verify-webchat webchat", "deploy-webchat webchat"],
-                      False, FAIL_AT="deploy-webchat")
+        sql = sql_ops()
+        deploy = [f"verify {AGENT_SHA}", f"verify-webchat {WEBCHAT_SHA}"] + sql + \
+                 [f"deploy-webchat {WEBCHAT_SHA}", f"deploy {AGENT_SHA}"]
+        self.simulate(deploy)
+        self.simulate(deploy[:2], False, FAIL_AT="verify-webchat")
+        self.simulate(deploy[:2 + len(sql) + 1], False, FAIL_AT="deploy-webchat")
+        self.simulate(deploy[:2 + len(sql)], False, FAIL_AT="sql-apply")
 
     def test_no_transfer_outside_release_context(self):
         for context in (dict(GITHUB_EVENT_NAME="pull_request"), dict(GITHUB_REF="refs/heads/topic"),
@@ -58,9 +75,14 @@ class OracleFlow(unittest.TestCase):
                 self.simulate([], False, **context)
 
     def test_manual_target_only(self):
+        sql = sql_ops()
+        sha = {"agent": AGENT_SHA, "webchat": WEBCHAT_SHA}
         for mode in ("verify", "deploy"):
             for target, suffix in (("agent", ""), ("webchat", "-webchat")):
-                self.simulate([f"{mode}{suffix} {target}"], GITHUB_EVENT_NAME="workflow_dispatch",
+                expected = sql + [f"{mode}{suffix} {sha[target]}"] \
+                    if target == "agent" and mode == "deploy" \
+                    else [f"{mode}{suffix} {sha[target]}"]
+                self.simulate(expected, GITHUB_EVENT_NAME="workflow_dispatch",
                               TARGET=target, MODE=mode)
 
 

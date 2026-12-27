@@ -25,12 +25,22 @@ iOS 测试和构建仅在本地按需运行。在 Mac 上进入 `ios/`，执行 
    | Cloudflare | `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN`、`WORKER_NAME`、`WEBCHAT_HOST`、`WEBCHAT_ZONE` |
 
 2. 从受信任的原配置重新录入 Worker 名称、账号、主机名和区域。若原令牌不可用，请为目标账号和区域签发专用令牌，权限限 Workers Scripts 编辑、Workers Routes 编辑和 Zone 读取。密钥名称可通过 `gh secret list --env oracle-cloud` 核对。预检会检查五项 Cloudflare 配置是否存在，不能验证其值或线上权限。
-3. 确认 Oracle 已安装支持 `verify-webchat` 及 `deploy-webchat` 的 [受限接收器](../deploy/pa-release)，并完成服务端的 [Google 和 GitHub 登录](ios-login.md)及 [Google 连接器](ios-connectors.md) 配置。服务端自动执行 Webchat 内嵌迁移，发布不会同步本机配置、OAuth 密钥或更新主机上的接收器。
+3. 确认 Oracle 已安装支持 `verify-webchat` 及 `deploy-webchat` 的 [受限接收器](../deploy/pa-release)，并完成服务端的 [Google 和 GitHub 登录](ios-login.md)及 [Google 连接器](ios-connectors.md) 配置。服务端自动执行 Webchat 内嵌迁移，发布不会同步本机配置、OAuth 密钥或更新主机上的接收器。接收器升级（如 SQL 迁移支持）需在主机上手动运行 `deploy/install-receiver.sh`，发布流程不会自动更新它。
 4. 切换发布来源前，在旧 Web 仓库设置仓库变量 `PAUSE_DEPLOY=true`，避免两个工作流覆盖同一 Worker。等待旧发布结束。确认新流程成功后再决定旧仓库的保留方式。
 5. 首次 PR 出现 `Monorepo checks` 后，可在 main 的 Ruleset 中将它设为必要状态检查。工作流本身会阻止未通过检查的部署，合并按钮能否使用由分支规则控制。
 
 ## 验收与恢复
 
 每次上传前校验 main 当前 SHA，Oracle 只接收带 SHA-256 校验的 Linux ARM64 程序。首次应用迁移 006 后，旧的内存会话需要重新登录一次。后续发布沿用原库、数据密钥和域名时，[未过期的会话](ios-login.md#会话恢复与发布验收)可跨重启使用。Agent 更新的是 `personal-agent.service`，不重启单独运行的 Telegram 服务。Cloudflare 使用已通过测试的 `web/dist` 和同一提交的 Worker，发布后比较页面、静态文件和受保护接口的匿名响应。
+
+## SQL 迁移（flyway 式）
+
+仓库根目录 `migrations/*.sql` 是允许下发的唯一清单：合并到 main 即视为可信。发布在两个 verify 通过之后、任何服务重启之前执行 SQL 阶段：
+
+1. `sql <文件名> <sha256>` 逐个上传全部迁移文件，接收器只接受 `NNN_name.sql` 命名（≤1MB），暂存到 `/opt/personal-agent/migrations/`。
+2. `sql-baseline <sha256>` 上传 [sql-baseline.txt](../deploy/sql-baseline.txt)，把发布机制启用前已手工执行过的迁移登记进 `agent.release_migrations`，永不重复执行。新增迁移绝不能加进该清单。
+3. `sql-apply` 以 postgres 超级用户（peer 认证的 `psql`）按文件名顺序应用所有未记录的迁移，并把文件名与 SHA-256 写入 `agent.release_migrations` 跟踪表；数据库名取自服务端 `postgres.json`，只允许普通库名。
+
+迁移文件约定幂等（`IF NOT EXISTS` 等）且自带事务；单个文件失败会中止本次发布，已应用的迁移保留记录，修复后重跑即可续上。Webchat 自己的嵌入式迁移不经过此通道，仍由 `webchat migrate` 在部署时应用。
 
 两个云服务无法进行跨平台事务回滚。任一步失败会停止后续步骤，已成功的目标可能保留新版本。接收器可回退当前失败的二进制，数据库迁移不会自动回退。检查失败步骤和当前 main 版本，修复后重跑或手动发布相应目标。

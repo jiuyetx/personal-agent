@@ -1,0 +1,19 @@
+# Migration files already applied by hand on production before the release
+# pipeline managed SQL. Listed names are recorded in agent.release_migrations
+# and never re-executed. Never add a file here that has not been applied.
+001_sessions.sql
+002_memory.sql
+003_wechat.sql
+004_vectors.sql
+005_conversation_summary.sql
+006_learning.sql
+007_learning_tool_audit.sql
+008_learning_analytics.sql
+009_learning_chatbi.sql
+010_learning_quiz.sql
+011_learning_dataops.sql
+012_learning_mistakes.sql
+013_learning_weekly.sql
+014_learning_minutes.sql
+015_google.sql
+016_google_workflow.sql

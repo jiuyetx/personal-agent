@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
-"""Root-owned SSH receiver. Read only a fixed header and one bounded ARM64 ELF."""
+"""Root-owned SSH receiver. Read only fixed headers and bounded ELF/SQL payloads."""
 import fcntl
 import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,15 @@ BACKUP = ROOT / "agent.previous"
 SERVICE = "personal-agent.service"
 WEBCHAT = Path("/usr/local/bin/webchat")
 WEB_SERVICE = "webchat.service"
+MIGRATIONS = ROOT / "migrations"
+AGENT_DB_CONFIG = Path("/var/lib/personal-agent/.config/personal-agent/postgres.json")
 MAX_BYTES = 64 * 1024 * 1024
+SQL_LIMIT = 1024 * 1024
+BASELINE_LIMIT = 64 * 1024
+SQL_NAME = re.compile(r"[0-9]{3}_[A-Za-z0-9_]+\.sql")
+SQL_HEADER = re.compile(rb"sql ([0-9]{3}_[A-Za-z0-9_]+\.sql) ([0-9a-f]{64})\n")
+BASELINE_HEADER = re.compile(rb"sql-baseline ([0-9a-f]{64})\n")
+BINARY_HEADER = re.compile(rb"((?:verify|deploy)(?:-webchat)?) ([0-9a-f]{64})\n")
 
 
 def systemctl(*args, service=SERVICE):
@@ -30,28 +39,33 @@ def systemctl(*args, service=SERVICE):
     ).stdout.strip()
 
 
-def receive(stream, output):
-    header = re.fullmatch(rb"((?:verify|deploy)(?:-webchat)?) ([0-9a-f]{64})\n", stream.readline(80))
-    if not header:
-        raise ValueError("invalid release header")
+def payload(stream, output, limit):
     digest = hashlib.sha256()
     size = 0
     while chunk := stream.read(1024 * 1024):
         size += len(chunk)
-        if size > MAX_BYTES:
-            raise ValueError("oversized binary")
+        if size > limit:
+            raise ValueError("oversized payload")
         digest.update(chunk)
         output.write(chunk)
-    if digest.hexdigest() != header[2].decode():
-        raise ValueError("checksum mismatch")
     output.seek(0)
+    output.flush()
+    os.fsync(output.fileno())
+    return digest.hexdigest()
+
+
+def receive(stream, output, header):
+    match = BINARY_HEADER.fullmatch(header)
+    if not match:
+        raise ValueError("invalid release header")
+    if payload(stream, output, MAX_BYTES) != match[2].decode():
+        raise ValueError("checksum mismatch")
     elf = output.read(64)
     if (len(elf) != 64 or elf[:7] != b"\x7fELF\x02\x01\x01"
             or elf[16:20] != b"\x02\x00\xb7\x00"):
         raise ValueError("expected Linux ARM64 executable")
-    output.flush()
-    os.fsync(output.fileno())
-    return header[1].decode(), digest.hexdigest()
+    output.seek(0)
+    return match[1].decode(), match[2].decode()
 
 
 def restart():
@@ -138,6 +152,112 @@ def migrate_webchat():
         raise RuntimeError("webchat migration failed")
 
 
+def agent_db():
+    # The agent service keeps its DSN in postgres.json under its working
+    # directory. Only the database name is forwarded to peer-authenticated
+    # psql; credentials never leave the service account.
+    try:
+        name = json.loads(AGENT_DB_CONFIG.read_text()).get("database", "")
+    except (OSError, ValueError, AttributeError):
+        raise RuntimeError("agent database config not found")
+    if (not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", name)
+            or name in ("postgres", "template0", "template1")):
+        raise ValueError("invalid agent database name")
+    return name
+
+
+def psql(db, *args, stdin_text=None):
+    return subprocess.run(
+        ["runuser", "-u", "postgres", "--", "psql", "-X", "-q",
+         "-v", "ON_ERROR_STOP=1", "-d", db, *args],
+        check=False, timeout=300, input=stdin_text,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+
+SCHEMA_SQL = ("CREATE SCHEMA IF NOT EXISTS agent;"
+              "CREATE TABLE IF NOT EXISTS agent.release_migrations("
+              "name text PRIMARY KEY, sha256 text NOT NULL,"
+              "applied_at timestamptz NOT NULL DEFAULT now());")
+
+
+def ensure_schema(db):
+    if psql(db, "-c", SCHEMA_SQL).returncode != 0:
+        raise RuntimeError("migration tracking schema failed")
+
+
+def applied_names(db):
+    result = psql(db, "-tA", "-c", "SELECT name FROM agent.release_migrations")
+    if result.returncode != 0:
+        raise RuntimeError("migration state unreadable")
+    return set(result.stdout.split())
+
+
+def file_sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def store_sql(stream, name, sha):
+    if not SQL_NAME.fullmatch(name):
+        raise ValueError("invalid migration name")
+    MIGRATIONS.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=MIGRATIONS, delete=False) as out:
+        candidate = Path(out.name)
+        try:
+            if payload(stream, out, SQL_LIMIT) != sha:
+                raise ValueError("checksum mismatch")
+        except BaseException:
+            candidate.unlink(missing_ok=True)
+            raise
+    candidate.chmod(0o644)
+    os.replace(candidate, MIGRATIONS / name)
+
+
+def baseline_sql(stream, sha):
+    # The payload lists migration files already applied by hand before this
+    # mechanism existed. They are recorded, never re-executed.
+    raw = stream.read(BASELINE_LIMIT + 1)
+    if len(raw) > BASELINE_LIMIT or hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError("checksum mismatch")
+    names = []
+    for line in raw.decode().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            if not SQL_NAME.fullmatch(line):
+                raise ValueError("invalid baseline entry")
+            names.append(line)
+    if not names:
+        raise ValueError("empty baseline")
+    db = agent_db()
+    ensure_schema(db)
+    for name in names:
+        stored = MIGRATIONS / name
+        digest = file_sha(stored) if stored.is_file() else "baseline"
+        result = psql(db, "-c", "INSERT INTO agent.release_migrations(name,sha256)"
+                      " VALUES ('" + name + "','" + digest + "')"
+                      " ON CONFLICT (name) DO NOTHING")
+        if result.returncode != 0:
+            raise RuntimeError("baseline record failed")
+
+
+def apply_sql():
+    db = agent_db()
+    ensure_schema(db)
+    done = applied_names(db)
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        if path.name in done:
+            continue
+        digest = file_sha(path)
+        result = psql(db, "-f", str(path))
+        if result.returncode != 0:
+            raise RuntimeError("migration " + path.name + " failed")
+        result = psql(db, "-c", "INSERT INTO agent.release_migrations(name,sha256)"
+                      " VALUES ('" + path.name + "','" + digest + "')")
+        if result.returncode != 0:
+            # The file is idempotent by repository convention; a retry on the
+            # next deploy re-applies it harmlessly.
+            raise RuntimeError("migration record failed")
+
+
 def timed_out(*_):
     raise TimeoutError("upload expired")
 
@@ -148,11 +268,31 @@ def release():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         signal.signal(signal.SIGALRM, timed_out)
         signal.signal(signal.SIGHUP, timed_out)
-        signal.alarm(180)
+        signal.alarm(300)
+        header = sys.stdin.buffer.readline(256)
+        sql = SQL_HEADER.fullmatch(header)
+        if sql:
+            store_sql(sys.stdin.buffer, sql[1].decode(), sql[2].decode())
+            signal.alarm(0)
+            print("sql", sql[1].decode(), sql[2].decode(), "OK", flush=True)
+            return
+        base = BASELINE_HEADER.fullmatch(header)
+        if base:
+            baseline_sql(sys.stdin.buffer, base[1].decode())
+            signal.alarm(0)
+            print("sql-baseline", base[1].decode(), "OK", flush=True)
+            return
+        if header == b"sql-apply\n":
+            if sys.stdin.buffer.read(1):
+                raise ValueError("unexpected payload")
+            signal.alarm(0)
+            apply_sql()
+            print("sql-apply OK", flush=True)
+            return
         with tempfile.NamedTemporaryFile(dir=ROOT, delete=False) as out:
             candidate = Path(out.name)
             try:
-                mode, checksum = receive(sys.stdin.buffer, out)
+                mode, checksum = receive(sys.stdin.buffer, out, header)
             except BaseException:
                 candidate.unlink(missing_ok=True)
                 raise

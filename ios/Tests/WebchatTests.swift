@@ -397,12 +397,23 @@ func loginClient(_ name: String = "chat") -> Webchat {
         base + "?state=wrong&cancelled=1", base + "?state=wrong&ticket=" + token,
         base + "?state=\(token)&state=\(token)", base + query + "&code=secret",
         base + query + "&ticket=" + token, base + query + "#unexpected", base + "?state=\(token)&ticket=bad",
+        base + query + "#ticket=" + token, base + query + "&code=secret#", base + "?state=wrong&ticket=\(token)#",
         base + "/other" + query, "personalagent-login://oauth:443/complete" + query,
         "personalagent-login://other/complete" + query, "personalagent-connectors://oauth/complete" + query,
     ] {
         let callback = try #require(URL(string: text))
         #expect(throws: AgentError.invalidResponse) { try start.ticket(from: callback) }
     }
+}
+
+@Test func googleCallbackAcceptsEmptyFragmentAfterBrowserRedirect() throws {
+    let state = String(repeating: "s", count: 43)
+    let start = LoginStart(url: URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!, state: state)
+    let base = "personalagent-login://oauth/complete?state=\(state)"
+    let callback = try #require(URL(string: base + "&ticket=\(token)#"))
+    #expect(try start.ticket(from: callback) == token)
+    let cancel = try #require(URL(string: base + "&cancelled=1#"))
+    #expect(throws: CancellationError.self) { try start.ticket(from: cancel) }
 }
 
 @Test func loginFinishRejectsInvalidCookiesTagsAndRedirects() async throws {

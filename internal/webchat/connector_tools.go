@@ -219,7 +219,7 @@ var digestCategoryOrder = []string{"求职", "工作", "财务", "出行", "安�
 
 const (
 	digestMaxHours   = 168
-	digestBodyFetch  = 4  // full bodies are fetched only for the top-priority mails
+	digestBodyFetch  = 4 // full bodies are fetched only for the top-priority mails
 	digestBodyRunes  = 1200
 	digestPreviewRun = 160
 )

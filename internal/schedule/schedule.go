@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	Reminder  = "reminder" // deliver the text verbatim at fire time
-	Prompt    = "prompt"   // run the text as a chat question and deliver the answer
+	Reminder = "reminder" // deliver the text verbatim at fire time
+	Prompt   = "prompt"   // run the text as a chat question and deliver the answer
 
 	Active    = "active"
 	Paused    = "paused"
@@ -277,8 +277,8 @@ func aliasCron(w string) (string, error) {
 // cronSpec holds five parsed fields as bitmasks over their numeric value.
 type cronSpec struct {
 	min, hour, dom, month uint64
-	dow                  uint8
-	domAny, dowAny       bool
+	dow                   uint8
+	domAny, dowAny        bool
 }
 
 func parseCron(expr string) (cronSpec, error) {
@@ -307,7 +307,7 @@ func parseCron(expr string) (cronSpec, error) {
 	c.dowAny = dowAny
 	for d := 0; d <= 7; d++ {
 		if dow&(1<<uint(d)) != 0 {
-			c.dow |= 1 << uint(d % 7)
+			c.dow |= 1 << uint(d%7)
 		}
 	}
 	return c, nil

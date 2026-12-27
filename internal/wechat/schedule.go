@@ -44,9 +44,9 @@ func (b *bot) scheduleCatalog() []tools.Definition {
 		tools.Definition{Name: createSchedule, Version: 1, Risk: tools.Personal,
 			Hint: `创建定时任务 {"kind":"reminder|prompt","when":"...","text":"..."}。when 支持 in 30m、once YYYY-MM-DD HH:MM、every 2h、@daily 08:30、@weekdays 08:30、@weekly mon 09:00、@monthly 1 09:00、@hourly 或 cron（分 时 日 月 周）。kind=prompt 到点以你身份执行一轮对话并推送结果`,
 			Fields: map[string]tools.Field{
-				"kind":  {MaxRunes: 16},
-				"when":  {MaxRunes: 128},
-				"text":  {MaxRunes: cronPromptLimit},
+				"kind": {MaxRunes: 16},
+				"when": {MaxRunes: 128},
+				"text": {MaxRunes: cronPromptLimit},
 			}, Prepare: b.prepareScheduleCreate},
 		tools.Definition{Name: cancelSchedule, Version: 1, Risk: tools.Personal,
 			Hint: `取消定时任务 {"id":"..."}`, Fields: map[string]tools.Field{"id": id}, Prepare: b.prepareScheduleStatus(schedule.Cancelled)},

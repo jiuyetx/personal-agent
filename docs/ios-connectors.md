@@ -8,13 +8,19 @@ iPhone 的系统日历、提醒事项和健康独立于 Google 服务。连接�
 
 ## 准备服务
 
-1. 在 Google Cloud 项目中启用 Gmail API 和 Google Calendar API。配置 OAuth 同意屏幕，测试期添加测试用户。创建 [Web 应用 OAuth 客户端](https://developers.google.com/identity/protocols/oauth2/web-server)。将已授权的重定向地址设为 `https://<Webchat 主机>/auth/google/connectors/callback`，主机需与 `WEBCHAT_ORIGIN` 一致。不要填写 iOS 回跳地址或 CLI 的回环地址。
+1. 在 Google Cloud 项目中启用 Gmail API 和 Google Calendar API。配置 OAuth 同意屏幕，测试期添加测试用户。新建 [Web 应用 OAuth 客户端](https://developers.google.com/identity/protocols/oauth2/web-server)，或复用 [iOS 登录](ios-login.md)使用的 Web 客户端。添加已授权的重定向地址 `https://<Webchat 主机>/auth/google/connectors/callback`，主机需与 `WEBCHAT_ORIGIN` 一致。复用时保留原来的 `/auth/google/login/callback`，两个地址都要登记。不要填写 iOS 回跳地址或 CLI 的回环地址。
 2. 只在 Webchat 服务的受保护环境中设置 `WEBCHAT_GOOGLE_CLIENT_ID` 和 `WEBCHAT_GOOGLE_CLIENT_SECRET`。两个值都留空时连接器返回 501，缺少其中之一会使服务拒绝启动。沿用原来的 `WEBCHAT_DATA_KEY`，不要把真实值保存到源码、日志或 iOS 包。
 3. 发布新版 Webchat 前，用已有的独立 Webchat 数据库管理流程应用内嵌迁移。命令形式为 `webchat migrate --db pa_webchat --socket /var/run/postgresql --port <集群端口>`，要求 postgres 身份和本地套接字。发布接收器从服务配置读取集群端口，未指定时使用 5432。迁移 004 只在 Webchat 库创建 `webchat.google_connections` 和强制行级隔离策略。新版程序启动时还会检查迁移 005、006 的[登录身份表和会话表](ios-login.md)，即使 Google 配置留空也应先迁移。原有应用角色没有建表权限。
 4. 路由和请求方法白名单统一维护在 [web/edge/worker.js](../web/edge/worker.js)，发布流程见 [CI 与发布](ci.md)。保留手动重定向和禁止缓存，禁止记录回调查询字符串、认证头、请求体和响应体。Webchat 要能通过 HTTPS 访问 Google OAuth、用户信息、Gmail 和 Calendar API。
 5. 使用单独的测试账号验收。重新启动会清除进行中的授权流程和发信预览。有效的 Webchat 会话和已有 Google 连接保存在数据库，重启后仍可使用。当前实现适合单实例，授权和确认步骤需在同一进程内完成。
 
 如需暂停功能，移除两个 Google 环境变量后重启服务，并关闭对应边缘路由。此操作不会删除已有授权记录。计划撤销访问时应先让用户断开连接，或在 [Google 账号](https://myaccount.google.com/connections) 撤销授权。
+
+## 点击连接后未出现 Google 授权页
+
+- 先确认应用「设置 → 云端服务」中的主机。用不带查询参数的 GET 请求访问该主机的 `/auth/google/connectors/callback`。返回 501 表示连接器未启用，检查上述两项连接器环境变量并重启服务。即使复用了同一客户端，后端也不会自动读取 `WEBCHAT_GOOGLE_LOGIN_*` 作为连接器配置。
+- 此检查返回 403 表示连接器已启用并拒绝了没有有效授权流程的回调。它只验证服务开关。若 Google 提示 `redirect_uri_mismatch`，检查实际使用的 Web 客户端是否登记了完整的 HTTPS 回调，特别注意主机、路径和末尾斜杠。
+- 在 iOS 选择「连接只读账号」，确认系统授权页能打开。完成同意后应回到原连接器并显示邮箱。登录 Personal Agent 和访问 Gmail 仍需分别授权。
 
 ## 权限与网络协议
 

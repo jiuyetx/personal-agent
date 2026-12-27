@@ -14,21 +14,30 @@ import Testing
 
 @Test func googleAuthorizationCallbackIsBoundToExpectedOriginAndState() throws {
     let flow = String(repeating: "s", count: 43)
-    let link = GoogleAuthLink(url: try #require(URL(string: "https://accounts.google.com/o/oauth2/auth?state=" + flow)), flow: flow)
-    try link.validate()
-    for address in ["https://accounts.google.com.invalid/?state=" + flow,
-                    "https://accounts.google.com/?state=wrong",
-                    "http://accounts.google.com/?state=" + flow] {
+    let endpoint = try #require(Endpoint(host: "chat.example.org"))
+    let base = "https://accounts.google.com/o/oauth2/auth?"
+    let redirect = "https://chat.example.org/auth/google/connectors/callback"
+    let address = base + "state=\(flow)&redirect_uri=\(redirect)"
+    let link = GoogleAuthLink(url: try #require(URL(string: address)), flow: flow)
+    try link.validate(endpoint: endpoint)
+    for address in [address.replacingOccurrences(of: ".com/", with: ".com.invalid/"),
+                    address.replacingOccurrences(of: flow, with: "wrong"),
+                    address.replacingOccurrences(of: "connectors", with: "login"),
+                    address.replacingOccurrences(of: "https://accounts", with: "http://accounts"),
+                    address + "&state=" + flow, address + "&redirect_uri=" + redirect] {
         let wrong = GoogleAuthLink(url: try #require(URL(string: address)), flow: flow)
-        #expect(throws: AgentError.invalidResponse) { try wrong.validate() }
+        #expect(throws: AgentError.invalidResponse) { try wrong.validate(endpoint: endpoint) }
     }
     let ticket = String(repeating: "t", count: 43)
     let prefix = "personalagent-connectors://oauth/complete?"
     #expect(try link.ticket(from: #require(URL(string: prefix + "ticket=" + ticket))) == ticket)
+    #expect(try link.ticket(from: #require(URL(string: prefix + "ticket=" + ticket + "#"))) == ticket)
+    let denied = try #require(URL(string: prefix + "cancelled=1"))
+    #expect(throws: CancellationError.self) { try link.ticket(from: denied) }
     for input in [prefix + "ticket=123", prefix + "ticket=\(ticket)&ticket=\(ticket)",
-                  "personalagent-connectors://other/complete?ticket=" + ticket, prefix + "cancelled=1"] {
+                  "personalagent-connectors://other/complete?ticket=" + ticket, prefix + "ticket=\(ticket)#extra"] {
         let url = try #require(URL(string: input))
-        #expect(throws: CancellationError.self) { try link.ticket(from: url) }
+        #expect(throws: AgentError.invalidResponse) { try link.ticket(from: url) }
     }
 }
 
@@ -47,11 +56,24 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
+    private func fields() -> [String: String]? {
+        var data = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            let count = stream.read(&buffer, maxLength: 1024)
+            if count > 0 { data = Data(buffer.prefix(count)) }
+        }
+        return try? JSONDecoder().decode([String: String].self, from: data)
+    }
+
     override func startLoading() {
         let url = request.url!
+        let host = url.host ?? ""
         var code = 200
         var json = ""
-        let tag = String(repeating: "b", count: 32)
+        let tag = String(repeating: host.hasPrefix("auth-") ? "d" : "b", count: 32)
         if url.path == "/v1/session" {
             json = #"{"session_id":"\#(tag)"}"#
         } else if request.value(forHTTPHeaderField: "X-Webchat-Session") != tag ||
@@ -59,6 +81,8 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
             code = 401
         } else if request.httpMethod == "POST" && request.value(forHTTPHeaderField: "Origin") != "https://" + (url.host ?? "") {
             code = 403
+        } else if host.hasPrefix("auth-disabled-") {
+            code = 501
         } else {
             switch url.path {
             case "/v1/connectors/accounts":
@@ -67,21 +91,20 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
                  {"kind":"gmail","email":"b@example.test","mode":"read","id":"b"},
                  {"kind":"calendar","email":"a@example.test","mode":"read","id":"c"}]
                 """
+            case "/v1/connectors/connect":
+                let input = fields()
+                guard request.httpMethod == "POST", request.timeoutInterval <= 15, input?["kind"] == "gmail",
+                      let mode = input?["mode"], ["read", "manage"].contains(mode) else { code = 400; break }
+                let flow = String(repeating: mode == "read" ? "r" : "m", count: 43)
+                let redirect = "https%3A%2F%2F\(host)%2Fauth%2Fgoogle%2Fconnectors%2Fcallback"
+                json = #"{"flow":"\#(flow)","url":"https://accounts.google.com/o/oauth2/auth?state=\#(flow)&redirect_uri=\#(redirect)"}"#
             case "/v1/connectors/get":
                 json = """
                 {"id":"abc","from":"Unit","subject":"Hello","preview":"demo","body":"Demo body","reply_to":"a@example.test",
                 "received":1000,"starred":false,"unread":true,"inbox":true}
                 """
             case "/v1/connectors/alerts":
-                var data = request.httpBody ?? Data()
-                if let stream = request.httpBodyStream {
-                    stream.open()
-                    defer { stream.close() }
-                    var buffer = [UInt8](repeating: 0, count: 1024)
-                    let count = stream.read(&buffer, maxLength: 1024)
-                    if count > 0 { data = Data(buffer.prefix(count)) }
-                }
-                let input = try? JSONDecoder().decode([String: String].self, from: data)
+                let input = fields()
                 if input?["account"] != String(repeating: "a", count: 32) { code = 403 }
                 else if input?["cursor"] == nil { json = #"{"cursor":"100","ids":[],"reset":false}"# }
                 else { json = #"{"cursor":"102","ids":["abc","abc","def"],"reset":false}"# }
@@ -89,7 +112,13 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
                 json = """
                 {"items":[{"id":"evt","title":"日程","start":"2026-08-10","end":"2026-08-11","location":"","all_day":true}],"next":""}
                 """
-            case "/v1/connectors/finish": code = 428
+            case "/v1/connectors/finish":
+                let input = fields()
+                guard input?["ticket"] == String(repeating: "k", count: 43), let flow = input?["flow"] else {
+                    code = 428; break
+                }
+                let mode = flow == String(repeating: "r", count: 43) ? "read" : "manage"
+                json = #"{"kind":"gmail","email":"new@example.test","mode":"\#(mode)","id":"new"}"#
             default: code = 404
             }
         }
@@ -98,6 +127,58 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didLoad: Data(json.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
+}
+
+@Test @MainActor func gmailAuthorizationQueuesTapsAndHandlesDisabledService() async throws {
+    for disabled in [true, false] {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [GoogleFixture.self]
+        let host = (disabled ? "auth-disabled-" : "auth-") + UUID().uuidString.lowercased() + ".example.org"
+        let api = Webchat(endpoint: try #require(Endpoint(host: host)), configuration: cfg)
+        defer { try? Keychain(endpoint: api.endpoint).clear() }
+        let account = Account(api: api)
+        await account.verify(cookie: String(repeating: "t", count: 43))
+        try #require(account.session != nil)
+        let google = GoogleConnections()
+        let read = Task { await google.refresh(account) }
+        await Task.yield()
+        for manage in [false, true] {
+            var opened = false
+            do {
+                try await google.authorize(.gmail, manage: manage, account: account) { url in
+                    opened = true
+                    let flow = String(repeating: manage ? "m" : "r", count: 43)
+                    #expect(url.host == "accounts.google.com")
+                    #expect(url.query?.contains("state=" + flow) == true)
+                    let ticket = String(repeating: "k", count: 43)
+                    return try #require(URL(string: "personalagent-connectors://oauth/complete?ticket=" + ticket))
+                }
+                #expect(!disabled)
+                let added = google.accounts.filter { $0.id == "new" }
+                #expect(added.count == 1)
+                #expect(added.first?.canManage == manage)
+            } catch {
+                #expect(disabled)
+                #expect(error as? AgentError == .http(501))
+                #expect(GoogleConnections.authorizationError(error).contains("尚未启用"))
+            }
+            #expect(opened == !disabled)
+        }
+        await read.value
+        #expect(!google.loading)
+        #expect(account.session != nil)
+        if !disabled {
+            await #expect(throws: CancellationError.self) {
+                try await google.authorize(.gmail, manage: false, account: account) { _ in
+                    account.expire()
+                    return try #require(URL(string: "personalagent-connectors://oauth/complete?ticket=" + String(repeating: "k", count: 43)))
+                }
+            }
+            #expect(google.accounts.first(where: { $0.id == "new" })?.canManage == true)
+        }
+    }
+    #expect(GoogleConnections.authorizationError(URLError(.timedOut)).contains("超时"))
+    #expect(GoogleConnections.authorizationError(AgentError.invalidResponse).contains("无法验证"))
 }
 
 @Test func connectorAPISeparatesAccountsAndMapsPayloads() async throws {

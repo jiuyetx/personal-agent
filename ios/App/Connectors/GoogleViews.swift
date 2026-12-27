@@ -5,8 +5,9 @@ struct GoogleConnectorView: View {
     let google: GoogleConnections
     let device: DeviceConnections
     @Environment(Account.self) private var account
-    @State private var busy = false
-    @State private var errorMessage: String?
+    private enum Action { case read, manage, disconnect }
+    @State private var action: Action?
+    @State private var failure: (title: String, message: String)?
     @State private var remove: GoogleLink?
     @State private var authTask: Task<Void, Never>?
 
@@ -53,22 +54,21 @@ struct GoogleConnectorView: View {
                         }
                     }
                     Section {
-                        Button { authorize(manage: false) } label: {
-                            Label("连接只读账号", systemImage: "eye")
-                        }
-                        Button { authorize(manage: true) } label: {
-                            Label("连接可管理账号", systemImage: "person.crop.circle.badge.plus")
-                        }
+                        connectButton(manage: false)
+                        connectButton(manage: true)
                     } header: { Text(links.isEmpty ? "选择权限" : "添加账号或重新授权") } footer: {
                         Text(kind == .gmail
                              ? "只读允许搜索和阅读。管理权限可修改邮件和发信。应用提供标星、已读状态和归档操作，每封邮件发送前都需预览确认。"
                              : "只读允许查看你拥有的日历中的活动。管理权限还允许修改活动，当前应用只提供主日历的查看和新建。")
-                    }.disabled(busy || google.loading)
-                    if busy || google.loading { ProgressView() }
-                    if let message = errorMessage ?? google.problem {
+                    }.disabled(action != nil)
+                    if action == .disconnect {
+                        ProgressView("正在断开账号…")
+                    } else if action == nil && google.loading {
+                        ProgressView("正在加载账号…")
+                    } else if action == nil, let message = google.problem {
                         Section {
                             Text(message).font(.footnote)
-                            Button("重新加载") { Task { errorMessage = nil; await google.refresh(account) } }
+                            Button("重新加载") { Task { await google.refresh(account) } }
                         }
                     }
                     if !links.isEmpty {
@@ -85,7 +85,7 @@ struct GoogleConnectorView: View {
                     }
                 }
                 .id(tag)
-                .refreshable { await google.refresh(account) }
+                .refreshable { if action == nil { await google.refresh(account) } }
                 .navigationTitle(kind.title)
                 .navigationBarTitleDisplayMode(.inline)
             } else {
@@ -94,29 +94,55 @@ struct GoogleConnectorView: View {
         }
         .task(id: account.session?.tag) { await google.refresh(account) }
         .onDisappear { authTask?.cancel() }
+        .alert(failure?.title ?? "", isPresented: Binding(
+            get: { failure != nil }, set: { if !$0 { failure = nil } }
+        )) { Button("好", role: .cancel) {} } message: {
+            Text(failure?.message ?? "")
+        }
         .confirmationDialog("断开 \(remove?.email ?? "") 的\(kind.title)？",
             isPresented: Binding(get: { remove != nil }, set: { if !$0 { remove = nil } }),
             titleVisibility: .visible, presenting: remove) { link in
             Button("断开连接", role: .destructive) {
-                perform { try await google.disconnect(link, account: account) }
+                perform(.disconnect) { try await google.disconnect(link, account: account) }
             }
         }
     }
 
-    private func authorize(manage: Bool) {
-        perform { try await google.authorize(kind, manage: manage, account: account) }
+    private func connectButton(manage: Bool) -> some View {
+        let mode: Action = manage ? .manage : .read
+        return Button {
+            perform(mode) { try await google.authorize(kind, manage: manage, account: account) }
+        } label: {
+            if action == mode {
+                HStack {
+                    ProgressView()
+                    Text(google.loading ? "正在等待账号加载…" : "正在连接 \(kind.title)…")
+                }
+            } else {
+                Label(manage ? "连接可管理账号" : "连接只读账号",
+                      systemImage: manage ? "person.crop.circle.badge.plus" : "eye")
+            }
+        }
+        .accessibilityIdentifier(manage ? "googleConnectManage" : "googleConnectRead")
     }
 
-    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }
-        busy = true
-        errorMessage = nil
+    private func perform(_ next: Action, _ operation: @escaping @MainActor () async throws -> Void) {
+        guard action == nil, let tag = account.session?.tag else { return }
+        action = next
+        failure = nil
         authTask = Task {
-            defer { busy = false; authTask = nil }
+            defer { action = nil; authTask = nil }
             do { try await operation() }
             catch is CancellationError {}
-            catch AgentError.http(401) { account.expire() }
-            catch { errorMessage = GoogleConnections.explain(error, checkingService: true) }
+            catch {
+                guard !Task.isCancelled, tag == account.session?.tag else { return }
+                if error as? AgentError == .http(401) { account.expire(); return }
+                if next == .disconnect {
+                    failure = ("无法断开 \(kind.title)", GoogleConnections.explain(error))
+                } else {
+                    failure = ("无法连接 \(kind.title)", GoogleConnections.authorizationError(error))
+                }
+            }
         }
     }
 }

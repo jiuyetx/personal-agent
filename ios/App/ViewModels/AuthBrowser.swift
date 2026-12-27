@@ -11,16 +11,24 @@ final class AuthBrowser: NSObject, ASWebAuthenticationPresentationContextProvidi
     init(window: UIWindow) { self.window = window }
 
     static func login(_ url: URL) async throws -> URL {
+        try await present(url, scheme: "personalagent-login")
+    }
+
+    static func connectGoogle(_ url: URL) async throws -> URL {
+        try await present(url, scheme: GoogleAuthLink.scheme)
+    }
+
+    private static func present(_ url: URL, scheme: String) async throws -> URL {
         guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive })?.keyWindow else {
             throw AgentError.unavailable("请返回应用后重试。")
         }
-        return try await AuthBrowser(window: window).open(url, scheme: "personalagent-login")
+        return try await AuthBrowser(window: window).open(url, scheme: scheme)
     }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { window }
 
-    func open(_ url: URL, scheme: String) async throws -> URL {
+    private func open(_ url: URL, scheme: String) async throws -> URL {
         try Task.checkCancellation()
         guard session == nil else { throw AgentError.unavailable("请先完成当前授权。") }
         // The system's presentation context provider and completion references are weak.

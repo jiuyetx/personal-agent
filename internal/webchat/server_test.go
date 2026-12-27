@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,11 +12,41 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 const testOrigin = "https://chat.example.test"
+
+type fakeSessions struct {
+	mu     sync.Mutex
+	owners map[string]int64
+}
+
+func (f *fakeSessions) replaceSession(_ context.Context, previous, digest string, owner int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.owners, previous)
+	f.owners[digest] = owner
+	return nil
+}
+
+func (f *fakeSessions) sessionOwner(_ context.Context, digest string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if owner := f.owners[digest]; owner != 0 {
+		return owner, nil
+	}
+	return 0, errUnauthenticated
+}
+
+func (f *fakeSessions) revokeSession(_ context.Context, digest string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.owners, digest)
+	return nil
+}
 
 func testServer(t *testing.T, db storage, endpoint string) *server {
 	t.Helper()
@@ -25,14 +54,17 @@ func testServer(t *testing.T, db storage, endpoint string) *server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &server{auth: &auth{origin: testOrigin, clientID: "test-client", secret: "secret", sessions: make(map[[32]byte]session)}, store: db,
+	authn, err := newAuth(Config{Origin: testOrigin, ClientID: "test-client", ClientSecret: "secret", Key: make([]byte, 32)},
+		&fakeSessions{owners: make(map[string]int64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &server{auth: authn, store: db,
 		model: ollama{client(3 * time.Second), "synthetic", endpoint}, journal: j, active: map[int64]bool{}}
 }
 
 func signIn(s *server, owner int64) string {
-	token := opaque()
-	s.auth.sessions[sha256.Sum256([]byte(token))] = session{owner, time.Now().Add(time.Hour)}
-	return token
+	return s.auth.issue(httptest.NewRecorder(), httptest.NewRequest("GET", testOrigin+callback, nil), owner)
 }
 
 func request(h http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
@@ -107,7 +139,8 @@ func TestGitHubIdentity(t *testing.T) {
 			token = c.Value
 		}
 	}
-	if token == "" || s.auth.sessions[sha256.Sum256([]byte(token))].owner != 987654 || strings.Contains(fmt.Sprint(w.Header()), "private-github-token") {
+	owner, err := s.auth.sessions.sessionOwner(t.Context(), s.auth.digest(token))
+	if token == "" || err != nil || owner != 987654 || strings.Contains(fmt.Sprint(w.Header()), "private-github-token") {
 		t.Fatal("wrong identity or token exposure")
 	}
 	r := httptest.NewRequest("POST", testOrigin+"/v1/chat", nil)

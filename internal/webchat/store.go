@@ -89,10 +89,10 @@ func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
             AND NOT has_database_privilege(current_database(), 'CREATE')
             AND NOT has_schema_privilege('webchat','CREATE')
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = r.oid)
-            AND (SELECT count(*)=7 FROM pg_class
+            AND (SELECT count(*)=8 FROM pg_class
                  WHERE oid IN ('webchat.conversations'::regclass, 'webchat.turns'::regclass,
                     'webchat.grants'::regclass, 'webchat.tasks'::regclass, 'webchat.memories'::regclass, 'webchat.google_connections'::regclass,
-                    'webchat.social_identities'::regclass)
+                    'webchat.social_identities'::regclass, 'webchat.sessions'::regclass)
                  AND relrowsecurity AND relforcerowsecurity AND relowner <> r.oid)
         FROM pg_roles r WHERE rolname=current_user`).Scan(&isolated)
 	if err != nil || !isolated {

@@ -1,17 +1,20 @@
 package webchat
 
 import (
+	"context"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -22,16 +25,20 @@ const (
 	callback      = "/auth/github/callback"
 )
 
-type session struct {
-	owner   int64
-	expires time.Time
-}
-
 type auth struct {
 	origin, clientID, secret string
 	client                   *http.Client
-	mu                       sync.Mutex
-	sessions                 map[[32]byte]session
+	sessionKey               []byte
+	sessions                 sessionStore
+}
+
+func newAuth(c Config, sessions sessionStore) (*auth, error) {
+	key, err := hkdf.Key(sha256.New, c.Key, nil, "webchat/session/v1/"+c.Origin, sha256.Size)
+	if err != nil {
+		return nil, err
+	}
+	return &auth{origin: c.Origin, clientID: c.ClientID, secret: c.ClientSecret,
+		client: client(10 * time.Second), sessionKey: key, sessions: sessions}, nil
 }
 
 func opaque() string {
@@ -131,45 +138,38 @@ func (a *auth) finish(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, a.origin+next, http.StatusSeeOther)
 }
 
-// All providers use the same session lifecycle. Only the hash is retained.
-func (a *auth) issue(w http.ResponseWriter, r *http.Request, owner int64) string {
-	a.revoke(r)
-	token := opaque()
-	now := time.Now()
-	a.mu.Lock()
-	for k, s := range a.sessions {
-		if !now.Before(s.expires) {
-			delete(a.sessions, k)
-		}
-	}
-	if len(a.sessions) >= 10000 {
-		a.mu.Unlock()
+func (a *auth) digest(token string) string {
+	mac := hmac.New(sha256.New, a.sessionKey)
+	mac.Write([]byte(token))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (a *auth) requestDigest(r *http.Request) string {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || !loginToken(c.Value) {
 		return ""
 	}
-	a.sessions[sha256.Sum256([]byte(token))] = session{owner, now.Add(lifetime)}
-	a.mu.Unlock()
+	return a.digest(c.Value)
+}
+
+// Rotate the old session and commit the new one before sending its cookie.
+func (a *auth) issue(w http.ResponseWriter, r *http.Request, owner int64) string {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	token := opaque()
+	if err := a.sessions.replaceSession(ctx, a.requestDigest(r), a.digest(token), owner); err != nil {
+		return ""
+	}
 	cookie(w, sessionCookie, token, lifetime)
 	return token
 }
 
-func (a *auth) revoke(r *http.Request) {
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		a.mu.Lock()
-		delete(a.sessions, sha256.Sum256([]byte(c.Value)))
-		a.mu.Unlock()
+func (a *auth) owner(r *http.Request) (int64, error) {
+	digest := a.requestDigest(r)
+	if digest == "" {
+		return 0, errUnauthenticated
 	}
-}
-
-func (a *auth) owner(r *http.Request) int64 {
-	c, err := r.Cookie(sessionCookie)
-	if err != nil {
-		return 0
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	s := a.sessions[sha256.Sum256([]byte(c.Value))]
-	if !time.Now().Before(s.expires) {
-		return 0
-	}
-	return s.owner
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	return a.sessions.sessionOwner(ctx, digest)
 }

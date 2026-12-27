@@ -31,6 +31,6 @@ iOS 测试和构建仅在本地按需运行。在 Mac 上进入 `ios/`，执行 
 
 ## 验收与恢复
 
-每次上传前校验 main 当前 SHA，Oracle 只接收带 SHA-256 校验的 Linux ARM64 程序。Webchat 重启可能要求用户重新登录。Agent 更新的是 `personal-agent.service`，不重启单独运行的 Telegram 服务。Cloudflare 使用已通过测试的 `web/dist` 和同一提交的 Worker，发布后比较页面、静态文件和受保护接口的匿名响应。
+每次上传前校验 main 当前 SHA，Oracle 只接收带 SHA-256 校验的 Linux ARM64 程序。首次应用迁移 006 后，旧的内存会话需要重新登录一次。后续发布沿用原库、数据密钥和域名时，[未过期的会话](ios-login.md#会话恢复与发布验收)可跨重启使用。Agent 更新的是 `personal-agent.service`，不重启单独运行的 Telegram 服务。Cloudflare 使用已通过测试的 `web/dist` 和同一提交的 Worker，发布后比较页面、静态文件和受保护接口的匿名响应。
 
 两个云服务无法进行跨平台事务回滚。任一步失败会停止后续步骤，已成功的目标可能保留新版本。接收器可回退当前失败的二进制，数据库迁移不会自动回退。检查失败步骤和当前 main 版本，修复后重跑或手动发布相应目标。

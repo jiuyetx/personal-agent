@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ var (
 	gmailSearchSchema    = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Connection ID from google_accounts; optional when only one account of that kind exists"},"query":{"type":"string","description":"Gmail search query such as \"is:unread\" or \"from:boss@example.com\"; empty lists recent mail"}},"additionalProperties":false}`)
 	gmailReadSchema      = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Connection ID from google_accounts; optional when only one Gmail account exists"},"id":{"type":"string","description":"Message ID from gmail_search"}},"required":["id"],"additionalProperties":false}`)
 	calendarSchema       = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Connection ID from google_accounts; optional when only one calendar account exists"},"start":{"type":"string","description":"RFC 3339 range start; defaults to now"},"end":{"type":"string","description":"RFC 3339 range end; defaults to seven days later"}},"additionalProperties":false}`)
+	gmailDigestSchema    = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Connection ID from google_accounts; optional when only one Gmail account exists"},"hours":{"type":"integer","description":"Look-back window in hours, 1-168; defaults to 24"},"query":{"type":"string","description":"Optional extra Gmail search terms ANDed with the window, e.g. \"is:unread\" or \"from:boss@example.com\""}},"additionalProperties":false}`)
 )
 
 type googleAccountArgs struct {
@@ -42,6 +45,12 @@ type calendarArgs struct {
 	Account string `json:"account"`
 	Start   string `json:"start"`
 	End     string `json:"end"`
+}
+
+type gmailDigestArgs struct {
+	Account string `json:"account"`
+	Hours   int    `json:"hours"`
+	Query   string `json:"query"`
 }
 
 // googleConn resolves which saved connection a tool call targets. An explicit
@@ -204,6 +213,114 @@ func formatAgenda(page agendaPage) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+// digestCategoryOrder keeps actionable categories first and bulk categories
+// last when formatMailDigest lays out the grouped result.
+var digestCategoryOrder = []string{"求职", "工作", "财务", "出行", "安全", "个人", "资讯", "社交", "论坛", "推广", "其他"}
+
+const (
+	digestMaxHours   = 168
+	digestBodyFetch  = 4  // full bodies are fetched only for the top-priority mails
+	digestBodyRunes  = 1200
+	digestPreviewRun = 160
+)
+
+// gmailDigest collects mail received inside the look-back window, groups it
+// by the shared mailtext triage labels and attaches short body excerpts for
+// the highest-priority items. The chat model turns this data into the user
+// facing summary; nothing here calls a model itself.
+func (s *server) gmailDigest(ctx context.Context, owner int64, args gmailDigestArgs) (string, error) {
+	hours := args.Hours
+	if hours == 0 {
+		hours = 24
+	}
+	if hours < 1 || hours > digestMaxHours {
+		return "", errors.New("hours must be between 1 and 168")
+	}
+	if q := strings.TrimSpace(args.Query); q != "" {
+		if !validConnectorLine(q, 512) {
+			return "", errInvalid
+		}
+	}
+	query := fmt.Sprintf("in:inbox after:%d", time.Now().Add(-time.Duration(hours)*time.Hour).Unix())
+	if q := strings.TrimSpace(args.Query); q != "" {
+		query += " " + q
+	}
+	out, err := s.googleRead(ctx, owner, "gmail", args.Account, "list", connectorRequest{Query: query})
+	if err != nil {
+		return "", err
+	}
+	page := out.(mailPage)
+	if len(page.Items) == 0 {
+		return fmt.Sprintf("No mail in the inbox during the last %d hours.", hours), nil
+	}
+	// Fetch bodies for the first few high-priority mails so the summary can
+	// quote substance, not just snippets.
+	bodies := map[string]string{}
+	for _, m := range page.Items {
+		if len(bodies) >= digestBodyFetch {
+			break
+		}
+		if m.Priority != "高" {
+			continue
+		}
+		row, e := s.googleRead(ctx, owner, "gmail", args.Account, "get", connectorRequest{ID: m.ID})
+		if e != nil {
+			continue
+		}
+		bodies[m.ID] = clipRunes(strings.TrimSpace(row.(mailRow).Body), digestBodyRunes)
+	}
+	return formatMailDigest(page, bodies, hours), nil
+}
+
+func formatMailDigest(page mailPage, bodies map[string]string, hours int) string {
+	groups := map[string][]mailRow{}
+	for _, m := range page.Items {
+		cat := m.Category
+		if cat == "" {
+			cat = "其他"
+		}
+		groups[cat] = append(groups[cat], m)
+	}
+	order := []string{}
+	for _, cat := range digestCategoryOrder {
+		if len(groups[cat]) > 0 {
+			order = append(order, cat)
+		}
+	}
+	var extra []string
+	for cat := range groups {
+		if !slices.Contains(order, cat) {
+			extra = append(extra, cat)
+		}
+	}
+	sort.Strings(extra)
+	order = append(order, extra...)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Gmail digest, last %d hours: %d messages grouped by category.\n", hours, len(page.Items))
+	for _, cat := range order {
+		items := groups[cat]
+		fmt.Fprintf(&b, "\n## %s (%d)\n", cat, len(items))
+		for _, m := range items {
+			flags := []string{m.Priority}
+			if m.Unread {
+				flags = append(flags, "unread")
+			}
+			if m.Starred {
+				flags = append(flags, "starred")
+			}
+			fmt.Fprintf(&b, "- id=%s [%s] %s | %s | %s\n  %s\n", m.ID, strings.Join(flags, ","), mailWhen(m.Received), m.From, m.Subject, clipRunes(m.Preview, digestPreviewRun))
+			if body := bodies[m.ID]; body != "" {
+				fmt.Fprintf(&b, "  excerpt: %s\n", clipRunes(strings.Join(strings.Fields(body), " "), digestBodyRunes))
+			}
+		}
+	}
+	if page.Next != "" {
+		b.WriteString("\n(more mail exists beyond the first page; narrow hours or add a query)\n")
+	}
+	b.WriteString("Summarize by category, lead with 高 priority items and anything needing a reply or decision; call gmail_read for full bodies when the excerpt is not enough.\n")
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
 // googleTools returns the read-only Google connector tools. They are offered
 // whenever the Google plugin is configured, regardless of chat client.
 func (s *server) googleTools(owner int64, triage bool) []chat.Tool {
@@ -264,6 +381,19 @@ func (s *server) googleTools(owner int64, triage bool) []chat.Tool {
 					return "", err
 				}
 				return formatMailRow(out.(mailRow), triage), nil
+			},
+		},
+		{
+			Name:        "gmail_digest",
+			Description: "Build a categorized digest of recent Gmail mail for summarization: groups inbox messages received in the last N hours (default 24) by category (求职/工作/财务/出行/安全/个人/资讯/社交/论坛/推广/其他) with priority 高/中/低, snippets, and short body excerpts for the highest-priority items. Use this for periodic mail summaries instead of calling gmail_search repeatedly.",
+			Parameters:  gmailDigestSchema,
+			ReadOnly:    true,
+			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
+				var args gmailDigestArgs
+				if decodeStrict(raw, &args) != nil {
+					return "", errInvalid
+				}
+				return s.gmailDigest(ctx, owner, args)
 			},
 		},
 		{

@@ -102,7 +102,11 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	if c.GoogleClientID != "" {
 		s.googleApps = newGooglePlugin(c, db)
 	}
-	return s.routes(), db.db.Close, nil
+	stopScheduler := s.startScheduler()
+	return s.routes(), func() {
+		stopScheduler()
+		db.db.Close()
+	}, nil
 }
 
 func privateHeaders(w http.ResponseWriter) {

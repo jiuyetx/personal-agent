@@ -486,6 +486,11 @@ func (b *bot) serveTG(ctx context.Context) error {
 			if err := b.finishWorkflow(ctx, reply, time.Now()); err != nil {
 				return err
 			}
+		case r := <-b.cronDone:
+			b.cronFinish(r)
+			if e := b.save(); e != nil {
+				return e
+			}
 		case result := <-auditResults:
 			auditing = false
 			now := time.Now()
@@ -570,8 +575,9 @@ func (b *bot) serveTG(ctx context.Context) error {
 		b.googleNext(ctx, now)
 		qualityChecked := b.sweepDataOps(ctx, now)
 		changed := b.due(now)
+		cronChanged := b.cronDue(ctx, now)
 		expiredTools := b.Actions.Expire(now)
-		if b.digestDue(now) || changed || qualityChecked || expiredTools {
+		if b.digestDue(now) || changed || cronChanged || qualityChecked || expiredTools {
 			if e := b.save(); e != nil {
 				return e
 			}

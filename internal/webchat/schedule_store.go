@@ -1,0 +1,236 @@
+package webchat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// schedRow mirrors one webchat.scheduled record. Payload stays sealed until
+// scheduledGet opens it for the owning scope.
+type schedRow struct {
+	ID        string    `json:"id"`
+	Kind      string    `json:"kind"`
+	Spec      string    `json:"spec"`
+	Conv      string    `json:"conversation_id"`
+	NextRunAt time.Time `json:"next_run_at"`
+	LastRunAt time.Time `json:"last_run_at,omitempty"`
+	Runs      int       `json:"runs"`
+	Status    string    `json:"status"`
+	Created   time.Time `json:"created_at"`
+}
+
+type schedClaim struct {
+	Owner int64
+	ID    string
+}
+
+const schedFields = "id,kind,spec,conversation_id,next_run_at,last_run_at,runs,status,created_at"
+
+func scanSched(row pgx.Row, x *schedRow, extra ...any) error {
+	fields := []any{&x.ID, &x.Kind, &x.Spec, &x.Conv, &x.NextRunAt, &x.LastRunAt, &x.Runs, &x.Status, &x.Created}
+	return row.Scan(append(fields, extra...)...)
+}
+
+// claimScheduled leases a bounded batch of due tasks across owners through
+// the security-definer function. It returns identifiers only.
+func (s *store) claimScheduled(ctx context.Context, limit int) ([]schedClaim, error) {
+	rows, err := s.db.Query(ctx, "SELECT owner_id,id FROM webchat.claim_scheduled($1)", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []schedClaim
+	for rows.Next() {
+		var c schedClaim
+		if err := rows.Scan(&c.Owner, &c.ID); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func schedBinding(owner int64, id string) []byte {
+	return []byte(fmt.Sprintf("webchat/schedule/v1/%d/%s", owner, id))
+}
+
+type schedPayload struct {
+	Text string `json:"text"`
+}
+
+// scheduledGet reads one task inside the owner's scope and opens its payload.
+func (s *store) scheduledGet(ctx context.Context, owner int64, id string) (schedRow, []byte, error) {
+	var x schedRow
+	var sealed []byte
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		return scanSched(tx.QueryRow(ctx, "SELECT "+schedFields+",payload FROM webchat.scheduled WHERE owner_id=$1 AND id=$2", owner, id), &x, &sealed)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return x, nil, errMissing
+	}
+	if err != nil {
+		return x, nil, err
+	}
+	plain, err := s.aead.Open(nil, nil, sealed, schedBinding(owner, id))
+	if err != nil {
+		return x, nil, err
+	}
+	return x, plain, nil
+}
+
+// scheduledList returns the owner's tasks, newest first.
+func (s *store) scheduledList(ctx context.Context, owner int64) ([]schedRow, error) {
+	out := []schedRow{}
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, "SELECT "+schedFields+" FROM webchat.scheduled WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100", owner)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var x schedRow
+			if err := scanSched(rows, &x); err != nil {
+				return err
+			}
+			out = append(out, x)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// scheduledCreate inserts one active task under a caller-chosen id so the
+// payload can be sealed against the same binding first. The owner cap
+// matches the interactive surfaces.
+func (s *store) scheduledCreate(ctx context.Context, owner int64, id, kind, spec, conv string, payload []byte, next time.Time) (schedRow, error) {
+	var x schedRow
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		var active int
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM webchat.scheduled WHERE owner_id=$1 AND status='active'", owner).Scan(&active); err != nil {
+			return err
+		}
+		if active >= 50 {
+			return errors.New("scheduled task limit reached")
+		}
+		return scanSched(tx.QueryRow(ctx, `INSERT INTO webchat.scheduled(owner_id,id,kind,spec,conversation_id,next_run_at,status,payload)
+			VALUES($1,$2,$3,$4,$5,$6,'active',$7) RETURNING `+schedFields,
+			owner, id, kind, spec, conv, next.UTC(), payload), &x)
+	})
+	return x, err
+}
+
+// scheduledSeal seals a schedPayload for one owner/task pair.
+func (s *store) scheduledSeal(owner int64, id string, p schedPayload) ([]byte, error) {
+	plain, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	return s.aead.Seal(nil, nil, plain, schedBinding(owner, id)), nil
+}
+
+// scheduledUpdate applies pause/resume/cancel with status guards. Resuming
+// recomputes nothing: the stored next_run_at may already be past, so the next
+// scheduler tick fires it immediately, matching the interactive surfaces.
+func (s *store) scheduledUpdate(ctx context.Context, owner int64, id, action string) (schedRow, error) {
+	var x schedRow
+	var target string
+	switch action {
+	case "pause":
+		target = "paused"
+	case "resume":
+		target = "active"
+	case "cancel":
+		target = "cancelled"
+	default:
+		return x, errInvalid
+	}
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE webchat.scheduled SET status=$3
+			WHERE owner_id=$1 AND id=$2 AND status IN ('active','paused')`, owner, id, target)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errMissing
+		}
+		return scanSched(tx.QueryRow(ctx, `SELECT `+schedFields+` FROM webchat.scheduled WHERE owner_id=$1 AND id=$2`, owner, id), &x)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return x, errMissing
+	}
+	return x, err
+}
+
+// scheduledAdvance moves a claimed task to its next slot (or a terminal
+// status) inside the owner's scope. It only applies while the task is still
+// active, so a user cancel during execution is never resurrected.
+func (s *store) scheduledAdvance(ctx context.Context, owner int64, id string, fireAt time.Time, next time.Time, terminal string) error {
+	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		var status string
+		if terminal != "" {
+			status = terminal
+		} else {
+			status = "active"
+		}
+		tag, err := tx.Exec(ctx, `UPDATE webchat.scheduled
+			SET status=$3, next_run_at=$4, last_run_at=$5, runs=runs+1, claimed_until=NULL
+			WHERE owner_id=$1 AND id=$2 AND status='active'`,
+			owner, id, status, next.UTC(), fireAt.UTC())
+		if err == nil && tag.RowsAffected() == 0 {
+			// The task was cancelled or finished while the worker ran; just
+			// release the claim.
+			_, err = tx.Exec(ctx, `UPDATE webchat.scheduled SET claimed_until=NULL WHERE owner_id=$1 AND id=$2`, owner, id)
+		}
+		return err
+	})
+}
+
+// scheduledDeliver atomically appends the reminder turn and advances the
+// task, so a delivered result and its schedule bookkeeping commit together.
+func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv string, t turn, fireAt, next time.Time, terminal string) error {
+	plain, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	data := s.aead.Seal(nil, nil, plain, binding(owner, conv, t.Revision))
+	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT status='active' FROM webchat.scheduled WHERE owner_id=$1 AND id=$2 FOR UPDATE`, owner, id).Scan(&active); err != nil {
+			return err
+		}
+		if !active {
+			_, err := tx.Exec(ctx, `UPDATE webchat.scheduled SET claimed_until=NULL WHERE owner_id=$1 AND id=$2`, owner, id)
+			return err
+		}
+		status := "active"
+		if terminal != "" {
+			status = terminal
+		}
+		if t.Revision == 1 {
+			if _, err := tx.Exec(ctx, `INSERT INTO webchat.conversations(owner_id,id,revision) VALUES($1,$2,1)`, owner, conv); err != nil {
+				return err
+			}
+		} else {
+			tag, err := tx.Exec(ctx, `UPDATE webchat.conversations SET revision=$3, updated_at=now()
+				WHERE owner_id=$1 AND id=$2 AND revision=$3::bigint-1`, owner, conv, t.Revision)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return errConflict
+			}
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO webchat.turns(owner_id,conversation_id,revision,payload) VALUES ($1,$2,$3,$4)`, owner, conv, t.Revision, data); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE webchat.scheduled
+			SET status=$3, next_run_at=$4, last_run_at=$5, runs=runs+1, claimed_until=NULL
+			WHERE owner_id=$1 AND id=$2`, owner, id, status, next.UTC(), fireAt.UTC())
+		return err
+	})
+}

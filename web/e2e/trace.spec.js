@@ -11,7 +11,7 @@ const call = {
 const rows = [
   { ...sample, model_calls: [call, { ...call, tier: 'primary', ok: true, fallback: true, failure: undefined,
     offset_us: 20000, duration_us: 1400000, ttft_us: 120000, estimated: false, cost_cny: 0.0012, output_tokens: 48 }] },
-  { ...sample, trace_id: 'b'.repeat(32), status: 429, model_calls: [{ ...call, failure: 'budget', input_tokens: 0 }] },
+  { ...sample, trace_id: 'b'.repeat(32), status: 429, spans: [], model_calls: [{ ...call, failure: 'budget', input_tokens: 0 }] },
   { ...sample, trace_id: 'c'.repeat(32) },
   { ...sample, trace_id: 'd'.repeat(32), status: 0 },
 ]
@@ -60,14 +60,22 @@ test('architecture follows the selected request, reports partial usage and prese
   await expect(usage).toContainText('输出 48')
   await expect(usage).toContainText('含 1 次估算')
   await expect(node('context')).toContainText('13.83 ms')
-  await expect(node('web')).toHaveAttribute('data-state','hit')
-  for (const key of ['notes','memory','cli','wechat','planner','executor','email','calendar','github','files','events']) {
+  const path = label => map.getByRole('region',{name:label}).locator('[data-node]').evaluateAll(nodes => nodes.map(n => n.dataset.node))
+  expect(await path('客户端接入')).toEqual(['ios','web','edge','api'])
+  expect(await path('模型调用')).toEqual(['router','tunnel','relay','ollama'])
+  expect(await path('后台与交付')).toEqual(['schedule','digest','workflow','feed'])
+  await expect(node('api')).toHaveAttribute('data-state','hit')
+  await expect(node('router')).toHaveAttribute('data-state','hit')
+  for (const key of ['web','ios','edge','memory','tools','executor','device','email','calendar','actions','database',
+    'knowledge','schedule','digest','workflow','feed','tunnel','relay','ollama']) {
     await expect(node(key)).toHaveAttribute('data-state','idle')
   }
+  await node('email').click()
+  await expect(page.getByLabel('节点详情', {exact:true})).toContainText('管理权限和用户确认')
   await node('router').click()
   await expect(page.getByLabel('节点详情', {exact:true})).toContainText('主模型 · 回退')
   await expect(page.getByLabel('节点详情', {exact:true})).toContainText('78 Token')
-  for (const width of [1440, 1024, 820, 768, 390, 360, 320]) {
+  for (const width of [1440, 1124, 1024, 915, 820, 768, 530, 390, 360, 320]) {
     await page.setViewportSize({width, height:900})
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
     expect(await map.locator('button').evaluateAll(nodes => nodes.filter(n => n.scrollWidth>n.clientWidth+1).map(n=>n.dataset.node))).toEqual([])
@@ -76,14 +84,61 @@ test('architecture follows the selected request, reports partial usage and prese
   await expect(page.getByText('ollama.chat',{exact:true})).toBeVisible()
   await page.getByRole('button',{name:'架构图'}).click()
   await page.getByTitle(denied.trace_id).click()
+  await expect(node('api')).toHaveAttribute('data-state','fail')
   await expect(node('identity')).toHaveAttribute('data-state','fail')
   await expect(node('router')).toHaveAttribute('data-state','idle')
   await expect(usage).toContainText('无用量记录')
   await page.getByTitle(rows[1].trace_id).click()
   await expect(usage).toContainText('0 Token')
+  await expect(node('router')).toHaveAttribute('data-state','fail')
+  await expect(node('router')).toContainText('预算拦截')
+  await expect(node('ollama')).toHaveAttribute('data-state','idle')
   await page.getByTitle(rows[3].trace_id).click()
   await expect(usage).toContainText('无用量记录')
   await expect(page.getByText(/暂时只有开始记录/)).toBeVisible()
+})
+
+test('nested tools, device errors and direct memory writes highlight only recorded stages', async ({page}) => {
+  const device = {...sample, spans:[
+    {stage:'memory', offset_us:100, duration_us:200, ok:true},
+    {stage:'device.roundtrip', offset_us:5000, duration_us:1500000, ok:false},
+    {stage:'tools.loop', offset_us:1100, duration_us:1550000, ok:true},
+    ...sample.spans,
+  ]}
+  const remember = {...sample, trace_id:'5'.repeat(32), spans:[
+    {stage:'memory.remember', offset_us:200, duration_us:1300, ok:true},
+    {stage:'commit', offset_us:1510, duration_us:2100, ok:true},
+  ]}
+  const failure = {...sample, trace_id:'6'.repeat(32), status:502,
+    spans:[{...sample.spans[0],ok:false}], model_calls:[call]}
+  await page.route('**/v1/session', r => r.fulfill({json:{session_id:'operator',operator:true}}))
+  await page.route('**/v1/traces', r => r.fulfill({json:[device,remember,failure]}))
+  await page.goto('/trace')
+  const map = page.getByLabel('Personal Agent 架构图')
+  const node = key => map.locator('[data-node="'+key+'"]')
+  const detail = page.getByLabel('节点详情', {exact:true})
+  await expect(node('memory')).toHaveAttribute('data-state','hit')
+  await expect(node('tools')).toHaveAttribute('data-state','hit')
+  await expect(node('router')).toContainText('1.600 s')
+  await expect(node('device')).toHaveAttribute('data-state','fail')
+  await expect(node('email')).toHaveAttribute('data-state','idle')
+  await node('device').click()
+  await expect(detail).toContainText('设备往返 · 失败')
+  await page.getByRole('button',{name:'执行时间线'}).click()
+  await expect(page.locator('.tr-stage b:first-child').first()).toHaveText('读取记忆')
+  await expect(page.locator('.tr-stage code')).toHaveText(['memory','ollama.chat','tools.loop','device.roundtrip'])
+  await page.getByRole('button',{name:'架构图'}).click()
+  await page.getByTitle(remember.trace_id).click()
+  await node('memory').click()
+  await expect(detail).toContainText('保存记忆 · 成功')
+  for (const key of ['router','tools','device','cost']) await expect(node(key)).toHaveAttribute('data-state','idle')
+  await page.getByTitle(failure.trace_id).click()
+  await expect(detail).toHaveCount(0)
+  await expect(node('router')).toHaveAttribute('data-state','fail')
+  for (const key of ['tunnel','relay','ollama']) await expect(node(key)).toHaveAttribute('data-state','idle')
+  await node('router').click()
+  await expect(detail).toContainText('模型推理 · 失败')
+  await expect(detail).toContainText('快速模型 · 模型未就绪')
 })
 
 test('task failure, policy, retries and compensation stay distinct from HTTP success and legacy traces', async ({page}) => {

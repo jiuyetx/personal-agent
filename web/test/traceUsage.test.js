@@ -1,6 +1,13 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { usageFor, usageLabel } from '../src/traceUsage.js'
+import { callStatus, usageFor, usageLabel } from '../src/traceUsage.js'
+
+test('model statuses use fixed labels and never echo an unrecognized failure', () => {
+  assert.equal(callStatus({ok:true}), '成功')
+  assert.equal(callStatus({ok:false, failure:'upstream'}), '上游异常')
+  assert.equal(callStatus({ok:false, failure:'private error'}), '调用失败')
+  assert.equal(callStatus({ok:false, failure:'constructor'}), '调用失败')
+})
 
 test('sums attempts once and distinguishes blocked requests from missing usage', () => {
   const blocked = { failure: 'budget', input_tokens: 900, output_tokens: 0 }

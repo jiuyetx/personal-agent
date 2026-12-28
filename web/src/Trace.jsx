@@ -10,7 +10,7 @@ import {
 } from './traceActivity'
 import './Trace.css'
 import TraceMap, { Usage } from './TraceMap'
-import { callTokens, count, elapsed, stages, usageFor, usageLabel } from './traceUsage'
+import { callStatus, callTokens, count, elapsed, stages, usageFor, usageLabel } from './traceUsage'
 
 const validID = /^[0-9a-f]{32}$/
 const formatTime = new Intl.DateTimeFormat('zh-CN', {
@@ -53,10 +53,6 @@ function TraceID({ id }) {
 }
 
 const reasons = { short: '简短首问', complex: '复杂问题', context: '多轮上下文' }
-const failures = {
-  budget: '预算拦截', busy: '服务繁忙', not_ready: '模型未就绪', upstream: '上游异常',
-  interrupted: '输出中断', timeout: '请求超时', cancelled: '请求取消',
-}
 const priced = call => Number.isFinite(call.cost_cny)
 const sum = (calls, get) => calls.reduce((total, call) => total + get(call), 0)
 
@@ -106,7 +102,7 @@ function ModelCalls({ calls }) {
       <div className="tr-pair">
         <b>{call.tier === 'fast' ? '快速模型' : '主模型'} · {reasons[call.reason] ?? '默认路由'}
           {call.fallback && ' · 回退'}</b>
-        <span className={call.ok ? 'tr-ok' : 'tr-failed'}>{call.ok ? '成功' : failures[call.failure] ?? '调用失败'}</span>
+        <span className={call.ok ? 'tr-ok' : 'tr-failed'}>{callStatus(call)}</span>
       </div>
       <div>+{elapsed(call.offset_us)} · 耗时 {elapsed(call.duration_us)}
         {call.ttft_us > 0 && ' · 首字 ' + elapsed(call.ttft_us)}</div>

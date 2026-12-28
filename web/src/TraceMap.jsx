@@ -1,46 +1,49 @@
 import React, { useState } from 'react'
 import {
-  Activity, AlarmClock, BookOpen, Bot, Brain, CalendarDays, CheckCircle2,
-  CircleAlert, ClipboardCheck, CodeXml, Coins, Database, Files, GitBranch,
-  Mail, MessagesSquare, MessageSquareText, Play, Route, ShieldCheck,
-  SlidersHorizontal, Terminal, Wrench, X,
+  Activity, AlarmClock, ArrowRight, BookOpen, Bot, Brain, Cable, CalendarDays,
+  CheckCircle2, CircleAlert, ClipboardCheck, Cloud, Coins, Cpu, Database, Inbox,
+  ListChecks, Mail, MessagesSquare, Monitor, Play, Route, Server, ShieldCheck,
+  SlidersHorizontal, Smartphone, Workflow, Wrench, X,
 } from 'lucide-react'
-import { callTokens, count, elapsed, stages, usageLabel } from './traceUsage'
+import { callStatus, callTokens, count, elapsed, stages, usageLabel } from './traceUsage'
 import { decisionEffect, decisionLabel, eventLabel, eventFailed, timeline, taskStatus } from './traceActivity'
 import './TraceMap.css'
 
-// These are logical layers. Only recorded Web Chat operations
-// can light a component. Architecture links are not parent/child spans.
+// Only explicit stages or trace-level records can highlight nodes. A model
+// attempt does not identify the client, connector or individual network hops.
 const nodes = {
-  cli: [Terminal, 'CLI', '命令行', '个人终端的链路保存在本机。'],
-  wechat: [MessagesSquare, '微信', '个人私聊', '微信链路由个人服务独立保存。'],
-  web: [MessageSquareText, 'Web Chat', '网页聊天', '当前记录来自 Web Chat。网页聊天与个人数据隔离。'],
-  identity: [ShieldCheck, '身份与数据隔离', 'Identity & Isolation', '校验网页会话、请求来源、参数与并发限制。', ['session','validate','admission']],
-  memory: [Brain, '长期记忆', 'Memory', '网页聊天不读取个人长期记忆。'],
-  planner: [GitBranch, '任务规划', 'Planner', '网页聊天不调用个人任务规划器。'],
-  context: [Database, '上下文管理', 'Context', '只准备当前会话的上下文，并在回答完成后保存这一轮对话。', ['history','commit']],
-  policy: [SlidersHorizontal, '权限、审批与风险控制', 'Policy Engine', '按服务端策略判定本次操作是否获准，逐次审批仅对指定任务有效。', ['policy']],
-  executor: [Play, '任务执行', 'Task Executor', '在当前用户的会话内生成并核验结果。补偿用于清理未通过核验的草稿。', ['task.render','task.verify','task.compensate']],
-  registry: [Wrench, '工具注册', 'Tool Registry', '个人工具由独立的工具注册表管理，网页聊天没有调用权限。'],
-  notes: [BookOpen, 'Obsidian', '', '个人知识库不向网页聊天开放。'],
-  email: [Mail, 'Email', '', '网页聊天不能访问个人邮箱。'],
-  calendar: [CalendarDays, 'Calendar', '', '网页聊天不能访问个人日历。'],
-  github: [CodeXml, 'GitHub', '', 'GitHub 用于账号登录。登录不代表调用了仓库工具。'],
-  files: [Files, 'Files', '', '网页聊天不能访问个人文件。'],
-  events: [AlarmClock, '事件与主动服务', 'Event & Scheduler', '定时任务、监控和通知由个人服务处理。'],
-  router: [Route, '模型路由', 'Model Router', '计时覆盖本次推理阶段，包括模型选择、调用及可能的回退。', ['ollama.chat']],
-  eval: [ClipboardCheck, '评测', 'Eval', '离线评测独立运行。'],
-  trace: [Activity, '链路', 'Trace', '按服务端记录显示阶段和时间。切换到执行时间线可以查看实际顺序。'],
-  cost: [Coins, '用量', 'Cost', '用量合计包含回退前后的调用。预算拦截不消耗 Token，失败尝试的估算量可能与实际消耗不同。'],
-}
+  ios: [Smartphone, 'iOS', '今日 · 对话 · 进展', 'App 直接调用 Webchat API。听写、Siri 快捷指令和小组件由设备处理。'],
+  web: [Monitor, 'Web Chat', '网页对话', '浏览器通过同源 API 发起对话。网页和 iOS 共用 Webchat 服务，链路没有单独记录客户端来源。'],
+  edge: [Cloud, 'Cloudflare', 'Worker · Tunnel', 'Worker 提供静态页面，校验 API 路径和请求方法，经 Tunnel 转发到源站。'],
+  api: [Server, 'Webchat', 'Go 服务', 'Oracle Cloud 上的 Webchat 服务记录对话、任务操作和定时问答。这里显示整条链路的状态与总耗时。'],
 
-function Fork({ n, active, failed, reverse }) {
-  const at = i => (i + 0.5) * 100 / n
-  const path = i => 'M50 0 V8 H' + at(i) + ' V17'
-  return <svg className={'tm-fork' + (reverse ? ' tm-up' : '')} viewBox="0 0 100 17" preserveAspectRatio="none" aria-hidden>
-    {Array.from({length:n}, (_,i) => <path key={i} d={path(i)} />)}
-    {active >= 0 && <path className={failed ? 'tm-error-line' : 'tm-line'} d={path(active)} />}
-  </svg>
+  identity: [ShieldCheck, '身份与准入', '会话 · 参数 · 并发', '校验登录会话与请求参数，并限制账号和服务的并发量。登录与 Google 连接器授权分开管理。', ['session','validate','admission']],
+  policy: [SlidersHorizontal, '权限策略', '允许 · 拒绝 · 审批', '检查聊天回复和会话任务的访问权限。需要逐次审批时，批准只对指定任务有效。', ['policy']],
+  context: [MessagesSquare, '会话上下文', '加载 · 保存', '准备当前账号的会话历史，完成后按对话版本保存本轮问答。', ['history','commit']],
+  memory: [Brain, '长期记忆', '按账号读写', '从当前账号的记忆中选择相关内容。明确要求记住时，可直接保存并回复，无需调用模型。', ['memory','memory.remember']],
+  tools: [Wrench, '工具循环', '多轮调用', '模型可多轮请求工具并读取结果。进入工具循环并不能证明调用了某个具体工具。', ['tools.loop']],
+  executor: [Play, '会话任务', '生成 · 核验 · 补偿', '导出对话或提取待办时，任务执行器生成并核验结果。核验失败时可清理草稿。', ['task.render','task.verify','task.compensate']],
+
+  router: [Route, '模型路由', '选择 · 预算 · 回退', '模型推理阶段包含路由、模型调用和可能的工具循环或回退。下游各环节没有独立计时，无法仅凭这条记录定位故障。', ['ollama.chat']],
+  tunnel: [Cable, 'SSH 隧道', '反向转发', 'Webchat 通过专用 SSH 反向隧道连接 Mac 上的模型中继。'],
+  relay: [Cpu, 'Mac 模型中继', 'webchat-model', '中继校验模型名称和请求格式，再转发给本机 Ollama。中继拒绝请求时，模型可能尚未收到请求。'],
+  ollama: [Bot, 'Ollama', '本机推理', '在 Mac 上运行配置的快速模型和主模型。展开模型路由可查看本次尝试与回退。'],
+
+  device: [Smartphone, 'iOS 设备工具', 'SSE 请求与回传', '服务端通过 SSE 请求系统日历、提醒事项或健康数据，App 经授权后回传结果。健康数据需逐次确认。这里只记录往返状态，不记录工具名称或返回内容。', ['device.roundtrip']],
+  email: [Mail, 'Gmail', '按邮箱授权', '网页和 iOS 对话可按授权搜索、读取邮件。Agent 提议发信或修改标签时，需要管理权限和用户确认。'],
+  calendar: [CalendarDays, 'Google 日历', '单独授权', '授权后可查询相应账号的主日历。Agent 提议新建日程时，需要管理权限和用户确认。'],
+  actions: [ListChecks, '待确认操作', '预览 · 批准 · 取消', 'Agent 先保存操作提案，由用户在 App 内批准后执行。可为指定账号配置 Bark 待确认提醒。'],
+  knowledge: [BookOpen, '资料库', '导入 · 检索', '按账号检索已保存的文本和 Markdown 资料。资料问答只开放资料检索工具。'],
+  database: [Database, 'PostgreSQL', '账号隔离 · 加密', 'Webchat 使用独立数据库和行级隔离。对话内容、长期记忆、资料和连接令牌加密保存。'],
+
+  schedule: [AlarmClock, '定时任务', '提醒 · 问答', '服务端按计划交付提醒或执行已委托的问答。定时问答复用对话流程，App 离线时也能运行。'],
+  digest: [Mail, '邮件日报', '按邮箱启停', '按已开启的邮箱汇总过去一天的收件箱，写入历史对话，不触发 Bark 推送。'],
+  workflow: [Workflow, '后台工作流', '暂停 · 恢复', '后台工作流按步骤生成简报和报告，保存执行进度，支持暂停、恢复和重试。'],
+  feed: [Inbox, '今日与进展', '交付 · 目标 · 建议', '「今日」汇总待确认操作、日报、定时交付和报告。「进展」可跟踪目标、定时任务和工作流。'],
+
+  trace: [Activity, '链路记录', 'Trace', '按服务端记录展示阶段与时间。切换到执行时间线可查看发生顺序和嵌套关系。'],
+  cost: [Coins, '模型用量', 'Token', '用量合计包含回退前后的调用。预算拦截不消耗 Token，失败尝试的估算量可能与实际消耗不同。'],
+  eval: [ClipboardCheck, '离线评测', 'Eval', '评测独立运行，不计入当前链路。'],
 }
 
 export function Usage({ usage }) {
@@ -71,10 +74,10 @@ export default function TraceMap({ trace, usage }) {
       return trace.task_status === 'failed' || events.some(e => e.kind === 'compensation_failed') ||
         (trace.task_status !== 'completed' && parts.some(s => !s.ok)) ? 'fail' : 'hit'
     }
-    if (parts.some(s => !s.ok) || (key === 'web' && trace.status >= 400)) return 'fail'
-    if (parts.length || key === 'web' || key === 'trace') return 'hit'
+    if (key === 'router' && !parts.length && calls.length) return calls.at(-1).ok ? 'hit' : 'fail'
+    if (parts.some(s => !s.ok) || (key === 'api' && trace.status >= 400)) return 'fail'
+    if (parts.length || key === 'api' || key === 'trace') return 'hit'
     if (key === 'cost' && usage.total != null) return 'hit'
-    if (key === 'router' && calls.length) return calls.some(c => c.ok) ? 'hit' : 'fail'
     return 'idle'
   }
   function metric(key) {
@@ -82,9 +85,9 @@ export default function TraceMap({ trace, usage }) {
     if (key === 'policy' && decisions.length) return decisions.length === 1 ? decisionEffect(decisions[0]) : decisions.length + ' 次决策'
     if (key === 'executor' && events.length && trace.task_status) return taskStatus(trace)
     if (key === 'trace') return spans.length + ' 阶段'
-    if (key === 'web' && trace.status) return elapsed(trace.duration_us)
+    if (key === 'api' && trace.status) return elapsed(trace.duration_us)
     if (key === 'cost') return usage.total == null ? '未记录' : count(usage.total) + ' Token'
-    if (key === 'router' && !parts.length && calls.length) return usage.calls.length + ' 次调用'
+    if (key === 'router' && !parts.length && calls.length) return usage.calls.length ? usage.calls.length + ' 次调用' : '预算拦截'
     if (parts.length) return elapsed(parts.reduce((sum,s) => sum+s.duration_us,0))
     return ''
   }
@@ -97,8 +100,7 @@ export default function TraceMap({ trace, usage }) {
       aria-pressed={selected === key} onClick={() => select(selected === key ? null : key)}
       className="tm-node">
       <Icon className="tm-icon" size={16} aria-hidden/>
-      <span className="tm-name">{title}{name && <small>{name}</small>}</span>
-      {value && <b>{value}</b>}
+      <span className="tm-name">{title}{value ? <b>{value}</b> : <small>{name}</small>}</span>
       {status !== 'idle' && <Status size={12} className="tm-status" aria-label={status === 'fail' ? '失败' : '已记录'}/>}
     </button>
   }
@@ -120,46 +122,38 @@ export default function TraceMap({ trace, usage }) {
         <span>{stages[s.stage]} · {s.ok ? '成功' : '失败'}</span>
         <span>+{elapsed(s.offset_us)} · {elapsed(s.duration_us)}</span>
       </div>)}
-      {key === 'router' && calls.map((c,i) => <div key={'c'+i}>
-        <span>{c.tier === 'fast' ? '快速模型' : '主模型'}{c.fallback && ' · 回退'}</span>
-        <span>{c.failure === 'budget' ? '预算拦截' : (c.estimated ? '约 ' : '') + count(callTokens(c)) + ' Token'}</span>
+      {key === 'router' && calls.map((c,i) => <div key={'c'+i} className={c.ok ? '' : 'tr-failed'}>
+        <span>{c.tier === 'fast' ? '快速模型' : '主模型'}{c.fallback && ' · 回退'} · {callStatus(c)}</span>
+        {c.failure !== 'budget' && <span>{c.estimated && '约 '}{count(callTokens(c))} Token</span>}
       </div>)}
       {key === 'cost' && <p>{usageLabel(usage)} · {usage.total == null ? '—' : '输入 '+count(usage.input)+' + 输出 '+count(usage.output)+' = '+count(usage.total)+' Token'}</p>}
     </div>
   }
-  function branch(keys) {
-    const active = keys.findIndex(k => state(k) !== 'idle')
-    return <>
-      <Fork n={keys.length} active={active} failed={active >= 0 && state(keys[active]) === 'fail'}/>
-      <div className={'tm-row tm-cols-'+keys.length}>{keys.map(node)}</div>
-      {info(keys)}
-      <Fork n={keys.length} active={active} failed={active >= 0 && state(keys[active]) === 'fail'} reverse/>
-    </>
+  // A nested list represents peers that share one incoming/outgoing arrow.
+  function group(title, columns, layout = 'grid') {
+    return <section className="tm-group" aria-label={title}>
+      <h2>{title}</h2>
+      <div className={'tm-' + layout}>
+        {columns.map((column, i) => <React.Fragment key={i}>
+          {layout === 'flow' && i > 0 && <ArrowRight className="tm-arrow" size={16} aria-hidden/>}
+          {Array.isArray(column)
+            ? <div className={'tm-peers tm-cols-' + column.length}>{column.map(node)}</div>
+            : node(column)}
+        </React.Fragment>)}
+      </div>
+      {info(columns.flat())}
+    </section>
   }
-  const single = key => <>{node(key)}{info([key])}</>
   return <section className="tm" aria-label="Personal Agent 架构图">
     <div className="tm-key"><span>已记录</span><span>失败</span><span>无记录</span></div>
     <div className="tm-canvas">
-      <div className="tm-root"><Bot size={17} aria-hidden/>Personal Agent</div>
-      {branch(['cli','wechat','web'])}
-      {single('identity')}
-      <i className={'tm-link' + (entries('context').length ? ' tm-active-link' : '')}/>
-      <div className="tm-runtime">
-        <div>Agent Runtime</div>
-        {branch(['memory','planner','context'])}
-      </div>
-      {single('policy')}
-      <i className={'tm-link' + (state('executor') !== 'idle' && state('policy') !== 'idle' ? ' tm-active-link' : '')}/>
-      {single('executor')}
-      <i className="tm-link"/>
-      {single('registry')}
-      {branch(['notes','email','calendar','github','files'])}
-      {single('events')}
-      <div className="tm-foundation">
-        <div className="tm-row tm-cols-4">{['router','eval','trace','cost'].map(node)}</div>
-        {info(['router','eval','trace','cost'])}
-      </div>
+      {group('客户端接入', [['ios','web'],'edge','api'], 'flow')}
+      {group('Webchat 运行时 · Oracle Cloud', ['identity','policy','context','memory','tools','executor'])}
+      {group('模型调用', ['router','tunnel','relay','ollama'], 'flow')}
+      {group('工具与数据', ['device','email','calendar','actions','knowledge','database'])}
+      {group('后台与交付', [['schedule','digest','workflow'],'feed'], 'flow')}
+      {group('记录与评测', ['trace','cost','eval'])}
     </div>
-    <p className="tr-note">连线表示架构关系。点选节点查看本次记录，同一节点的耗时为所含阶段之和。网页端只展示 Web Chat 的脱敏链路。</p>
+    <p className="tr-note">箭头表示调用或交付方向，灰色表示本次没有单独记录。点选节点可查看详情。阶段可能嵌套，耗时不能直接相加。CLI、微信和 Telegram 独立运行，链路不在此展示。</p>
   </section>
 }

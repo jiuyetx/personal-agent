@@ -22,9 +22,8 @@ type conflictError struct{ Conflicts []string }
 
 func (e conflictError) Error() string { return "calendar event conflicts with an existing event" }
 
-// permanentActionErr reports failures that retrying the same approval cannot
-// fix: bad payload, revoked grant, denied mode. Everything else (network,
-// Google 5xx, timeouts) leaves the action pending for another attempt.
+// permanentActionErr recognises a definitive rejection from the provider.
+// A network error or server error can leave the write outcome unknown.
 func permanentActionErr(err error) bool {
 	if err == nil {
 		return false
@@ -113,8 +112,7 @@ func eventSpan(ev *calendar.Event) (time.Time, time.Time) {
 
 // executeAction performs an approved proposal against the owner's Google
 // grants. Calendar approvals re-check overlaps; a conflict returns
-// conflictError and leaves the action pending unless the payload carries
-// force from an explicit second approval.
+// conflictError and leaves the action pending unless force is set by an explicit second approval.
 func (s *server) executeAction(ctx context.Context, owner int64, id string, force bool) (actionRow, *actionReceipt, error) {
 	st, ok := s.store.(*store)
 	if !ok {
@@ -126,16 +124,6 @@ func (s *server) executeAction(ctx context.Context, owner int64, id string, forc
 	}
 	if row.Status != "pending" {
 		return row, nil, errConflict
-	}
-	if force && !p.Force {
-		p.Force = true
-		sealed, err := st.actionSeal(owner, id, p)
-		if err != nil {
-			return row, nil, err
-		}
-		if err := st.actionSetPayload(ctx, owner, id, sealed); err != nil {
-			return row, nil, err
-		}
 	}
 	g := s.googleApps
 	if g == nil {
@@ -167,6 +155,9 @@ func (s *server) executeAction(ctx context.Context, owner int64, id string, forc
 		}
 		preview := mailPreview{From: rec.Account.Email, To: p.To, Subject: p.Subject, Body: p.Body,
 			thread: p.Thread, ref: p.Reference, owner: owner}
+		if err := st.actionTransition(ctx, owner, id, "pending", "executing", nil); err != nil {
+			return row, nil, err
+		}
 		out, e := sendPrepared(ctx, box, preview)
 		if e != nil {
 			return s.failAction(ctx, owner, id, row, actionReceipt{OK: false, Error: actionErrorText(e)}, e)
@@ -180,6 +171,9 @@ func (s *server) executeAction(ctx context.Context, owner int64, id string, forc
 			return row, nil, e
 		}
 		box := mailbox{api: service, rec: rec, owner: owner}
+		if err := st.actionTransition(ctx, owner, id, "pending", "executing", nil); err != nil {
+			return row, nil, err
+		}
 		out, e := box.modify(ctx, p.MessageID, p.MailAction)
 		if e != nil {
 			return s.failAction(ctx, owner, id, row, actionReceipt{OK: false, Error: actionErrorText(e)}, e)
@@ -193,14 +187,17 @@ func (s *server) executeAction(ctx context.Context, owner int64, id string, forc
 		start, e1 := time.Parse(time.RFC3339, p.Start)
 		end, e2 := time.Parse(time.RFC3339, p.End)
 		if e1 != nil || e2 != nil || !end.After(start) {
-			return s.failAction(ctx, owner, id, row, actionReceipt{OK: false, Error: "invalid event time"}, errInvalid)
+			return row, nil, errInvalid
 		}
 		conflicts, e := calendarConflicts(ctx, api, start, end)
 		if e != nil {
 			return row, nil, e
 		}
-		if len(conflicts) > 0 && !p.Force {
+		if len(conflicts) > 0 && !force {
 			return row, nil, conflictError{Conflicts: conflicts}
+		}
+		if err := st.actionTransition(ctx, owner, id, "pending", "executing", nil); err != nil {
+			return row, nil, err
 		}
 		out, e := calendarOperation(ctx, api, "createEvent", connectorRequest{ID: id, Subject: p.Title, Start: p.Start, End: p.End})
 		if e != nil {
@@ -210,7 +207,7 @@ func (s *server) executeAction(ctx context.Context, owner int64, id string, forc
 			detail = m["id"]
 		}
 	default:
-		return s.failAction(ctx, owner, id, row, actionReceipt{OK: false, Error: "unknown action kind"}, errInvalid)
+		return row, nil, errInvalid
 	}
 	return s.failAction(ctx, owner, id, row, actionReceipt{OK: true, Detail: detail}, nil)
 }
@@ -221,22 +218,24 @@ func (s *server) failAction(ctx context.Context, owner int64, id string, row act
 	return row, rcpt, err
 }
 
-// finishAction stores the receipt and terminal status. Permanent failures
-// close the action; transient ones keep it pending so approval can retry.
+// Record the receipt even if the requesting client has disconnected.
 func (s *server) finishAction(ctx context.Context, owner int64, id string, row actionRow, receipt actionReceipt, cause error) (*actionReceipt, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	st := s.store.(*store)
-	if cause != nil && !permanentActionErr(cause) {
-		return &receipt, cause
-	}
 	status := "executed"
 	if cause != nil {
 		status = "failed"
+		if !permanentActionErr(cause) {
+			status = "uncertain"
+			receipt.Error = "无法确认外部操作结果。请先在原应用核对。"
+		}
 	}
 	sealed, err := st.actionSealReceipt(owner, id, receipt)
 	if err != nil {
 		return &receipt, err
 	}
-	if err := st.actionDecide(ctx, owner, id, status, sealed); err != nil {
+	if err := st.actionTransition(ctx, owner, id, "executing", status, sealed); err != nil {
 		return &receipt, err
 	}
 	return &receipt, cause

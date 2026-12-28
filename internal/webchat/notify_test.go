@@ -54,3 +54,20 @@ func TestPush(t *testing.T) {
 	s.notifier = nil
 	s.push(notify.Active, "evt-3", id, "标题", "摘要")
 }
+
+func TestApprovalNoticeBindsRecipientAndOmitsActionContent(t *testing.T) {
+	s := &server{barkOwner: 1002}
+	fn := &fakeNotifier{ch: make(chan notify.Notice, 2)}
+	s.notifier = fn
+	s.notifyApproval(1001, randomID())
+	id := randomID()
+	s.notifyApproval(1002, id)
+	select {
+	case n := <-fn.ch:
+		if n.URL != "personalagent://action/"+id || n.Body != "有一项操作需要你确认。" {
+			t.Fatalf("unexpected approval notice: %+v", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing account-scoped notice")
+	}
+}

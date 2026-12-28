@@ -1,154 +1,198 @@
 import SwiftUI
 
-// Confirm queue for agent-proposed external writes (V1.3). Pending rows can
-// be approved or cancelled; a calendar approval refused for overlap shows
-// the conflicting events and offers a forced retry.
 struct ActionsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(Account.self) private var account
     @State private var actions: [PendingAction]?
     @State private var problem: String?
-    @State private var busyID: String?
-    @State private var conflicts: [String]?
-    @State private var conflictID: String?
     let api: Webchat
     let session: CloudSession
 
-    private var pending: [PendingAction] { (actions ?? []).filter(\.isPending) }
-    private var decided: [PendingAction] { (actions ?? []).filter { !$0.isPending } }
-
     var body: some View {
         NavigationStack {
-            Group {
+            List {
                 if let problem {
-                    ContentUnavailableView {
-                        Label("暂时无法载入", systemImage: "wifi.exclamationmark")
-                    } description: { Text(problem) } actions: {
-                        Button("重试") { Task { await reload() } }
-                    }
+                    Text(problem).foregroundStyle(.secondary)
+                    Button("重试") { Task { await reload() } }
                 } else if let actions {
-                    if actions.isEmpty {
-                        ContentUnavailableView("没有需要确认的操作", systemImage: "checkmark.shield",
-                                               description: Text("Agent 提议发送邮件或新建日程时，会先出现在这里等你确认。"))
-                    } else {
-                        List {
-                            if !pending.isEmpty {
-                                Section("待确认（\(pending.count)）") { ForEach(pending) { row($0) } }
-                            }
-                            if !decided.isEmpty {
-                                Section("已处理") { ForEach(decided) { row($0) } }
+                    if actions.isEmpty { Text("暂无外部操作记录").foregroundStyle(.secondary) }
+                    ForEach(actions) { action in
+                        NavigationLink {
+                            ActionReviewContent(api: api, session: session, id: action.id)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(action.summary)
+                                Text(action.statusTitle).font(.caption).foregroundStyle(.secondary)
                             }
                         }
-                        .refreshable { await reload() }
                     }
-                } else { ProgressView() }
+                } else {
+                    ProgressView()
+                }
             }
-            .navigationTitle("待确认操作")
+            .navigationTitle("外部操作记录")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() } }
             .task { await reload() }
-            .alert("与已有日程冲突", isPresented: Binding(get: { conflicts != nil }, set: { if !$0 { conflicts = nil; conflictID = nil } })) {
-                Button("仍然创建") {
-                    if let id = conflictID { Task { await decide(id, "approve", force: true) } }
-                }
-                Button("取消", role: .cancel) { conflicts = nil; conflictID = nil }
-            } message: {
-                Text((conflicts ?? []).joined(separator: "\n"))
-            }
-        }
-    }
-
-    private func row(_ action: PendingAction) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: icon(action.kind))
-                    .foregroundStyle(action.isPending ? Color.orange : (action.status == "executed" ? Color.agentGreen : Color.secondary))
-                    .frame(width: 20)
-                Text(kindTitle(action.kind)).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
-                if busyID == action.id { ProgressView() }
-            }
-            Text(action.summary).font(.body.weight(.medium)).foregroundStyle(.primary)
-            HStack(spacing: 8) {
-                Text(action.source == "agent" ? "对话提议" : "应用")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.quaternary, in: Capsule())
-                Text(Date(timeIntervalSince1970: TimeInterval(action.createdAt)), format: .dateTime.month().day().hour().minute())
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .environment(\.timeZone, TimeZone(secondsFromGMT: 8 * 3600)!)
-                if !action.isPending {
-                    Text(statusTitle(action)).font(.caption2.weight(.semibold))
-                        .foregroundStyle(action.status == "executed" ? Color.agentGreen : Color.secondary)
-                }
-            }
-            if let receipt = action.receipt, !action.isPending {
-                if receipt.ok {
-                    Text("已执行" + (receipt.detail.map { " · \($0.prefix(60))" } ?? ""))
-                        .font(.caption).foregroundStyle(Color.agentGreen)
-                } else if let error = receipt.error {
-                    Text(error).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if action.isPending {
-                HStack(spacing: 10) {
-                    Button("批准") { Task { await decide(action.id, "approve") } }
-                        .buttonStyle(.borderedProminent).tint(Color.agentGreen)
-                    Button("拒绝", role: .destructive) { Task { await decide(action.id, "cancel") } }
-                        .buttonStyle(.bordered)
-                }
-                .font(.subheadline)
-                .disabled(busyID != nil)
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
-    private func icon(_ kind: String) -> String {
-        switch kind {
-        case "gmail_send", "gmail_reply": "paperplane.fill"
-        case "gmail_modify": "envelope.badge"
-        case "calendar_event": "calendar.badge.plus"
-        default: "questionmark.circle"
-        }
-    }
-
-    private func kindTitle(_ kind: String) -> String {
-        switch kind {
-        case "gmail_send": "发送邮件"
-        case "gmail_reply": "回复邮件"
-        case "gmail_modify": "修改邮件"
-        case "calendar_event": "新建日程"
-        default: kind
-        }
-    }
-
-    private func statusTitle(_ action: PendingAction) -> String {
-        switch action.status {
-        case "executed": "已执行"
-        case "failed": "执行失败"
-        case "cancelled": "已拒绝"
-        default: action.status
+            .refreshable { await reload() }
         }
     }
 
     private func reload() async {
         problem = nil
         do { actions = try await api.actions(session) }
-        catch AgentError.http(401) { dismiss(); account.expire() }
-        catch { if !Task.isCancelled { problem = error.localizedDescription } }
+        catch AgentError.http(401) {
+            if !Task.isCancelled, account.session?.tag == session.tag { account.expire() }
+        }
+        catch { if !Task.isCancelled { problem = "暂时无法载入记录。" } }
+    }
+}
+
+struct ActionReviewView: View {
+    @Environment(\.dismiss) private var dismiss
+    let api: Webchat
+    let session: CloudSession
+    let id: String
+
+    var body: some View {
+        NavigationStack {
+            ActionReviewContent(api: api, session: session, id: id)
+                .toolbar { Button("完成") { dismiss() } }
+        }
+    }
+}
+
+private struct ActionReviewContent: View {
+    @Environment(Account.self) private var account
+    @State private var action: PendingAction?
+    @State private var problem: String?
+    @State private var busy = false
+    @State private var conflicts: [String]?
+    let api: Webchat
+    let session: CloudSession
+    let id: String
+
+    var body: some View {
+        List {
+            if let problem {
+                Text(problem).foregroundStyle(.secondary)
+                Button("刷新状态") { Task { await load() } }.disabled(busy)
+            }
+            if let action {
+                Section {
+                    Text(action.summary).font(.headline)
+                    LabeledContent("状态", value: action.statusTitle)
+                    if let error = action.receipt?.error { Text(error).foregroundStyle(.secondary) }
+                }
+                if let preview = action.preview {
+                    Section("操作详情") {
+                        LabeledContent("账号", value: preview.account)
+                        if let to = preview.to { LabeledContent("收件人", value: to) }
+                        if let subject = preview.subject { LabeledContent("主题", value: subject) }
+                        if let body = preview.body { Text(body).textSelection(.enabled) }
+                        if let title = preview.title { LabeledContent("日程", value: title) }
+                        if let start = preview.start { dateRow("开始", start) }
+                        if let end = preview.end { dateRow("结束", end) }
+                        if let change = preview.mailAction { LabeledContent("邮件操作", value: mailActionTitle(change)) }
+                        if let message = preview.messageId { LabeledContent("邮件编号", value: message) }
+                    }
+                }
+                if action.isPending {
+                    Section {
+                        if action.preview == nil {
+                            Text("暂时无法预览。请检查连接的账号是否仍有管理权限。")
+                                .foregroundStyle(.secondary)
+                        }
+                        Button(approveTitle(action.kind)) { decide("approve") }
+                            .disabled(action.preview == nil || problem != nil)
+                            .accessibilityIdentifier("approveAction")
+                        Button("拒绝", role: .destructive) { decide("cancel") }
+                    }.disabled(busy)
+                }
+            } else if problem == nil {
+                ProgressView()
+            }
+        }
+        .navigationTitle("操作详情")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .refreshable { await load() }
+        .alert("与已有日程冲突", isPresented: Binding(get: { conflicts != nil }, set: { if !$0 { conflicts = nil } })) {
+            Button("仍然创建", role: .destructive) { decide("approve", force: true) }
+            Button("返回", role: .cancel) {}
+        } message: {
+            Text((conflicts ?? []).joined(separator: "\n"))
+        }
     }
 
-    private func decide(_ id: String, _ action: String, force: Bool = false) async {
-        guard busyID == nil else { return }
-        busyID = id
-        defer { busyID = nil }
+    @ViewBuilder
+    private func dateRow(_ title: String, _ value: String) -> some View {
+        if let date = try? Date(value, strategy: .iso8601) {
+            LabeledContent(title) { Text(date, format: .dateTime.month().day().hour().minute()) }
+        } else {
+            LabeledContent(title, value: value)
+        }
+    }
+
+    private func approveTitle(_ kind: String) -> String {
+        switch kind {
+        case "gmail_send", "gmail_reply": "确认发送"
+        case "calendar_event": "确认创建"
+        default: "确认修改"
+        }
+    }
+
+    private func mailActionTitle(_ action: String) -> String {
+        switch action {
+        case "archive": "归档"
+        case "read": "标为已读"
+        case "unread": "标为未读"
+        case "star": "标星"
+        case "unstar": "取消标星"
+        default: action
+        }
+    }
+
+    private func load() async {
+        guard !busy else { return }
         do {
-            _ = try await api.decideAction(session, id: id, action: action, force: force)
-            await reload()
-        } catch let conflict as ActionConflict {
-            conflicts = conflict.conflicts
-            conflictID = id
-        } catch { problem = error.localizedDescription }
+            let result = try await api.action(session, id: id)
+            guard !Task.isCancelled, !busy else { return }
+            action = result
+            problem = nil
+        } catch { handle(error) }
+    }
+
+    private func decide(_ operation: String, force: Bool = false) {
+        guard !busy, action?.isPending == true else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                action = try await api.decideAction(session, id: id, action: operation, force: force)
+                problem = nil
+            } catch let conflict as ActionConflict {
+                conflicts = conflict.conflicts
+            } catch { handle(error) }
+        }
+    }
+
+    private func handle(_ error: Error) {
+        if (error as? AgentError) == .http(401), account.session?.tag == session.tag { account.expire() }
+        else if !Task.isCancelled { problem = "暂时无法确认状态。请刷新后查看。" }
+    }
+}
+
+private extension PendingAction {
+    var statusTitle: String {
+        switch status {
+        case "pending": "待确认"
+        case "executing": "正在执行"
+        case "executed": "已执行"
+        case "failed": "执行失败"
+        case "uncertain": "结果待核对"
+        case "cancelled": "已拒绝"
+        default: status
+        }
     }
 }

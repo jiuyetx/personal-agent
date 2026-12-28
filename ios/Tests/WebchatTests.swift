@@ -138,6 +138,19 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             body = #"[{"conversation_id":"\#(id)","title":"计划","revision":3,"updated_at":"2026-08-01T10:00:00Z"}]"#
         case "/v1/conversations/" + id:
             body = url.query == "before=2" ? #"[{"revision":1,"question":"a","answer":"b"}]"# : "[]"
+        case "/v1/feed":
+            body = request.httpMethod == "POST" ? "{}" : #"[{"id":"action:\#(id)","kind":"approval","title":"需要确认","target":"\#(id)","at":1785578400,"read":false}]"#
+        case "/v1/actions/" + id:
+            if request.httpMethod == "POST" {
+                code = 409
+                body = #"{"error":"conflict","conflicts":["已有会议"]}"#
+            } else {
+                body = #"{"id":"\#(id)","kind":"calendar_event","status":"pending","summary":"安排会议","source":"\#(id)","created_at":1785578400,"preview":{"account":"owner@example.org","title":"会议"}}"#
+            }
+        case "/v1/workflows":
+            body = #"[{"id":"\#(id)","kind":"inbox_agenda","status":"active","created_at":"2026-08-01T10:00:00Z"}]"#
+        case "/v1/workflows/" + id:
+            body = #"{"id":"\#(id)","kind":"inbox_agenda","status":"\#(request.httpMethod == "POST" ? "paused" : "active")","created_at":"2026-08-01T10:00:00Z","deadline":"2026-08-08T10:00:00Z","steps":[{"name":"calendar","attempts":1,"running":true,"done":false}],"artifacts":null}"#
         case "/auth/logout": code = 204
         case "/v1/chat":
             type = "text/event-stream; charset=utf-8"
@@ -465,4 +478,27 @@ func loginClient(_ name: String = "chat") -> Webchat {
     await #expect(throws: AgentError.invalidResponse) {
         try await loginClient().finishLogin(state: "bad", ticket: token, challenge: c)
     }
+}
+
+
+@Test func agentFeedPreviewAndWorkflowContract() async throws {
+    let api = client()
+    let feed = try await api.feed(fixture)
+    let item = try #require(feed.first)
+    #expect(item.kind == "approval" && item.target == id && !item.read)
+    try await api.markFeedRead(fixture, id: item.id)
+    let preview = try await api.action(fixture, id: item.target)
+    #expect(preview.isPending && preview.preview?.title == "会议")
+    do {
+        _ = try await api.decideAction(fixture, id: item.target, action: "approve")
+        Issue.record("Expected calendar conflict")
+    } catch let conflict as ActionConflict {
+        #expect(conflict.conflicts == ["已有会议"])
+    }
+    let runs = try await api.workflows(fixture)
+    #expect(runs.first?.id == id)
+    let detail = try await api.workflow(fixture, id: id)
+    #expect(detail.steps?.first?.running == true)
+    let paused = try await api.controlWorkflow(fixture, id: id, action: "pause")
+    #expect(paused.run.status == "paused")
 }

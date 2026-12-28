@@ -92,8 +92,89 @@ struct PendingAction: Decodable, Identifiable, Sendable {
     let createdAt: Int64
     let decidedAt: Int64?
     let receipt: ActionReceipt?
+    let preview: ActionPreview?
 
     var isPending: Bool { status == "pending" }
+}
+
+struct ActionPreview: Decodable, Sendable {
+    let account: String
+    let to, subject, body, title, start, end, messageId, mailAction: String?
+}
+
+struct FeedItem: Decodable, Identifiable, Sendable {
+    let id, kind, title, target: String
+    let detail: String?
+    let at: Int64
+    let read: Bool
+}
+
+struct WorkflowRun: Decodable, Identifiable, Sendable {
+    let id, kind, status, createdAt: String
+
+    var title: String {
+        switch kind {
+        case "inbox_agenda": "邮件与日历简报"
+        case "goal_review": "目标与资料复盘"
+        default: "网页与资料简报"
+        }
+    }
+
+    var statusTitle: String {
+        switch status {
+        case "active": "进行中"
+        case "paused": "已暂停"
+        case "completed": "已完成"
+        case "failed": "执行失败"
+        case "expired": "已过期"
+        case "cancelled": "已取消"
+        default: status
+        }
+    }
+}
+
+struct WorkflowDetail: Decodable, Sendable {
+    struct Step: Decodable, Identifiable, Sendable {
+        let name: String
+        let code: String?
+        let attempts: Int
+        let running, done: Bool
+        var id: String { name }
+
+        var title: String {
+            switch name {
+            case "web": "读取网页"
+            case "knowledge": "查找相关资料"
+            case "gmail": "查看邮件"
+            case "calendar": "查看日历"
+            case "goal": "查看目标"
+            case "report": "整理报告"
+            case "summary": "提炼要点"
+            default: name
+            }
+        }
+    }
+    struct Artifact: Decodable, Sendable {
+        let title, text: String
+        let source: String?
+    }
+
+    let run: WorkflowRun
+    let steps: [Step]?
+    let artifacts: [Artifact]?
+    let summary: Artifact?
+    let deadline: String
+
+    enum CodingKeys: String, CodingKey { case steps, artifacts, summary, deadline }
+
+    init(from decoder: Decoder) throws {
+        run = try WorkflowRun(from: decoder)
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        steps = try values.decodeIfPresent([Step].self, forKey: .steps)
+        artifacts = try values.decodeIfPresent([Artifact].self, forKey: .artifacts)
+        summary = try values.decodeIfPresent(Artifact.self, forKey: .summary)
+        deadline = try values.decode(String.self, forKey: .deadline)
+    }
 }
 
 // Thrown when approving a calendar action is refused for overlapping events;
@@ -430,6 +511,34 @@ struct Webchat: Sendable {
         return try decode(data)
     }
 
+    func feed(_ session: CloudSession) async throws -> [FeedItem] {
+        try await read(request("v1/feed", cookie: session.cookie, tag: session.tag))
+    }
+
+    func markFeedRead(_ session: CloudSession, id: String) async throws {
+        struct Acknowledgement: Decodable {}
+        let _: Acknowledgement = try await postJSON("v1/feed", session, ["id": id])
+    }
+
+    func action(_ session: CloudSession, id: String) async throws -> PendingAction {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        return try await read(request("v1/actions/\(id)", cookie: session.cookie, tag: session.tag))
+    }
+
+    func workflows(_ session: CloudSession) async throws -> [WorkflowRun] {
+        try await read(request("v1/workflows", cookie: session.cookie, tag: session.tag))
+    }
+
+    func workflow(_ session: CloudSession, id: String) async throws -> WorkflowDetail {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        return try await read(request("v1/workflows/\(id)", cookie: session.cookie, tag: session.tag))
+    }
+
+    func controlWorkflow(_ session: CloudSession, id: String, action: String) async throws -> WorkflowDetail {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        return try await postJSON("v1/workflows/\(id)", session, ["action": action])
+    }
+
     func actions(_ session: CloudSession) async throws -> [PendingAction] {
         let rows: [PendingAction] = try await read(request("v1/actions", cookie: session.cookie, tag: session.tag))
         guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
@@ -445,10 +554,13 @@ struct Webchat: Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["action": action, "force": force])
         let (data, response) = try await network.data(for: req)
-        if let http = response as? HTTPURLResponse, http.statusCode == 409 {
+        if let http = response as? HTTPURLResponse, http.statusCode == 409,
+           let url = http.url, endpoint.owns(url) {
             struct ConflictBody: Decodable { let conflicts: [String]? }
             let body: ConflictBody? = try? decode(data)
-            throw ActionConflict(conflicts: body?.conflicts ?? [])
+            if let conflicts = body?.conflicts, !conflicts.isEmpty {
+                throw ActionConflict(conflicts: conflicts)
+            }
         }
         try check(response)
         let out: PendingAction = try decode(data)

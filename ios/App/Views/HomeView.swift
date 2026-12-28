@@ -2,53 +2,154 @@ import SwiftUI
 
 struct HomeView: View {
     @Environment(Account.self) private var account
+    @Environment(\.scenePhase) private var phase
     @State private var model = ChatViewModel()
+    @State private var tab: Tab = .today
     @State private var sheet: Panel?
-    @State private var showConnectors = false
     @State private var confirmClear = false
     @State private var historyAfterLogin = false
     @State private var pendingConversation: String?
+    @State private var pendingPrompt: String?
+    @State private var pendingReview: String?
+    @State private var reloadID = 0
+    @State private var chatActions: [PendingAction] = []
 
-    private enum Panel: String, Identifiable {
-        case login, settings, history, today, tasks, actions, goals, rules
-        var id: String { rawValue }
+    private enum Tab { case today, chat, progress }
+    private enum Panel: Identifiable {
+        case login, settings, history, tasks, actions, goals, connectors
+        case review(String), workflow(String)
+
+        var id: String {
+            switch self {
+            case .login: "login"
+            case .settings: "settings"
+            case .history: "history"
+            case .tasks: "tasks"
+            case .actions: "actions"
+            case .goals: "goals"
+            case .connectors: "connectors"
+            case .review(let id): "review-" + id
+            case .workflow(let id): "workflow-" + id
+            }
+        }
     }
 
     private var signedIn: Bool { account.session != nil }
 
     var body: some View {
-        NavigationStack {
-            ChatView(model: model, signIn: { showLogin() }, history: { showHistory() },
-                     connectors: { showConnectors = true })
-                .safeAreaInset(edge: .top, spacing: 0) { header }
-                .toolbar(.hidden, for: .navigationBar)
-                .navigationDestination(isPresented: $showConnectors) { ConnectorCenter() }
-                .confirmationDialog("放弃当前草稿并新建对话？", isPresented: $confirmClear, titleVisibility: .visible) {
-                    Button("新建对话", role: .destructive) { model.clear() }
+        TabView(selection: $tab) {
+            NavigationStack {
+                Group {
+                    if let api = account.api, let session = account.session {
+                        TodayView(api: api, session: session, reloadID: reloadID, select: openConversation,
+                                  review: { sheet = .review($0) }, workflow: { sheet = .workflow($0) },
+                                  openTasks: { sheet = .tasks }, suggest: startDelegation, connectors: { sheet = .connectors })
+                            .id(session.tag)
+                    } else {
+                        ContentUnavailableView {
+                            Label("今日", systemImage: "sun.max")
+                        } description: {
+                            Text("简报、委托结果和待确认事项会在这里出现。")
+                        } actions: {
+                            Button("开始对话") { tab = .chat }.buttonStyle(.borderedProminent)
+                        }
+                    }
                 }
+                .navigationTitle("今日")
+                .toolbar { commonToolbar }
+            }
+            .tabItem { Label("今日", systemImage: "sun.max") }
+            .tag(Tab.today)
+
+            NavigationStack {
+                ChatView(model: model, signIn: showLogin, history: showHistory,
+                         actions: chatActions, review: { sheet = .review($0) },
+                         connect: { sheet = .connectors })
+                    .navigationTitle("Personal Agent")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        commonToolbar
+                        ToolbarItem(placement: .topBarTrailing) {
+                            if signedIn {
+                                Button("新建对话", systemImage: "square.and.pencil", action: newChat)
+                                    .disabled(model.busy).accessibilityIdentifier("newChat")
+                            }
+                        }
+                    }
+            }
+            .tabItem { Label("对话", systemImage: "bubble") }
+            .tag(Tab.chat)
+
+            NavigationStack {
+                Group {
+                    if let api = account.api, let session = account.session {
+                        ProgressViewPage(api: api, session: session, reloadID: reloadID,
+                                         openWorkflow: { sheet = .workflow($0) }, openTasks: { sheet = .tasks },
+                                         openGoals: { sheet = .goals }, openActions: { sheet = .actions },
+                                         delegate: startDelegation)
+                            .id(session.tag)
+                    } else {
+                        ContentUnavailableView {
+                            Label("还没有委托", systemImage: "list.bullet.rectangle")
+                        } description: {
+                            Text("交给 Agent 的工作会在这里更新进度。")
+                        } actions: {
+                            Button("开始对话") { tab = .chat }.buttonStyle(.borderedProminent)
+                        }
+                    }
+                }
+                .navigationTitle("进展")
+                .toolbar { commonToolbar }
+            }
+            .tabItem { Label("进展", systemImage: "list.bullet.rectangle") }
+            .tag(Tab.progress)
         }
+        .tint(Color.agentGreen)
         .onOpenURL { url in
-            if let id = Self.conversationID(from: url) { pendingConversation = id }
+            if let id = Self.targetID(from: url, host: "conversation") { pendingConversation = id }
+            if let id = Self.targetID(from: url, host: "action") {
+                pendingReview = id
+                if signedIn { openPendingReview() }
+                else { showLogin() }
+            }
         }
         .onChange(of: pendingConversation) { _, id in
             if id != nil { openPendingConversation() }
         }
         .onChange(of: account.session?.tag, initial: true) { previous, current in
             model.stop()
-            // Keep only the unsigned draft. A previous account's data never carries over.
             let draft = previous == nil ? model.draft : ""
             model = ChatViewModel(api: account.api, session: account.session)
             model.draft = draft
-            if sheet == .login && current != nil { sheet = nil }
-            if sheet == .history && current == nil { sheet = nil }
+            chatActions = []
+            if previous != nil {
+                sheet = nil
+                pendingPrompt = nil
+                pendingConversation = nil
+                pendingReview = nil
+            }
+            if sheet?.id == "login" && current != nil { sheet = nil }
             openPendingConversation()
+            reloadID += 1
         }
         .onChange(of: model.busy) { _, busy in
-            if !busy { openPendingConversation() }
+            if !busy {
+                reloadID += 1
+                openPendingConversation()
+            }
+        }
+        .onChange(of: tab) { reloadID += 1 }
+        .onChange(of: phase) { if phase == .active { reloadID += 1 } }
+        .task(id: reloadID) { await loadChatActions() }
+        .confirmationDialog("放弃当前草稿并新建对话？", isPresented: $confirmClear, titleVisibility: .visible) {
+            Button("新建对话", role: .destructive) { clearChat() }
+            Button("保留草稿", role: .cancel) { pendingPrompt = nil }
         }
         .sheet(item: $sheet, onDismiss: {
             if historyAfterLogin && signedIn { sheet = .history }
             historyAfterLogin = false
+            if signedIn { openPendingReview() }
+            reloadID += 1
         }) { panel in
             switch panel {
             case .login:
@@ -62,88 +163,44 @@ struct HomeView: View {
                         }
                 }.presentationDetents([.height(500), .large]).presentationDragIndicator(.visible)
             case .settings: SettingsView()
-            case .history:
+            case .connectors:
+                NavigationStack {
+                    ConnectorCenter().toolbar { Button("完成") { sheet = nil } }
+                }
+            default:
                 if let api = account.api, let session = account.session {
-                    HistoryView(api: api, session: session) { id in
-                        let current = model
-                        Task { await current.open(id) }
+                    switch panel {
+                    case .history: HistoryView(api: api, session: session, select: openConversation)
+                    case .tasks: TasksView(api: api, session: session, select: openConversation)
+                    case .actions: ActionsView(api: api, session: session)
+                    case .goals: GoalsView(api: api, session: session)
+                    case .review(let id): ActionReviewView(api: api, session: session, id: id)
+                    case .workflow(let id): WorkflowDetailView(api: api, session: session, id: id)
+                    default: EmptyView()
                     }
-                }
-            case .today:
-                if let api = account.api, let session = account.session {
-                    TodayView(api: api, session: session, select: { id in
-                        let current = model
-                        Task { await current.open(id) }
-                    }, openTasks: { sheet = .tasks }, openActions: { sheet = .actions })
-                }
-            case .tasks:
-                if let api = account.api, let session = account.session {
-                    TasksView(api: api, session: session) { id in
-                        let current = model
-                        Task { await current.open(id) }
-                    }
-                }
-            case .actions:
-                if let api = account.api, let session = account.session {
-                    ActionsView(api: api, session: session)
-                }
-            case .goals:
-                if let api = account.api, let session = account.session {
-                    GoalsView(api: api, session: session)
-                }
-            case .rules:
-                if let api = account.api, let session = account.session {
-                    MailRulesView(api: api, session: session)
                 }
             }
         }
         .environment(\.mailDigestTarget, $pendingConversation)
     }
 
-    private var header: some View {
-        ZStack {
-            HStack(spacing: 8) {
-                Image("Brand").resizable().frame(width: 25, height: 25).accessibilityHidden(true)
-                Text("Personal Agent").font(.system(.headline, design: .rounded)).lineLimit(1).minimumScaleFactor(0.72)
-            }.padding(.horizontal, 72)
-            HStack {
-                Menu {
-                    Button("新建对话", systemImage: "square.and.pencil") { newChat() }
-                        .disabled(model.busy)
-                    Button("今日", systemImage: "sun.max") { sheet = signedIn ? .today : .login }
-                    Button("定时任务", systemImage: "calendar.badge.clock") { sheet = signedIn ? .tasks : .login }
-                    Button("待确认操作", systemImage: "checkmark.shield") { sheet = signedIn ? .actions : .login }
-                    Button("长期目标", systemImage: "target") { sheet = signedIn ? .goals : .login }
-                    Button("邮件分类规则", systemImage: "line.3.horizontal.decrease.circle") { sheet = signedIn ? .rules : .login }
-                    Button("历史记录", systemImage: "clock.arrow.circlepath") { showHistory() }
-                        .disabled(model.busy)
-                    Divider()
-                    Button("连接器", systemImage: "puzzlepiece.extension") { showConnectors = true }
-                    Button("设置", systemImage: "gearshape") { sheet = .settings }
-                } label: {
-                    Image(systemName: "line.3.horizontal").font(.system(size: 19, weight: .medium))
-                        .frame(width: 44, height: 44).background(.background, in: Circle())
-                }
-                .foregroundStyle(.primary)
-                .accessibilityLabel("菜单").accessibilityIdentifier("chatMenu")
-                Spacer()
-                if signedIn {
-                    Button { newChat() } label: {
-                        Image(systemName: "square.and.pencil").font(.system(size: 19, weight: .medium))
-                            .frame(width: 44, height: 44).background(.background, in: Circle())
-                    }.foregroundStyle(.primary).disabled(model.busy)
-                        .accessibilityLabel("新建对话").accessibilityIdentifier("newChat")
-                } else if account.busy {
-                    ProgressView().frame(width: 56)
-                } else {
-                    Button("登录") { showLogin() }
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 17).frame(height: 40)
-                        .background(.background, in: Capsule()).accessibilityIdentifier("login")
-                }
+    @ToolbarContentBuilder
+    private var commonToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Menu {
+                Button("历史记录", systemImage: "clock.arrow.circlepath", action: showHistory)
+                    .disabled(model.busy)
+                Button("设置", systemImage: "gearshape") { sheet = .settings }
+            } label: {
+                Label("菜单", systemImage: "line.3.horizontal").labelStyle(.iconOnly)
+            }.accessibilityIdentifier("chatMenu")
+        }
+        if !signedIn {
+            ToolbarItem(placement: .topBarTrailing) {
+                if account.busy { ProgressView() }
+                else { Button("登录", action: showLogin).accessibilityIdentifier("login") }
             }
         }
-        .padding(.horizontal, 20).padding(.vertical, 9)
     }
 
     private func showLogin() { sheet = .login }
@@ -153,29 +210,66 @@ struct HomeView: View {
         else { historyAfterLogin = true; showLogin() }
     }
 
+    private func startDelegation(_ prompt: String) {
+        tab = .chat
+        guard !model.busy else { return }
+        pendingPrompt = prompt
+        newChat()
+    }
+
     private func newChat() {
-        if model.draft.isEmpty { model.clear() }
+        if model.draft.isEmpty { clearChat() }
         else { confirmClear = true }
     }
 
-    // personalagent://conversation/<id> — the route Bark notices link to.
-    private static func conversationID(from url: URL) -> String? {
+    private func clearChat() {
+        model.clear()
+        if let pendingPrompt { model.draft = pendingPrompt }
+        pendingPrompt = nil
+        chatActions = []
+    }
+
+    private func openConversation(_ id: String) {
+        guard Webchat.isID(id) else { return }
+        if pendingConversation == id { openPendingConversation() }
+        else { pendingConversation = id }
+    }
+
+    private static func targetID(from url: URL, host: String) -> String? {
         guard url.scheme == "personalagent",
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              parts.host == "conversation" else { return nil }
+              parts.host == host else { return nil }
         let id = parts.path.split(separator: "/").first.map(String.init) ?? ""
         return Webchat.isID(id) ? id : nil
     }
 
-    // A push may arrive before login finishes or while a reply is generating;
-    // keep the target until the chat view can accept it.
     private func openPendingConversation() {
         guard let id = pendingConversation, signedIn, !model.busy, account.api != nil else { return }
         pendingConversation = nil
-        showConnectors = false
         historyAfterLogin = false
         sheet = nil
-        Task { await model.open(id) }
+        tab = .chat
+        chatActions = []
+        let current = model
+        Task { await current.open(id) }
+    }
+
+    private func openPendingReview() {
+        guard signedIn, let id = pendingReview else { return }
+        pendingReview = nil
+        tab = .today
+        sheet = .review(id)
+    }
+
+    private func loadChatActions() async {
+        guard signedIn, let id = model.conversationID, let api = account.api, let session = account.session else { return }
+        do {
+            let actions = try await api.actions(session)
+            guard !Task.isCancelled, model.conversationID == id, account.session?.tag == session.tag else { return }
+            chatActions = actions.filter { $0.source == id && $0.isPending }
+        } catch AgentError.http(401) {
+            if !Task.isCancelled, account.session?.tag == session.tag { account.expire() }
+        } catch {}
     }
 }
 
@@ -188,7 +282,6 @@ private struct SettingsView: View {
         NavigationStack {
             Form {
                 Section("账号") {
-                    LabeledContent("云端服务", value: account.api?.endpoint.origin.host() ?? "未配置")
                     if account.session != nil {
                         Button("退出登录", role: .destructive) { confirmLogout = true }.disabled(account.busy)
                     } else {
@@ -198,10 +291,16 @@ private struct SettingsView: View {
                 }
                 Section {
                     NavigationLink { ConnectorCenter() } label: {
-                        Label("连接器", systemImage: "puzzlepiece.extension")
+                        Label("已连接的应用", systemImage: "puzzlepiece.extension")
+                            .accessibilityIdentifier("connectors")
                     }
-                } footer: {
-                    Text("发送的消息和回复保存在当前云端账号。登录不会自动授予邮箱、日历、提醒事项或健康数据的访问权限。")
+                }
+                Section("通知与隐私") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        Link("iOS 通知与权限", destination: url)
+                    }
+                    Text("对话保存在当前云端账号。连接权限可在对应应用中撤销。")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("设置")

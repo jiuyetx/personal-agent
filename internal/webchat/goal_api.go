@@ -178,7 +178,7 @@ func (s *server) ensureGoalReview(ctx context.Context, st *store, owner int64, r
 	if !ok {
 		return "", errors.New("review schedule has no future fire time")
 	}
-	prompt := fmt.Sprintf("复盘长期目标「%s」（goal_id=%s）。用 goal_list 查看该目标的步骤，用 goal_update 把本周已完成的步骤标记为 done，把明显不再需要的标记为 skipped，并在 note 里写一段简短的进展总结。不要重复提醒已经 done 或 skipped 的步骤。", row.Title, row.ID)
+	prompt := fmt.Sprintf("复盘长期目标「%s」（goal_id=%s）。用 goal_list 查看该目标的步骤，用 goal_update 在 note 里根据已记录的步骤写一段简短的进展总结。不要猜测用户完成了哪些事项，也不要重复提醒已经 done 或 skipped 的步骤。", row.Title, row.ID)
 	id := randomID()
 	sealed, err := st.scheduledSeal(owner, id, schedPayload{Text: prompt})
 	if err != nil {
@@ -212,6 +212,18 @@ func (s *server) updateGoal(ctx context.Context, st *store, owner int64, id, act
 				return out, err
 			}
 			p.ReviewTask = ""
+		}
+		if p.ReviewTask != "" && (status == "paused" || status == "active") {
+			op := "pause"
+			if status == "active" {
+				op = "resume"
+			}
+			if _, err := st.scheduledUpdate(ctx, owner, p.ReviewTask, op); err != nil {
+				if !errors.Is(err, errMissing) {
+					return out, err
+				}
+				p.ReviewTask = ""
+			}
 		}
 		if status == "active" && p.ReviewTask == "" {
 			if reviewID, err := s.ensureGoalReview(ctx, st, owner, row, p); err == nil {
@@ -407,49 +419,36 @@ func (s *server) goalTools(owner int64) []chat.Tool {
 				if decodeStrict(raw, &args) != nil || !validID.MatchString(args.GoalID) {
 					return "", errInvalid
 				}
-				row, p, err := st.goalGet(ctx, owner, args.GoalID)
-				if err != nil {
-					return "", err
-				}
-				if args.StepID != "" {
-					if args.StepStatus != "pending" && args.StepStatus != "done" && args.StepStatus != "skipped" {
-						return "", errInvalid
-					}
-					found := false
-					for i := range p.Steps {
-						if p.Steps[i].ID == args.StepID {
-							p.Steps[i].Status = args.StepStatus
-							found = true
-						}
-					}
-					if !found {
-						return "", errMissing
-					}
-				}
-				status := row.Status
+				action := ""
 				if args.Status != "" {
+					row, _, err := st.goalGet(ctx, owner, args.GoalID)
+					if err != nil {
+						return "", err
+					}
 					switch args.Status {
-					case "active", "paused", "done", "archived":
-						status = args.Status
+					case "active":
+						action = "resume"
+						if row.Status == "done" || row.Status == "archived" {
+							action = "reopen"
+						}
+					case "paused":
+						action = "pause"
+					case "done":
+						action = "done"
+					case "archived":
+						action = "archive"
 					default:
 						return "", errInvalid
 					}
+					if args.StepID != "" || args.StepStatus != "" || strings.TrimSpace(args.Note) != "" {
+						return "", errInvalid
+					}
 				}
-				if strings.TrimSpace(args.Note) != "" {
-					p.Note = strings.TrimSpace(args.Note)
-				}
-				sealed, err := st.goalSeal(owner, args.GoalID, p)
+				goal, err := s.updateGoal(ctx, st, owner, args.GoalID, action, args.StepID, args.StepStatus, args.Note)
 				if err != nil {
 					return "", err
 				}
-				allow := "'active','paused','done','archived'"
-				if args.StepID != "" {
-					allow = "'active','paused'"
-				}
-				if _, err := st.goalSave(ctx, owner, args.GoalID, status, sealed, allow); err != nil {
-					return "", err
-				}
-				return fmt.Sprintf("Goal %s updated.", row.Title), nil
+				return fmt.Sprintf("Goal %s updated.", goal.Title), nil
 			},
 		},
 	}

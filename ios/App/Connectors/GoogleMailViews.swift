@@ -64,6 +64,7 @@ struct GoogleMailbox: View {
     @State private var next = ""
     @State private var busy = false
     @State private var writing = false
+    @State private var reviewingRules = false
     @State private var problem: String?
     @State private var notice: String?
     @State private var category: String?
@@ -159,8 +160,20 @@ struct GoogleMailbox: View {
         .onSubmit(of: .search) { setQuery(search) }
         .onChange(of: search) { if search.isEmpty && !busy && !Self.filters.contains(query) { setQuery("in:inbox") } }
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu("Gmail 设置", systemImage: "ellipsis.circle") {
+                    Button("分类规则", systemImage: "line.3.horizontal.decrease.circle") { reviewingRules = true }
+                }
+            }
             if api.link.canManage {
-                Button("写邮件", systemImage: "square.and.pencil") { writing = true }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("写邮件", systemImage: "square.and.pencil") { writing = true }
+                }
+            }
+        }
+        .sheet(isPresented: $reviewingRules, onDismiss: { Task { await refreshMailbox() } }) {
+            if let webchat = api.account.api, let session = api.account.session {
+                MailRulesView(api: webchat, session: session)
             }
         }
         .sheet(isPresented: $writing) {

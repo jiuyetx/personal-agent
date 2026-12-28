@@ -166,7 +166,7 @@ func (s *store) scheduledUpdate(ctx context.Context, owner int64, id, action str
 	return x, err
 }
 
-// scheduledAdvance moves a claimed task to its next slot (or a terminal
+// scheduledAdvance records an unsuccessful run and moves the task to its next slot (or a terminal
 // status) inside the owner's scope. It only applies while the task is still
 // active, so a user cancel during execution is never resurrected.
 func (s *store) scheduledAdvance(ctx context.Context, owner int64, id string, fireAt time.Time, next time.Time, terminal string) error {
@@ -178,13 +178,11 @@ func (s *store) scheduledAdvance(ctx context.Context, owner int64, id string, fi
 			status = "active"
 		}
 		tag, err := tx.Exec(ctx, `UPDATE webchat.scheduled
-			SET status=$3, next_run_at=$4, last_run_at=$5, runs=runs+1, claimed_until=NULL
-			WHERE owner_id=$1 AND id=$2 AND status='active'`,
+			SET status=$3, next_run_at=$4, last_run_at=$5, last_error_at=now(), runs=runs+1, claimed_until=NULL
+			WHERE owner_id=$1 AND id=$2 AND status='active' AND next_run_at=$5`,
 			owner, id, status, next.UTC(), fireAt.UTC())
 		if err == nil && tag.RowsAffected() == 0 {
-			// The task was cancelled or finished while the worker ran; just
-			// release the claim.
-			_, err = tx.Exec(ctx, `UPDATE webchat.scheduled SET claimed_until=NULL WHERE owner_id=$1 AND id=$2`, owner, id)
+			return errConflict
 		}
 		return err
 	})
@@ -200,12 +198,11 @@ func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv stri
 	data := s.aead.Seal(nil, nil, plain, binding(owner, conv, t.Revision))
 	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		var active bool
-		if err := tx.QueryRow(ctx, `SELECT status='active' FROM webchat.scheduled WHERE owner_id=$1 AND id=$2 FOR UPDATE`, owner, id).Scan(&active); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT status='active' AND next_run_at=$3 AND conversation_id=$4 FROM webchat.scheduled WHERE owner_id=$1 AND id=$2 FOR UPDATE`, owner, id, fireAt.UTC(), conv).Scan(&active); err != nil {
 			return err
 		}
 		if !active {
-			_, err := tx.Exec(ctx, `UPDATE webchat.scheduled SET claimed_until=NULL WHERE owner_id=$1 AND id=$2`, owner, id)
-			return err
+			return errConflict
 		}
 		status := "active"
 		if terminal != "" {
@@ -229,8 +226,21 @@ func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv stri
 			return err
 		}
 		_, err = tx.Exec(ctx, `UPDATE webchat.scheduled
-			SET status=$3, next_run_at=$4, last_run_at=$5, runs=runs+1, claimed_until=NULL
+			SET status=$3, next_run_at=$4, last_run_at=$5, last_delivery_at=now(), runs=runs+1, claimed_until=NULL
 			WHERE owner_id=$1 AND id=$2`, owner, id, status, next.UTC(), fireAt.UTC())
 		return err
 	})
+}
+
+func (s *store) scheduledReschedule(ctx context.Context, owner int64, id, spec string, next time.Time) (schedRow, error) {
+	var row schedRow
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		return scanSched(tx.QueryRow(ctx, `UPDATE webchat.scheduled SET spec=$3,next_run_at=$4,claimed_until=NULL
+			WHERE owner_id=$1 AND id=$2 AND status IN ('active','paused')
+			RETURNING `+schedFields, owner, id, spec, next.UTC()), &row)
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errMissing
+	}
+	return row, err
 }

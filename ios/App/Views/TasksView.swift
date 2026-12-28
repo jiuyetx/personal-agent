@@ -134,7 +134,17 @@ private struct ScheduleEditor: View {
     let saved: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var kind = "reminder"
-    @State private var when = ""
+    @State private var frequency = "once"
+    @State private var time = Date.now.addingTimeInterval(3600)
+    private let beijing = TimeZone(secondsFromGMT: 8 * 3600)!
+
+    private var expression: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = beijing
+        formatter.dateFormat = frequency == "once" ? "yyyy-MM-dd HH:mm" : "HH:mm"
+        return frequency + " " + formatter.string(from: time)
+    }
     @State private var text = ""
     @State private var busy = false
     @State private var problem: String?
@@ -147,12 +157,22 @@ private struct ScheduleEditor: View {
                         Text("提醒（原样发送）").tag("reminder")
                         Text("执行（AI 处理后回复）").tag("prompt")
                     }
-                    TextField("时间，如 in 30m、every 2h、@daily 08:30、@weekdays 09:00、0 9 * * mon-fri", text: $when)
-                        .autocorrectionDisabled()
+                    Picker("重复", selection: $frequency) {
+                        Text("仅一次").tag("once")
+                        Text("每天").tag("@daily")
+                        Text("工作日").tag("@weekdays")
+                    }
+                    if frequency == "once" {
+                        DatePicker("执行时间", selection: $time, in: Date.now...)
+                            .environment(\.timeZone, beijing)
+                    } else {
+                        DatePicker("执行时间", selection: $time, displayedComponents: .hourAndMinute)
+                            .environment(\.timeZone, beijing)
+                    }
                     TextField(kind == "prompt" ? "要执行的指令" : "提醒内容", text: $text, axis: .vertical)
                         .lineLimit(3...6)
                 } footer: {
-                    Text("时间均按北京时间。也支持 once 2026-01-05 09:00 和五字段 cron。执行任务会在绑定的对话里运行。")
+                    Text("执行时间按北京时间显示。也可以在对话中委托更复杂的周期任务。")
                 }
                 if let problem { Text(problem).foregroundStyle(.secondary) }
             }
@@ -162,7 +182,7 @@ private struct ScheduleEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("创建") { Task { await create() } }
-                        .disabled(busy || when.trimmingCharacters(in: .whitespaces).isEmpty || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .interactiveDismissDisabled(busy)
@@ -175,7 +195,7 @@ private struct ScheduleEditor: View {
         defer { busy = false }
         do {
             _ = try await api.createSchedule(session, kind: kind,
-                                             when: when.trimmingCharacters(in: .whitespaces),
+                                             when: expression,
                                              text: text.trimmingCharacters(in: .whitespacesAndNewlines))
             saved()
             dismiss()

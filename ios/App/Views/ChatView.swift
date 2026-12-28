@@ -6,7 +6,9 @@ struct ChatView: View {
     let model: ChatViewModel
     let signIn: () -> Void
     let history: () -> Void
-    let connectors: () -> Void
+    let actions: [PendingAction]
+    let review: (String) -> Void
+    let connect: () -> Void
     @State private var atBottom = true
     @FocusState private var focused: Bool
 
@@ -43,13 +45,20 @@ struct ChatView: View {
         }
     }
 
+    private var needsConnection: Bool {
+        guard !model.generating, let answer = model.turns.last?.answer.lowercased() else { return false }
+        return ["连接 gmail", "连接邮箱", "连接 google", "连接日历", "connect gmail", "connect your"].contains {
+            answer.contains($0)
+        }
+    }
+
     private var introduction: some View {
         GeometryReader { bounds in
             ScrollView {
                 VStack(spacing: 0) {
                     Spacer(minLength: 12)
                     if bounds.size.height > 365 { AgentAvatar().padding(.bottom, 26) }
-                    Text("今天想聊点什么？")
+                    Text("有什么可以交给我？")
                         .font(.system(.title, design: .rounded, weight: .semibold))
                         .multilineTextAlignment(.center)
                     if model.draft.isEmpty {
@@ -110,6 +119,18 @@ struct ChatView: View {
                         exchange(turn.question, turn.answer).id(turn.id)
                     }
                     if model.generating { exchange(model.question, model.partial) }
+                    ForEach(actions) { action in
+                        Button { review(action.id) } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Label("查看待确认操作", systemImage: "checkmark.shield").font(.headline)
+                                Text(action.summary).font(.subheadline).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.bordered)
+                    }
+                    if needsConnection {
+                        Button("连接所需应用", systemImage: "link", action: connect)
+                            .buttonStyle(.bordered)
+                    }
                     Color.clear.frame(height: 1).id("end")
                         .onAppear { atBottom = true }
                         .onDisappear { atBottom = false }
@@ -154,12 +175,7 @@ struct ChatView: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 5) {
-                Button("连接器", systemImage: "puzzlepiece.extension") {
-                    focused = false
-                    connectors()
-                }.font(.system(size: 21)).labelStyle(.iconOnly).frame(width: 44, height: 46)
-                    .contentShape(Rectangle()).accessibilityIdentifier("connectors")
-                TextField("发送消息", text: $model.draft, axis: .vertical)
+                TextField("交给 Agent…", text: $model.draft, axis: .vertical)
                     .lineLimit(1...6).padding(.vertical, 12)
                     .focused($focused).disabled(model.busy)
                     .accessibilityIdentifier("messageInput")

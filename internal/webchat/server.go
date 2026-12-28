@@ -33,8 +33,8 @@ type Config struct {
 	Model, OllamaURL, TraceDir       string
 	// Bark* configure proactive push delivery to the iOS app. Notices are
 	// produced inside this process only; there is no ingest endpoint.
-	BarkDeviceKey, BarkServer string
-	BarkGroup, BarkURL        string
+	BarkDeviceKey, BarkServer     string
+	BarkGroup, BarkURL, BarkOwner string
 }
 
 type server struct {
@@ -60,7 +60,8 @@ type server struct {
 	deviceCalls map[string]deviceCall
 	// notifier fans proactive notices out to the configured push provider
 	// (Bark). nil disables pushes.
-	notifier notify.Notifier
+	notifier  notify.Notifier
+	barkOwner int64
 }
 
 // No environment proxy, cookie jar or cross-origin redirect for either client.
@@ -70,6 +71,10 @@ func client(timeout time.Duration) *http.Client {
 }
 
 func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
+	barkOwner, err := c.barkRecipient()
+	if err != nil {
+		return nil, nil, err
+	}
 	origin, err := url.Parse(c.Origin)
 	if c.OperatorID >= socialOwnerBase || err != nil || origin.Scheme != "https" || origin.Hostname() == "" || c.Origin != "https://"+origin.Host || c.ClientID == "" || c.ClientSecret == "" {
 		return nil, nil, errors.New("invalid origin or GitHub credentials")
@@ -106,7 +111,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		auth:   authn,
 		social: newSocialLogin(c, db, client(12*time.Second)),
 		store:  db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
-		journal: j, active: make(map[int64]bool), notifier: push,
+		journal: j, active: make(map[int64]bool), notifier: push, barkOwner: barkOwner,
 	}
 	if (c.GoogleClientID == "") != (c.GoogleSecret == "") {
 		db.db.Close()
@@ -167,6 +172,9 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/scheduled", s.scheduled)
 	mux.HandleFunc("POST /v1/scheduled/{id}", s.scheduled)
 	mux.HandleFunc("GET /v1/today", s.today)
+	mux.HandleFunc("GET /v1/feed", s.feedAPI)
+	mux.HandleFunc("POST /v1/feed", s.feedAPI)
+	mux.HandleFunc("GET /v1/actions/{id}", s.actionsAPI)
 	mux.HandleFunc("GET /v1/actions", s.actionsAPI)
 	mux.HandleFunc("POST /v1/actions/{id}", s.actionsAPI)
 	mux.HandleFunc("GET /v1/mail-rules", s.mailRulesAPI)

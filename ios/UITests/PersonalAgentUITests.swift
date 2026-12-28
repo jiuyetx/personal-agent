@@ -66,10 +66,14 @@ final class PersonalAgentUITests: XCTestCase {
         add(photo)
     }
 
-    func testChatFirstAndSignInOptions() {
+    func testTodayFirstAndSignInOptions() {
         let app = launch()
         XCTAssertTrue(app.buttons["login"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars["今日"].exists)
+        XCTAssertTrue(app.tabBars.buttons["进展"].exists)
+        app.tabBars.buttons["对话"].tap()
         XCTAssertTrue(app.textFields["messageInput"].exists || app.textViews["messageInput"].exists)
+        XCTAssertFalse(app.buttons["connectors"].exists)
         XCTAssertFalse(app.buttons["sendMessage"].isEnabled)
         XCTAssertFalse(app.buttons["deviceChat"].exists)
         XCTAssertFalse(app.buttons["newNote"].exists)
@@ -87,6 +91,8 @@ final class PersonalAgentUITests: XCTestCase {
 
     func testUnsignedDraftSurvivesLoginDismissal() {
         let app = launch()
+        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: 10))
+        app.tabBars.buttons["对话"].tap()
         let prompt = "帮我安排今天的工作"
         XCTAssertTrue(app.buttons[prompt].waitForExistence(timeout: 10))
         app.buttons[prompt].tap()
@@ -134,8 +140,12 @@ final class PersonalAgentUITests: XCTestCase {
 extension PersonalAgentUITests {
     private func catalog() -> XCUIApplication {
         let app = launch()
+        let menu = app.buttons["chatMenu"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        menu.tap()
+        app.buttons["设置"].tap()
         let button = app.buttons["connectors"]
-        XCTAssertTrue(button.waitForExistence(timeout: 10))
+        XCTAssertTrue(button.waitForExistence(timeout: 5))
         button.tap()
         XCTAssertTrue(app.navigationBars["连接器"].waitForExistence(timeout: 5))
         return app

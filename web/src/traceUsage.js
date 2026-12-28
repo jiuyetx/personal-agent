@@ -1,5 +1,16 @@
 import { isTask } from './traceActivity.js'
 
+const failures = {
+  budget: '预算拦截', busy: '服务繁忙', not_ready: '模型未就绪', upstream: '上游异常',
+  interrupted: '输出中断', timeout: '请求超时', cancelled: '请求取消',
+  offline: '服务离线', invalid: '格式无效',
+}
+
+export function callStatus(call) {
+  if (call.ok) return '成功'
+  return Object.hasOwn(failures, call.failure) ? failures[call.failure] : '调用失败'
+}
+
 // A blocked attempt never reached the provider. A legacy trace with no usage
 // counters is unknown, even when its inference span completed successfully.
 export function callTokens(call) {
@@ -57,6 +68,10 @@ export const stages = {
   validate: '参数校验',
   admission: '并发检查',
   history: '会话准备',
+  memory: '读取记忆',
+  'memory.remember': '保存记忆',
+  'tools.loop': '工具循环',
+  'device.roundtrip': '设备往返',
   'ollama.chat': '模型推理',
   commit: '保存对话',
   'task.render': '生成结果',

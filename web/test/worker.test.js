@@ -64,7 +64,9 @@ test('task management only forwards supported routes, preserving the session bin
       ['/v1/scheduled',['GET','POST']], ['/v1/scheduled/'+id,['POST']], ['/v1/today',['GET']],
       ['/v1/actions',['GET']], ['/v1/actions/'+id,['POST']],
       ['/v1/mail-rules',['GET','POST']], ['/v1/mail-rules/'+id,['DELETE']],
-      ['/v1/goals',['GET','POST']], ['/v1/goals/'+id,['GET','POST']]]) {
+      ['/v1/goals',['GET','POST']], ['/v1/goals/'+id,['GET','POST']],
+      ['/v1/workflows',['GET','POST']], ['/v1/workflows/'+id,['GET','POST']], ['/v1/workflow-metrics',['GET']],
+      ['/v1/knowledge',['GET','POST']], ['/v1/knowledge/'+id,['GET','DELETE']]]) {
     for (const method of methods) {
       assert.equal((await send(method, path)).status, 204)
       assert.equal(forwarded.at(-1), method + ' ' + path)
@@ -72,10 +74,10 @@ test('task management only forwards supported routes, preserving the session bin
   }
   assert.equal((await send('DELETE','/v1/tasks')).status, 405)
   assert.equal((await send('GET','/v1/grants')).status, 405)
-  for (const path of ['/v1/grants/other', '/v1/tasks/other', '/v1/tasks/'+id+'/approve']) {
+  for (const path of ['/v1/grants/other', '/v1/tasks/other', '/v1/tasks/'+id+'/approve', '/v1/workflows/' + id + '/retry', '/v1/knowledge/not-an-id']) {
     assert.equal((await send('POST',path)).status, 404)
   }
-  assert.equal(forwarded.length, 26)
+  assert.equal(forwarded.length, 35)
 })
 
 test('Google connectors use an exact route allowlist, no asset fallback or automatic redirects', async t => {

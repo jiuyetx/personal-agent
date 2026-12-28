@@ -7,6 +7,7 @@ import {
 import { request, streamChat, explain } from './api'
 import Message from './Message'
 import Tasks from './Tasks'
+import Workflows from './Workflows'
 
 const suggestions = [
   [Lightbulb, '探索新知识', '用生活中的例子，帮我理解'],
@@ -85,6 +86,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
   const [phase, setPhase] = useState('')
   const [error, setError] = useState('')
   const [tasksOpen, setTasksOpen] = useState(false)
+  const [workflowsOpen, setWorkflowsOpen] = useState(false)
   const [deleting, setDeleting] = useState('')
   const [pendingTurn, setPendingTurn] = useState(null)
   const [sidebar, setSidebar] = useState(() => matchMedia('(min-width: 761px)').matches)
@@ -277,6 +279,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
         <header>
           {!sidebar && <button aria-label="打开导航" onClick={() => setSidebar(true)}><Menu size={20}/></button>}
           <span>{current?.title || (active ? '历史对话' : '新对话')}</span>
+          <button className="pa-task-open" aria-haspopup="dialog" onClick={() => setWorkflowsOpen(true)}>工作流</button>
           <button className="pa-task-open" aria-haspopup="dialog" onClick={() => setTasksOpen(true)}><ListChecks size={17}/>任务与授权</button>
           <button aria-label="新建对话" onClick={() => select('')}><SquarePen size={18}/></button>
         </header>
@@ -320,6 +323,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
           </div>
         </div>
       </main>
+      {workflowsOpen && <Workflows session={session} onUnauthorized={onUnauthorized} close={() => setWorkflowsOpen(false)}/>}
       {tasksOpen && <Tasks session={session} onUnauthorized={onUnauthorized} close={() => setTasksOpen(false)}
         conversations={list} active={active} revision={!busy && turns.at(-1)?.revision}/>}
       {deleting && <ConfirmDelete close={() => setDeleting('')} remove={remove}/>}

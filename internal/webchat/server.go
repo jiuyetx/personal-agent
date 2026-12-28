@@ -120,8 +120,10 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		stopDigest = s.startDigestWorker(db)
 	}
 	stopScheduler := s.startScheduler()
+	stopWorkflows := s.startWorkflows(db)
 	return s.routes(), func() {
 		stopScheduler()
+		stopWorkflows()
 		stopDigest()
 		db.db.Close()
 	}, nil
@@ -174,6 +176,12 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("POST /v1/goals", s.goalsAPI)
 	mux.HandleFunc("GET /v1/goals/{id}", s.goalsAPI)
 	mux.HandleFunc("POST /v1/goals/{id}", s.goalsAPI)
+	for _, route := range []string{"GET /v1/workflows", "POST /v1/workflows", "GET /v1/workflows/{id}", "POST /v1/workflows/{id}", "GET /v1/workflow-metrics"} {
+		mux.HandleFunc(route, s.workflowsAPI)
+	}
+	for _, route := range []string{"GET /v1/knowledge", "POST /v1/knowledge", "GET /v1/knowledge/{id}", "DELETE /v1/knowledge/{id}"} {
+		mux.HandleFunc(route, s.knowledgeAPI)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		privateHeaders(w)
 		mux.ServeHTTP(w, r)

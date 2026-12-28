@@ -1,0 +1,18 @@
+.pw-dialog { width: min(670px, 96vw) }
+.pw-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--edge); padding-bottom: 10px }
+.pw-dialog button[aria-pressed=true] { background: #d6e8de; color: var(--accent) }
+.pw-form { display: grid; gap: 12px }
+.pw-form label, .pw-picker { display: grid; gap: 5px }
+.pw-form .pw-inline { display: flex; align-items: center }
+.pw-form button { justify-self: start }
+.pw-dialog select, .pw-dialog input:not([type=checkbox]) {
+  width: 100%; min-width: 0; color: inherit; background: #fff; border: 1px solid var(--edge);
+  border-radius: 8px; padding: 7px; font: inherit;
+}
+.pw-picker { margin-top: 20px }
+.pw-body .pw-error { color: #a33b28 }
+.pw-steps { padding-left: 22px; line-height: 1.9 }
+.pw-steps small { margin-left: 4px }
+.pw-artifact { padding: 8px 0; border-bottom: 1px solid var(--edge) }
+.pw-artifact summary { cursor: pointer }
+.pw-text { white-space: pre-wrap }

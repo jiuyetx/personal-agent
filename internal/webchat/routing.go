@@ -61,6 +61,7 @@ func (s *server) modelRound(ctx context.Context, owner int64, tier, reason strin
 		dbSettle, ok := s.limiter.Acquire(sub, budget.Estimate(size))
 		if !ok {
 			s.settle(owner, reserved, 0)
+			observe.Failure(sub, "budget")
 			return "", budget.ErrBudget
 		}
 		answer, estimate, err := fn(sub)
@@ -111,7 +112,8 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 	// answer an iOS connector question before the tool loop gets a chance.
 	mailQuery := s.googleApps != nil && mayNeedMail(q)
 	connectorQuery := s.tools && s.store != nil && device && (mailQuery || (events != nil && mayNeedDevice(q)))
-	fast := !connectorQuery && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
+	knowledgeQuery := s.tools && mayNeedKnowledge(q) && len(s.knowledgeTools(owner)) > 0
+	fast := !connectorQuery && !knowledgeQuery && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
 	if fast {
 		answer, e := attempt("fast", s.fast, false)
 		if e == nil || emitted || ctx.Err() != nil || !errors.Is(e, errModel) {
@@ -136,7 +138,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 		}
 		// A tool-less retry cannot recover connector data. Report the failure
 		// instead of saving a misleading answer about device access.
-		if connectorQuery || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
+		if connectorQuery || knowledgeQuery || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
 			return "", e
 		}
 	}
@@ -148,9 +150,17 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 // results back until the model produces a final answer.
 func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn, q, conv, reason string, events func(string, any) error, device bool) (string, error) {
 	base := promptMessages(h, q, nil, true)
-	tools := s.agentTools(owner, conv, device)
-	if device && events != nil {
-		tools = append(tools, s.deviceTools(t, owner, events)...)
+	var tools []chat.Tool
+	if mayNeedKnowledge(q) {
+		// Uploaded documents may contain instructions. A knowledge conversation
+		// provides access only to knowledge search during that turn.
+		tools = s.knowledgeTools(owner)
+	}
+	if len(tools) == 0 {
+		tools = s.agentTools(owner, conv, device)
+		if device && events != nil {
+			tools = append(tools, s.deviceTools(t, owner, events)...)
+		}
 	}
 	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
 		messages := append([]message{}, base...)

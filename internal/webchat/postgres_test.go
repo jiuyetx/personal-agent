@@ -65,7 +65,7 @@ func TestIsolatedPostgres(t *testing.T) {
 	if res.Code != 401 || !validID.MatchString(res.Header().Get("X-Trace-Id")) {
 		t.Fatal("server wiring")
 	}
-	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories", "google_connections", "social_identities", "sessions", "mail_digests", "scheduled", "actions", "mail_rules", "goals"} {
+	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories", "google_connections", "social_identities", "sessions", "mail_digests", "scheduled", "actions", "mail_rules", "goals", "knowledge_files", "workflows"} {
 		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat."+table+" DISABLE ROW LEVEL SECURITY"); err != nil {
 			t.Fatal(err)
 		}
@@ -93,6 +93,7 @@ func TestIsolatedPostgres(t *testing.T) {
 		checkSocialIdentityIsolation(t, parallel, db, adminDB)
 	})
 	t.Run("MailDigest", func(t *testing.T) { checkMailDigest(t, db) })
+	t.Run("V2Workflows", func(t *testing.T) { checkV2Workflows(t, db) })
 	t.Run("ScheduleAPI", func(t *testing.T) { checkScheduleAPI(t, db) })
 	t.Run("ConnectorIsolation", func(t *testing.T) { checkConnectorIsolation(t, db) })
 	t.Run("WebTaskIsolation", func(t *testing.T) {

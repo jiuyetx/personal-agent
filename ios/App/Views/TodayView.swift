@@ -14,6 +14,7 @@ struct TodayView: View {
     let session: CloudSession
     let select: (String) -> Void
     let openTasks: () -> Void
+    var openActions: (() -> Void)? = nil
 
     private var beijing: TimeZone { TimeZone(secondsFromGMT: 8 * 3600)! }
 
@@ -43,6 +44,13 @@ struct TodayView: View {
                             Section {
                                 Button(action: openTasks) {
                                     Label("全部定时任务（\(info.tasks)）", systemImage: "calendar.badge.clock")
+                                }
+                            }
+                        }
+                        if let openActions {
+                            Section {
+                                Button(action: openActions) {
+                                    Label("待确认的 Agent 操作", systemImage: "checkmark.shield")
                                 }
                             }
                         }

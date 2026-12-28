@@ -107,6 +107,9 @@ func (s *server) digestPage(ctx context.Context, db *store, job digestJob) error
 		return err
 	}
 	box := mailbox{api: service, rec: rec, owner: job.owner}
+	if rules, err := db.mailRules(ctx, job.owner); err == nil {
+		box.rules = rules
+	}
 	start := job.cutoff.Add(-24 * time.Hour)
 	// Widen the lower bound by one second, then enforce [start,end) in
 	// milliseconds, including mail received at exactly 08:30:00.

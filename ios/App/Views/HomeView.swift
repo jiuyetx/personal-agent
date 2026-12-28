@@ -7,6 +7,7 @@ struct HomeView: View {
     @State private var showConnectors = false
     @State private var confirmClear = false
     @State private var historyAfterLogin = false
+    @State private var pendingConversation: String?
 
     private enum Panel: String, Identifiable {
         case login, settings, history
@@ -26,6 +27,12 @@ struct HomeView: View {
                     Button("新建对话", role: .destructive) { model.clear() }
                 }
         }
+        .onOpenURL { url in
+            if let id = Self.conversationID(from: url) { pendingConversation = id }
+        }
+        .onChange(of: pendingConversation) { _, id in
+            if id != nil { openPendingConversation() }
+        }
         .onChange(of: account.session?.tag, initial: true) { previous, current in
             model.stop()
             // Keep only the unsigned draft. A previous account's data never carries over.
@@ -34,6 +41,10 @@ struct HomeView: View {
             model.draft = draft
             if sheet == .login && current != nil { sheet = nil }
             if sheet == .history && current == nil { sheet = nil }
+            openPendingConversation()
+        }
+        .onChange(of: model.busy) { _, busy in
+            if !busy { openPendingConversation() }
         }
         .sheet(item: $sheet, onDismiss: {
             if historyAfterLogin && signedIn { sheet = .history }
@@ -60,6 +71,7 @@ struct HomeView: View {
                 }
             }
         }
+        .environment(\.mailDigestTarget, $pendingConversation)
     }
 
     private var header: some View {
@@ -113,6 +125,26 @@ struct HomeView: View {
     private func newChat() {
         if model.draft.isEmpty { model.clear() }
         else { confirmClear = true }
+    }
+
+    // personalagent://conversation/<id> — the route Bark notices link to.
+    private static func conversationID(from url: URL) -> String? {
+        guard url.scheme == "personalagent",
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.host == "conversation" else { return nil }
+        let id = parts.path.split(separator: "/").first.map(String.init) ?? ""
+        return Webchat.isID(id) ? id : nil
+    }
+
+    // A push may arrive before login finishes or while a reply is generating;
+    // keep the target until the chat view can accept it.
+    private func openPendingConversation() {
+        guard let id = pendingConversation, signedIn, !model.busy, account.api != nil else { return }
+        pendingConversation = nil
+        showConnectors = false
+        historyAfterLogin = false
+        sheet = nil
+        Task { await model.open(id) }
     }
 }
 

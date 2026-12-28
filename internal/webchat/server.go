@@ -17,6 +17,7 @@ import (
 
 	"personal-agent/internal/budget"
 	"personal-agent/internal/chat"
+	"personal-agent/internal/notify"
 	"personal-agent/internal/observe"
 	"personal-agent/internal/policy"
 )
@@ -30,6 +31,10 @@ type Config struct {
 	DatabaseURL                      string
 	Key                              []byte
 	Model, OllamaURL, TraceDir       string
+	// Bark* configure proactive push delivery to the iOS app. Notices are
+	// produced inside this process only; there is no ingest endpoint.
+	BarkDeviceKey, BarkServer string
+	BarkGroup, BarkURL        string
 }
 
 type server struct {
@@ -53,6 +58,9 @@ type server struct {
 	// deviceCalls holds in-flight client-executed tool calls keyed by request
 	// ID. Entries exist only while a streaming chat waits for the iOS app.
 	deviceCalls map[string]deviceCall
+	// notifier fans proactive notices out to the configured push provider
+	// (Bark). nil disables pushes.
+	notifier notify.Notifier
 }
 
 // No environment proxy, cookie jar or cross-origin redirect for either client.
@@ -87,13 +95,18 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		db.db.Close()
 		return nil, nil, err
 	}
+	push, err := c.notifier()
+	if err != nil {
+		db.db.Close()
+		return nil, nil, err
+	}
 	s := &server{
 		operatorID: c.OperatorID, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), dailyLimit: limit,
 		tools:  os.Getenv("WEBCHAT_NO_TOOLS") == "",
 		auth:   authn,
 		social: newSocialLogin(c, db, client(12*time.Second)),
 		store:  db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
-		journal: j, active: make(map[int64]bool),
+		journal: j, active: make(map[int64]bool), notifier: push,
 	}
 	if (c.GoogleClientID == "") != (c.GoogleSecret == "") {
 		db.db.Close()
@@ -101,6 +114,10 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	if c.GoogleClientID != "" {
 		s.googleApps = newGooglePlugin(c, db)
+		// Open's context only covers startup. Stop the worker before closing
+		// the pool, including when a page or a model call is in flight.
+		stop := s.startDigestWorker(db)
+		return s.routes(), func() { stop(); db.db.Close() }, nil
 	}
 	return s.routes(), db.db.Close, nil
 }

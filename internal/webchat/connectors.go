@@ -161,6 +161,15 @@ func (s *server) connectorOperation(ctx context.Context, owner int64, session, o
 		return nil, errMissing
 	}
 	rec := rows[0]
+	if op == "digest" {
+		if rec.Account.Kind != "gmail" {
+			return nil, errDenied
+		}
+		if in.Action == "on" && rec.ClientID != g.config.ClientID {
+			return nil, errGoogleLogin
+		}
+		return s.store.digestSetting(ctx, owner, rec, in.Action)
+	}
 	if op == "disconnect" {
 		if err := g.db.deleteConnection(ctx, owner, rec); err != nil {
 			return nil, err
@@ -189,22 +198,9 @@ func (s *server) connectorOperation(ctx context.Context, owner int64, session, o
 	if (op == "events" || op == "createEvent") != (rec.Account.Kind == "calendar") {
 		return nil, errDenied
 	}
-	if rec.ClientID != g.config.ClientID {
-		return nil, errGoogleLogin
-	}
-	if !rec.Token.Valid() {
-		tok, e := g.config.TokenSource(ctx, rec.Token).Token()
-		if e != nil {
-			var retrieve *oauth2.RetrieveError
-			if errors.As(e, &retrieve) && retrieve.ErrorCode == "invalid_grant" {
-				return nil, errGoogleLogin
-			}
-			return nil, errModel
-		}
-		rec.Token = tok
-		if e = g.db.saveConnection(ctx, owner, rec); e != nil {
-			return nil, e
-		}
+	rec, err = g.refresh(ctx, owner, rec)
+	if err != nil {
+		return nil, err
 	}
 	c := g.authorized(rec.Token)
 	if rec.Account.Kind == "calendar" {
@@ -246,6 +242,27 @@ func (s *server) connectorOperation(ctx context.Context, owner int64, session, o
 		return g.send(ctx, box, in.Ticket)
 	}
 	return nil, errInvalid
+}
+
+func (g *googlePlugin) refresh(ctx context.Context, owner int64, rec grantRecord) (grantRecord, error) {
+	if rec.ClientID != g.config.ClientID {
+		return rec, errGoogleLogin
+	}
+	if !rec.Token.Valid() {
+		tok, e := g.config.TokenSource(ctx, rec.Token).Token()
+		if e != nil {
+			var retrieve *oauth2.RetrieveError
+			if errors.As(e, &retrieve) && retrieve.ErrorCode == "invalid_grant" {
+				return rec, errGoogleLogin
+			}
+			return rec, errModel
+		}
+		rec.Token = tok
+		if e = g.db.saveConnection(ctx, owner, rec); e != nil {
+			return rec, e
+		}
+	}
+	return rec, nil
 }
 
 func (g *googlePlugin) authorized(t *oauth2.Token) *http.Client {

@@ -82,6 +82,11 @@ func (s *server) modelRound(ctx context.Context, owner int64, tier, reason strin
 	return text, err
 }
 
+// Match the stateless, tool-free request accepted by cmd/webchat-model.
+func oneShotPayload(model string, messages []message, stream bool) ([]byte, error) {
+	return json.Marshal(map[string]any{"model": model, "messages": messages, "stream": stream, "think": false, "options": map[string]int{"num_predict": 2048}})
+}
+
 func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q, conv string, emit func(string) error, events func(string, any) error, device bool) (string, error) {
 	ctx = observe.New(ctx, "web", t.ID, t.Start)
 	defer func() { t.Calls = observe.Snapshot(ctx, 200).Calls }()
@@ -93,7 +98,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 		emit = func(delta string) error { emitted = true; return send(delta) }
 	}
 	attempt := func(tier, model string, fallback bool) (string, error) {
-		body, err := json.Marshal(map[string]any{"model": model, "messages": messages, "stream": emit != nil, "think": false, "options": map[string]int{"num_predict": 2048}})
+		body, err := oneShotPayload(model, messages, emit != nil)
 		if err != nil {
 			return "", errModel
 		}

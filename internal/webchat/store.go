@@ -33,6 +33,7 @@ type turn struct {
 }
 
 type storage interface {
+	digestSetting(context.Context, int64, grantRecord, string) (digestStatus, error)
 	listTasks(context.Context, int64) (taskList, error)
 	taskDetail(context.Context, int64, string) (task, error)
 	deleteTask(context.Context, int64, string) error
@@ -89,10 +90,10 @@ func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
             AND NOT has_database_privilege(current_database(), 'CREATE')
             AND NOT has_schema_privilege('webchat','CREATE')
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = r.oid)
-            AND (SELECT count(*)=8 FROM pg_class
+            AND (SELECT count(*)=9 FROM pg_class
                  WHERE oid IN ('webchat.conversations'::regclass, 'webchat.turns'::regclass,
                     'webchat.grants'::regclass, 'webchat.tasks'::regclass, 'webchat.memories'::regclass, 'webchat.google_connections'::regclass,
-                    'webchat.social_identities'::regclass, 'webchat.sessions'::regclass)
+                    'webchat.social_identities'::regclass, 'webchat.sessions'::regclass, 'webchat.mail_digests'::regclass)
                  AND relrowsecurity AND relforcerowsecurity AND relowner <> r.oid)
         FROM pg_roles r WHERE rolname=current_user`).Scan(&isolated)
 	if err != nil || !isolated {
@@ -224,29 +225,33 @@ func (s *store) historyTx(ctx context.Context, tx pgx.Tx, owner int64, id string
 // No transaction is held during inference. A concurrent append or delete
 // invalidates the revision used to construct the model context.
 func (s *store) appendTurn(ctx context.Context, owner int64, id string, t turn) error {
+	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		return s.appendTurnTx(ctx, tx, owner, id, t)
+	})
+}
+
+func (s *store) appendTurnTx(ctx context.Context, tx pgx.Tx, owner int64, id string, t turn) error {
 	plain, err := json.Marshal(t)
 	if err != nil {
 		return err
 	}
 	data := s.aead.Seal(nil, nil, plain, binding(owner, id, t.Revision))
-	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		if t.Revision == 1 {
-			if _, err := tx.Exec(ctx, `INSERT INTO webchat.conversations(owner_id,id,revision) VALUES($1,$2,1)`, owner, id); err != nil {
-				return err
-			}
-		} else {
-			tag, err := tx.Exec(ctx, `UPDATE webchat.conversations SET revision=$3, updated_at=now()
-                WHERE owner_id=$1 AND id=$2 AND revision=$3::bigint-1`, owner, id, t.Revision)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() != 1 {
-				return errConflict
-			}
+	if t.Revision == 1 {
+		if _, err := tx.Exec(ctx, `INSERT INTO webchat.conversations(owner_id,id,revision) VALUES($1,$2,1)`, owner, id); err != nil {
+			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO webchat.turns(owner_id,conversation_id,revision,payload) VALUES ($1,$2,$3,$4)`, owner, id, t.Revision, data)
-		return err
-	})
+	} else {
+		tag, err := tx.Exec(ctx, `UPDATE webchat.conversations SET revision=$3, updated_at=now()
+                WHERE owner_id=$1 AND id=$2 AND revision=$3::bigint-1`, owner, id, t.Revision)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errConflict
+		}
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO webchat.turns(owner_id,conversation_id,revision,payload) VALUES ($1,$2,$3,$4)`, owner, id, t.Revision, data)
+	return err
 }
 
 func (s *store) remove(ctx context.Context, owner int64, id string) error {

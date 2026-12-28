@@ -53,7 +53,9 @@ cp -n Config/Local.example.xcconfig Config/Local.xcconfig
 
 应用在前台时自动检查，即使当前停在对话页也能收到提醒。后台依赖系统安排的 App 刷新，锁屏、强制退出或后台刷新受限时可能收不到及时提醒，重新打开后会补查。当前版本没有接入 APNs。使用前需同步部署新版 Webchat 服务和边缘 Worker，详见[连接器协议及验收步骤](../docs/ios-connectors.md#gmail-分类与本地提醒)。
 
-**邮件摘要**　支持本机模型的设备可手动汇总当前账号在本地当天收到的最近 15 封收件箱邮件，输入限于发件人、主题和预览。单封邮件可以从正文节选中提取要点和待办。目前不在后台定时生成摘要，也不会自动创建系统提醒事项或把连接器内容发给聊天模型。本地只为已开启的邮件提醒保存同步位置和近期去重 ID，不保存邮件正文。
+**邮件日报**　在「连接器 → 已连接 → Gmail → 选择邮箱」打开「每日自动分类与总结」。从下一个北京时间 08:30 起，服务器每天汇总过去 24 小时的收件箱邮件。日报包含分类统计和基于主题与预览生成的重点摘要，在「历史记录」或邮箱的「打开最近一期日报」查看。关闭 App 或退出登录后仍会执行，不额外推送。关闭开关、断开或重新授权会停止此邮箱的日报。详见[服务端配置和数据范围](../docs/ios-connectors.md#gmail-每日自动分类与总结)。
+
+**本机邮件摘要**　支持本机模型的设备可手动汇总当前账号在本地当天收到的最近 15 封收件箱邮件，输入限于发件人、主题和预览。单封邮件可以从正文节选中提取要点和待办。手动摘要在本机运行。本地只为已开启的邮件提醒保存同步位置和近期去重 ID，不保存邮件正文。
 
 ## 登录配置
 
@@ -87,6 +89,7 @@ Google 登录仅请求 `openid` 身份权限。服务端通过 `personalagent-lo
 | GET | `/v1/connectors/accounts` | 列出当前用户的连接 |
 | POST | `/v1/connectors/{connect,finish,disconnect}` | 请求授权、完成绑定、断开账号 |
 | POST | `/v1/connectors/{list,get,modify,prepare,send}` | 邮件检索、详情、改标记、预览和发送 |
+| POST | `/v1/connectors/digest` | 查询、开启或关闭当前 Gmail 账号的服务端日报 |
 | POST | `/v1/connectors/alerts` | 建立 Gmail 同步位置、前台长轮询与后台增量检查 |
 | POST | `/v1/connectors/{events,createEvent}` | Google 主日历的查询和新建 |
 | POST | `/v1/device/tool-result` | 回传设备工具在本机执行的结果 |

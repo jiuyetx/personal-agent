@@ -103,6 +103,15 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
                 {"id":"abc","from":"Unit","subject":"Hello","preview":"demo","body":"Demo body","reply_to":"a@example.test",
                 "received":1000,"starred":false,"unread":true,"inbox":true}
                 """
+            case "/v1/connectors/digest":
+                let input = fields()
+                guard request.httpMethod == "POST", input?["account"] == "b" else { code = 403; break }
+                switch input?["action"] {
+                case "on", "status":
+                    json = #"{"enabled":true,"cutoff":1800000000,"latest":"0123456789abcdef0123456789abcdef"}"#
+                case "off": json = #"{"enabled":false}"#
+                default: code = 400
+                }
             case "/v1/connectors/alerts":
                 let input = fields()
                 if input?["account"] != String(repeating: "a", count: 32) { code = 403 }
@@ -192,6 +201,12 @@ private final class GoogleFixture: URLProtocol, @unchecked Sendable {
     let item: GmailItem = try await api.connector(.get, session: session, fields: ["account": "b", "id": "abc"])
     #expect(item.replyTo == "a@example.test")
     #expect(item.date.timeIntervalSince1970 == 1)
+    for action in ["on", "status", "off"] {
+        let result: MailDigestStatus = try await api.connector(.digest, session: session, fields: ["account": "b", "action": action])
+        #expect(result.enabled == (action != "off"))
+        #expect(result.cutoff == (result.enabled ? 1800000000 : nil))
+        #expect(Webchat.isID(result.latest ?? "") == result.enabled)
+    }
     let page: ConnectorPage<GoogleEvent> = try await api.connector(.events, session: session, fields: ["account": "c"])
     #expect(page.items.first?.period == "2026-08-10 · 全天")
     await #expect(throws: AgentError.http(428)) {

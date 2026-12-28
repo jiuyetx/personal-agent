@@ -26,7 +26,7 @@ struct GoogleConnectorView: View {
                             }
                         }.padding(.vertical, 8)
                     } footer: {
-                        Text("选择账号后，Personal Agent 服务器会按请求读取内容。服务端加密保存授权凭据，邮件和日程不会自动加入聊天或记忆。")
+                        Text("服务端加密保存授权凭据。默认只按请求读取内容。单独开启 Gmail 邮件日报后，服务端会定时读取收件箱并将摘要存入历史对话。")
                     }
                     if !links.isEmpty {
                         Section("已连接的账号") {

@@ -50,7 +50,7 @@ struct ConnectorResult: Decodable, Sendable { let id: String }
 struct DisconnectResult: Decodable, Sendable { let revoked: Bool }
 
 enum ConnectorRoute: String, Sendable {
-    case accounts, connect, finish, disconnect, list, alerts, get, modify, prepare, send, events, createEvent
+    case accounts, connect, finish, disconnect, list, alerts, digest, get, modify, prepare, send, events, createEvent
 }
 
 extension Webchat {
@@ -58,8 +58,8 @@ extension Webchat {
                                             fields: [String: String] = [:]) async throws -> T {
         var req = try request("v1/connectors/" + route.rawValue, method: route == .accounts ? "GET" : "POST",
                               cookie: session.cookie, tag: session.tag)
-        // Neither lookup contacts Google. Mail watches and the token exchange can take longer.
-        if route == .accounts || route == .connect { req.timeoutInterval = 15 }
+        // These lookups do not contact Google. Mail watches and the token exchange can take longer.
+        if route == .accounts || route == .connect || route == .digest { req.timeoutInterval = 15 }
         if route != .accounts {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let data = try JSONEncoder().encode(fields)

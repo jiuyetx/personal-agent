@@ -10,7 +10,7 @@ iPhone 的系统日历、提醒事项和健康独立于 Google 服务。连接�
 
 1. 在 Google Cloud 项目中启用 Gmail API 和 Google Calendar API。配置 OAuth 同意屏幕，测试期添加测试用户。新建 [Web 应用 OAuth 客户端](https://developers.google.com/identity/protocols/oauth2/web-server)，或复用 [iOS 登录](ios-login.md)使用的 Web 客户端。添加已授权的重定向地址 `https://<Webchat 主机>/auth/google/connectors/callback`，主机需与 `WEBCHAT_ORIGIN` 一致。复用时保留原来的 `/auth/google/login/callback`，两个地址都要登记。不要填写 iOS 回跳地址或 CLI 的回环地址。
 2. 只在 Webchat 服务的受保护环境中设置 `WEBCHAT_GOOGLE_CLIENT_ID` 和 `WEBCHAT_GOOGLE_CLIENT_SECRET`。两个值都留空时连接器返回 501，缺少其中之一会使服务拒绝启动。沿用原来的 `WEBCHAT_DATA_KEY`，不要把真实值保存到源码、日志或 iOS 包。
-3. 发布新版 Webchat 前，用已有的独立 Webchat 数据库管理流程应用内嵌迁移。命令形式为 `webchat migrate --db pa_webchat --socket /var/run/postgresql --port <集群端口>`，要求 postgres 身份和本地套接字。发布接收器从服务配置读取集群端口，未指定时使用 5432。迁移 004 只在 Webchat 库创建 `webchat.google_connections` 和强制行级隔离策略。新版程序启动时还会检查迁移 005、006 的[登录身份表和会话表](ios-login.md)，即使 Google 配置留空也应先迁移。原有应用角色没有建表权限。
+3. 发布新版 Webchat 前，用已有的独立 Webchat 数据库管理流程应用内嵌迁移。命令形式为 `webchat migrate --db pa_webchat --socket /var/run/postgresql --port <集群端口>`，要求 postgres 身份和本地套接字。发布接收器从服务配置读取集群端口，未指定时使用 5432。迁移 004 只在 Webchat 库创建 `webchat.google_connections` 和强制行级隔离策略。新版程序启动时还会检查迁移 005、006 的[登录身份表和会话表](ios-login.md)以及迁移 007 的邮件日报表和行级隔离。即使 Google 配置留空也应先迁移。原有应用角色没有建表权限。
 4. 路由和请求方法白名单统一维护在 [web/edge/worker.js](../web/edge/worker.js)，发布流程见 [CI 与发布](ci.md)。保留手动重定向和禁止缓存，禁止记录回调查询字符串、认证头、请求体和响应体。Webchat 要能通过 HTTPS 访问 Google OAuth、用户信息、Gmail 和 Calendar API。
 5. 使用单独的测试账号验收。重新启动会清除进行中的授权流程和发信预览。有效的 Webchat 会话和已有 Google 连接保存在数据库，重启后仍可使用。当前实现适合单实例，授权和确认步骤需在同一进程内完成。
 
@@ -42,17 +42,31 @@ iPhone 的系统日历、提醒事项和健康独立于 Google 服务。连接�
 | POST disconnect | 按用户和连接删除凭据。iOS 默认不要求 Google 全局撤销，避免影响同一账号的其他服务 |
 | POST list、get、modify | 按 query 和 page 分页，每次最多 15 封。详情和修改指定 id，修改限定 action 白名单 |
 | POST alerts | Gmail 只读增量检查。首次请求仅需 account，后续带 cursor。前台传 action=watch，后台省略或传空值。返回 cursor、ids 和 reset |
+| POST digest | 传 Gmail 连接的 account 和 action（status、on、off）。返回 enabled，开启时还返回下一期截止时间 cutoff（Unix 秒）、最近仍可打开的日报对话 ID latest（如有）和异常状态 problem（如有） |
 | POST prepare、send | 预览绑定账号的当前授权、登录会话和正文。五分钟内用一次性 ticket 确认，发送前即消费，失败不重试 |
 | POST events、createEvent | 传 RFC 3339 格式的 start、end。查询支持 page，创建使用稳定的 32 位十六进制 id 和 subject，重复 ID 冲突时核查日历 |
 
 服务器使用 Webchat 数据密钥加密账号和令牌，附加认证数据绑定用户与连接 ID。条件更新防止旧刷新覆盖断开后重新授权的连接。邮件正文和日程仅按请求经过后端，发信预览在内存中短暂保留，不加入对话、记忆或追踪。发信结果不明时必须先检查已发送邮件。授权过期返回 428，过期或已消费的预览返回 409。
+
+## Gmail 每日自动分类与总结
+
+先发布包含迁移 `007_mail_digests.sql` 的 Webchat 和允许 `POST /v1/connectors/digest` 的边缘 Worker，再更新 iOS。使用现有 Gmail 只读或管理授权即可，不增加 OAuth 权限。
+
+在「连接器 → 已连接 → Gmail → 选择邮箱」打开「每日自动分类与总结」。每个邮箱默认关闭。首次从开启后的下一个北京时间 08:30 开始，之后每天运行。App 无需在线，退出登录后仍按账号运行。关闭开关、断开或重新授权会取消后续日报和未完成的进度。重新授权后需再次开启。已经生成的日报可以在历史记录里删除。
+
+- 每期只统计前一天 08:30（含）到当天 08:30（不含）收到、检查时仍在收件箱内的邮件，包含已读和未读。分页查询，按邮件 ID 去重。沿用列表分类规则，不标记已读、不修改标签、不发送邮件。
+- 每个邮箱每期生成一条「邮件日报」历史对话。可从邮箱页点「打开最近一期日报」，也可在登录后的历史记录里查看。没有邮件也会生成空收件箱说明。保留原有本地提醒，日报不发 Bark 或其他通知。
+- 全部匹配邮件参与分类和数量统计。Webchat 模型最多接收优先级靠前的 24 封邮件的类别、优先级、主题和预览，安全类邮件替换为通用说明。不读取附件或完整正文，不调用聊天工具，不写入长期记忆。模型超时、不可用或预算不足时，保留分类统计和按优先级排列的摘录。
+- Webchat 启动时和空闲时每 15 秒检查到期任务。先领取一个邮箱的一页，三分钟后可回收未完成的任务。分页进度加密保存，整期完成后清除。写入加密对话与推进下一期时间在同一事务内完成。重启后按原截止时间补跑。Gmail 临时错误五分钟后重试，授权失效时显示重新连接提示。邮箱页下拉可刷新状态。
+
+验收时，给测试账号开启日报，关闭 App。到期后检查历史记录中的时间范围、分类、未读数和重点，并确认没有额外通知。使用下方隔离测试可模拟到期、跨页失败、重启续跑、撤销授权和多账号隔离，无需等待真实的 08:30。
 
 ## Gmail 分类与本地提醒
 
 先部署 Go Webchat 及 Worker 的 `POST /v1/connectors/alerts` 路由，再安装 iOS 客户端。沿用 Gmail 只读或管理授权，无需额外数据库迁移、APNs 密钥或其他通知服务。旧版服务未返回分类时，iOS 仍可收发邮件。
 
 - `list`、`get` 和 `modify` 的邮件记录新增 `category`、`priority`。分类器按 Gmail 标签和邮件元数据识别求职、财务、出行、安全、工作等类别。Gmail 重要标记和时效词可提升优先级，推广标签固定为低。Go 只调用只读接口做检查，不执行邮件内指令。启用聊天工具时，在 iOS 里问「最近有哪些高优先级未读邮件」，邮件搜索和读取工具也会返回分类与优先级。单次搜索最多 15 封，模型只能根据实际查到的结果回答。
-- 开启时以邮箱当前 `historyId` 建立基线。前台长轮询立即查询一次，空闲时每隔 15 秒再查一次，最多再查三次。每次只查一页，按顺序处理最多 15 条变更记录，下一轮从最后处理的记录继续。请求结束后前台客户端重新连接，失败时退避。没有客户端请求时，服务端不会持续扫描。参见 [Gmail 变更记录协议](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.history/list)。
+- 开启时以邮箱当前 `historyId` 建立基线。前台长轮询立即查询一次，空闲时每隔 15 秒再查一次，最多再查三次。每次只查一页，按顺序处理最多 15 条变更记录，下一轮从最后处理的记录继续。请求结束后前台客户端重新连接，失败时退避。本地提醒依赖客户端请求，独立的邮件日报按服务端计划运行。参见 [Gmail 变更记录协议](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.history/list)。
 - 仅对 `messageAdded` 读取当前元数据，通知条件为收件箱、未读且高优先级。只返回匹配的邮件 ID，通知预览不含邮箱、主题或验证码。每个登录会话按邮箱分别保存游标和最近 128 个已通知 ID，部分投递失败时保留已投递 ID，整批成功后推进游标。Gmail 返回历史过期时重设基线并在邮箱显示补查提示，过期期间的历史需手动核对。
 - 进入后台后由 [BGAppRefreshTask](https://developer.apple.com/documentation/backgroundtasks/bgapprefreshtask) 尝试每个已开启账号各检查一页，最早执行时间设为 15 分钟后。[实际执行由 iOS 调度](https://developer.apple.com/forums/thread/685525)。冷启动且锁屏时钥匙串可能不可用，保留原凭据保护并等待下次刷新。回到前台立即补查。
 

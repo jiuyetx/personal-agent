@@ -111,6 +111,10 @@ func (b mailbox) list(ctx context.Context, in connectorRequest) (mailPage, error
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for i, m := range items.Messages {
+		if m == nil {
+			problems[i] = errModel
+			continue
+		}
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()

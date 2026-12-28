@@ -23,7 +23,7 @@ const (
 func (b *bot) actionCatalog() (*tools.Catalog, error) {
 	id := tools.Field{MaxRunes: 18}
 	clock := tools.Field{MaxRunes: 5}
-	return tools.NewCatalog(
+	defs := append([]tools.Definition{
 		tools.Definition{Name: listReminders, Version: 1, Risk: tools.Query, Hint: "查看提醒 {}", Read: func(tools.Arguments) string {
 			var out strings.Builder
 			for _, t := range b.Tasks {
@@ -45,7 +45,8 @@ func (b *bot) actionCatalog() (*tools.Catalog, error) {
 		tools.Definition{Name: setDigest, Version: 1, Risk: tools.Personal,
 			Hint:   `设置每日简报 {"morning":"08:30","evening":"21:00"}`,
 			Fields: map[string]tools.Field{"morning": clock, "evening": clock}, Prepare: b.prepareDigest},
-	)
+	}, b.scheduleCatalog()...)
+	return tools.NewCatalog(defs...)
 }
 
 func (b *bot) prepareReminder(a tools.Arguments, created, now time.Time) (tools.Change, string) {

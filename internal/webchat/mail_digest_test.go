@@ -38,7 +38,7 @@ func TestDigestBoundariesAndFallback(t *testing.T) {
 	s := testServer(t, nil, "")
 	s.dailyLimit = 1 // no model call, deterministic fallback
 	j := digestJob{cutoff: end, owner: 1}
-	if report := s.digestReport(t.Context(), j, "me@example.test", p); !strings.Contains(report.Answer, "没有新邮件") {
+	if report := s.digestReport(t.Context(), j, "me@example.test", p, nil); !strings.Contains(report.Answer, "没有新邮件") {
 		t.Fatal(report)
 	}
 	p.add(mailPage{Next: "more", Items: []mailRow{
@@ -56,16 +56,43 @@ func TestDigestBoundariesAndFallback(t *testing.T) {
 	if len(p.Seen) != 32 || p.High != 2 || p.Unread != 1 || len(p.Highlights) != digestHighlights || p.Counts["推广"] != 30 {
 		t.Fatal(p)
 	}
-	r := s.digestReport(t.Context(), j, "me@example.test", p)
+	r := s.digestReport(t.Context(), j, "me@example.test", p, nil)
 	if !strings.Contains(r.Answer, "面试邀请") || !strings.Contains(r.Answer, "模型暂不可用") || strings.Contains(r.Answer, "987654") || strings.Contains(r.Answer, "](") {
 		t.Fatal(r)
+	}
+}
+
+func TestDigestCarryAndLinks(t *testing.T) {
+	items := []digestItem{
+		{ID: "m1", Thread: "t1", Subject: "面试邀请", Category: "求职", Priority: "高", Unread: true},
+		{ID: "m2", Thread: "t2", Subject: "已读的重要邮件", Category: "工作", Priority: "高"},
+		{ID: "m3", Thread: "t3", Subject: "普通未读", Category: "资讯", Priority: "中", Unread: true},
+		{ID: "m4", Subject: "无线程号", Category: "其他", Priority: "高", Unread: true},
+	}
+	carry := digestCarry(items)
+	if len(carry) != 2 || carry[0].ID != "m1" || carry[1].ID != "m4" {
+		t.Fatal("carry selection", carry)
+	}
+	if line := digestLine(items[0]); !strings.Contains(line, "[面试邀请](https://mail.google.com/mail/u/0/#all/t1)") {
+		t.Fatal("missing gmail link", line)
+	}
+	if line := digestLine(items[3]); strings.Contains(line, "](") {
+		t.Fatal("link without thread", line)
+	}
+	s := testServer(t, nil, "")
+	s.dailyLimit = 1
+	j := digestJob{cutoff: nextDigest(time.Now()), owner: 1}
+	p := digestProgress{Seen: map[string]bool{"x": true}, Counts: map[string]int{"求职": 1}, Highlights: items[:1]}
+	r := s.digestReport(t.Context(), j, "me@example.test", p, carry[:1])
+	if !strings.Contains(r.Answer, "昨日未处理") || !strings.Contains(r.Answer, "#all/t1") || !strings.Contains(r.Answer, "需要关注") {
+		t.Fatal("report missing sections", r.Answer)
 	}
 }
 
 func TestDigestRelayContract(t *testing.T) {
 	items := make([]digestItem, digestHighlights)
 	for i := range items {
-		items[i] = digestItem{"求职", "高", strings.Repeat("面试邀请", 20), strings.Repeat("<&>📩", 40)}
+		items[i] = digestItem{Category: "求职", Priority: "高", Subject: strings.Repeat("面试邀请", 20), Preview: strings.Repeat("<&>📩", 40)}
 	}
 	body, err := digestPayload("synthetic", items)
 	if err != nil {
@@ -255,7 +282,7 @@ func checkMailDigest(t *testing.T, db *store) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	stop()
-	if err := db.saveDigest(ctx, abandoned, digestProgress{}, turn{1, "stale", "stale"}); err != nil {
+	if err := db.saveDigest(ctx, abandoned, digestProgress{}, turn{1, "stale", "stale"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	status := setting(token, id, "status", 200)
@@ -285,7 +312,7 @@ func checkMailDigest(t *testing.T, db *store) {
 		t.Fatal("still enabled")
 	}
 	setting(token, id, "on", 200)
-	if err := db.saveDigest(ctx, old, digestProgress{}, turn{1, "late", "late"}); err != nil {
+	if err := db.saveDigest(ctx, old, digestProgress{}, turn{1, "late", "late"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if items, err := db.list(ctx, owner); err != nil || len(items) > 0 {

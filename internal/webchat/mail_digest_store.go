@@ -104,10 +104,41 @@ func (s *store) checkDigestLease(ctx context.Context, j digestJob) error {
 	})
 }
 
+func carryAAD(owner int64, account string) []byte {
+	return []byte(fmt.Sprintf("webchat/mail-digest-carry/v1/%d/%s", owner, account))
+}
+
+// loadDigestCarry opens the sealed carry-over set for the claimed job. It
+// runs inside the owner's scope like loadDigest; the lease check happens
+// separately before any Gmail reads.
+func (s *store) loadDigestCarry(ctx context.Context, j digestJob) ([]carryItem, error) {
+	var data []byte
+	err := s.scoped(ctx, j.owner, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT carry FROM webchat.mail_digests
+			WHERE owner_id=$1 AND account_id=$2 AND lease=$3`, j.owner, j.account, j.lease).Scan(&data)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, nil
+	}
+	plain, err := s.aead.Open(nil, nil, data, carryAAD(j.owner, j.account))
+	if err != nil {
+		return nil, errDenied
+	}
+	var items []carryItem
+	if json.Unmarshal(plain, &items) != nil {
+		return nil, errDenied
+	}
+	return items, nil
+}
+
 // The lease is invalidated by disabling, replacing a grant or another worker
 // reclaiming an expired job. The new conversation and the next cutoff commit
 // together, so even an ambiguous commit result cannot duplicate a report.
-func (s *store) saveDigest(ctx context.Context, j digestJob, p digestProgress, report turn) error {
+// carry replaces the previous set only on completion.
+func (s *store) saveDigest(ctx context.Context, j digestJob, p digestProgress, report turn, carry []carryItem) error {
 	return s.scoped(ctx, j.owner, func(tx pgx.Tx) error {
 		if p.Page != "" {
 			raw, err := json.Marshal(p)
@@ -119,10 +150,18 @@ func (s *store) saveDigest(ctx context.Context, j digestJob, p digestProgress, r
 				WHERE owner_id=$1 AND account_id=$2 AND lease=$3`, j.owner, j.account, j.lease, data)
 			return err
 		}
+		var carryData []byte
+		if len(carry) > 0 {
+			raw, err := json.Marshal(carry)
+			if err != nil {
+				return err
+			}
+			carryData = s.aead.Seal(nil, nil, raw, carryAAD(j.owner, j.account))
+		}
 		id := randomID()
 		tag, err := tx.Exec(ctx, `UPDATE webchat.mail_digests SET lease=NULL, cutoff=$4, next_run=$4,
-			last_conversation=$5, state=NULL, problem='' WHERE owner_id=$1 AND account_id=$2 AND lease=$3`,
-			j.owner, j.account, j.lease, j.cutoff.Add(24*time.Hour), id)
+			last_conversation=$5, state=NULL, carry=$6, problem='' WHERE owner_id=$1 AND account_id=$2 AND lease=$3`,
+			j.owner, j.account, j.lease, j.cutoff.Add(24*time.Hour), id, carryData)
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}

@@ -19,7 +19,7 @@ func actionLine(line string, at time.Time) (string, bool) {
 		return "", false
 	}
 	switch f[0] {
-	case "/tools", "/tool", "/reminders", "/remind", "/daily", "/cancel":
+	case "/tools", "/tool", "/reminders", "/remind", "/daily", "/cancel", "/schedule":
 		return line, true
 	case "/digest":
 		return line, len(f) > 1 && f[1] == "on"
@@ -160,6 +160,8 @@ func (b *bot) runTool(line string, now time.Time) tools.Reply {
 		}
 		rest := strings.TrimSpace(strings.TrimPrefix(line, f[0]))
 		args[key], args["text"] = f[1], strings.TrimSpace(strings.TrimPrefix(rest, f[1]))
+	case "/schedule":
+		return b.runScheduleCommand(s, line)
 	case "/digest":
 		if len(f) != 4 || f[1] != "on" {
 			return tools.Reply{Text: "用法 /digest on 08:30 21:00"}

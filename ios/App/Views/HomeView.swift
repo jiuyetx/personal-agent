@@ -10,7 +10,7 @@ struct HomeView: View {
     @State private var pendingConversation: String?
 
     private enum Panel: String, Identifiable {
-        case login, settings, history
+        case login, settings, history, today, tasks
         var id: String { rawValue }
     }
 
@@ -69,6 +69,20 @@ struct HomeView: View {
                         Task { await current.open(id) }
                     }
                 }
+            case .today:
+                if let api = account.api, let session = account.session {
+                    TodayView(api: api, session: session, select: { id in
+                        let current = model
+                        Task { await current.open(id) }
+                    }, openTasks: { sheet = .tasks })
+                }
+            case .tasks:
+                if let api = account.api, let session = account.session {
+                    TasksView(api: api, session: session) { id in
+                        let current = model
+                        Task { await current.open(id) }
+                    }
+                }
             }
         }
         .environment(\.mailDigestTarget, $pendingConversation)
@@ -84,6 +98,8 @@ struct HomeView: View {
                 Menu {
                     Button("新建对话", systemImage: "square.and.pencil") { newChat() }
                         .disabled(model.busy)
+                    Button("今日", systemImage: "sun.max") { sheet = signedIn ? .today : .login }
+                    Button("定时任务", systemImage: "calendar.badge.clock") { sheet = signedIn ? .tasks : .login }
                     Button("历史记录", systemImage: "clock.arrow.circlepath") { showHistory() }
                         .disabled(model.busy)
                     Divider()

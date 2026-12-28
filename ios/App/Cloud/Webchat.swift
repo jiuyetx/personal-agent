@@ -47,6 +47,35 @@ struct CloudSession: Sendable {
     let tag: String
 }
 
+struct ScheduledTask: Decodable, Identifiable, Sendable {
+    let id: String
+    let kind: String
+    let spec: String
+    let text: String
+    let status: String
+    let nextRunAt: Int64?
+    let lastRunAt: Int64?
+    let runs: Int
+    let conversationId: String
+
+    var isActive: Bool { status == "active" }
+}
+
+struct TodayDigest: Decodable, Sendable {
+    let account: String
+    let email: String
+    let enabled: Bool
+    let cutoff: Int64?
+    let latest: String?
+    let problem: String?
+}
+
+struct TodayInfo: Decodable, Sendable {
+    let digests: [TodayDigest]
+    let scheduled: [ScheduledTask]
+    let tasks: Int
+}
+
 enum LoginProvider: String, Sendable {
     case apple, google
 
@@ -303,6 +332,37 @@ struct Webchat: Sendable {
             throw AgentError.invalidResponse
         }
         return turns
+    }
+
+    private func post<T: Decodable & Sendable>(_ path: String, _ session: CloudSession,
+                                               _ payload: [String: String]) async throws -> T {
+        var req = try request(path, method: "POST", cookie: session.cookie, tag: session.tag)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(payload)
+        let (data, response) = try await network.data(for: req)
+        try check(response)
+        return try decode(data)
+    }
+
+    func scheduled(_ session: CloudSession) async throws -> [ScheduledTask] {
+        let tasks: [ScheduledTask] = try await read(request("v1/scheduled", cookie: session.cookie, tag: session.tag))
+        guard tasks.allSatisfy({ Self.isID($0.id) && Self.isID($0.conversationId) }) else {
+            throw AgentError.invalidResponse
+        }
+        return tasks
+    }
+
+    func createSchedule(_ session: CloudSession, kind: String, when: String, text: String) async throws -> ScheduledTask {
+        try await post("v1/scheduled", session, ["kind": kind, "when": when, "text": text])
+    }
+
+    func updateSchedule(_ session: CloudSession, id: String, action: String) async throws -> ScheduledTask {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        return try await post("v1/scheduled/" + id, session, ["action": action])
+    }
+
+    func today(_ session: CloudSession) async throws -> TodayInfo {
+        try await read(request("v1/today", cookie: session.cookie, tag: session.tag))
     }
 
     func logout(_ session: CloudSession) async throws {

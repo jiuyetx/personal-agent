@@ -33,6 +33,8 @@
 		E587E9FDB2015DB64B506526 /* AgentIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBB1D6B63B599F564A9B8B3D /* AgentIntents.swift */; };
 		E5C865DD8C93D6F00175DBF4 /* AuthBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 244B2D6DDE6A9C3378BB8E95 /* AuthBrowser.swift */; };
 		F280807A5D6303D9B9C773BF /* GoogleMailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0F972B1B041B9691F2F4E2 /* GoogleMailViews.swift */; };
+		A1B2C3D4E5F60718293A4B01 /* TasksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B02 /* TasksView.swift */; };
+		A1B2C3D4E5F60718293A4B03 /* TodayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B04 /* TodayView.swift */; };
 		DDAA1C02CB3C47A486DBE251 /* MailAlerts.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEBB1C02CB3C47A486DBE251 /* MailAlerts.swift */; };
 /* End PBXBuildFile section */
 
@@ -72,6 +74,8 @@
 		935B41ACFF62A0D1EA9559F0 /* DeviceConnectors.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DeviceConnectors.swift; sourceTree = "<group>"; };
 		948F5773ACE71871EE949021 /* ChatStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatStream.swift; sourceTree = "<group>"; };
 		9704A65595E389FA44B6AA5D /* CloudView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CloudView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B02 /* TasksView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TasksView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B04 /* TodayView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TodayView.swift; sourceTree = "<group>"; };
 		B2D1660E06FFA9310485DE3C /* GitHubLogin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GitHubLogin.swift; sourceTree = "<group>"; };
 		B4EA10B9D85CAC5DBB61713F /* PersonalAgentUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PersonalAgentUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B5F497030AAC2A0827782A0F /* WebchatTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WebchatTests.swift; sourceTree = "<group>"; };
@@ -205,6 +209,8 @@
 				8A7B7922423CF9CAA1819712 /* ChatView.swift */,
 				9036C93EF49F72CC1E701271 /* MarkdownView.swift */,
 				9704A65595E389FA44B6AA5D /* CloudView.swift */,
+				A1B2C3D4E5F60718293A4B02 /* TasksView.swift */,
+				A1B2C3D4E5F60718293A4B04 /* TodayView.swift */,
 				B2D1660E06FFA9310485DE3C /* GitHubLogin.swift */,
 				06D6A6A472503309B9EA408B /* HomeView.swift */,
 				C85EE2BBF6D9D938D6BE8819 /* LoginView.swift */,
@@ -379,6 +385,8 @@
 				2B5812A1FABC0645A485408B /* ChatView.swift in Sources */,
 				696E899C61638D0788BBEA88 /* MarkdownView.swift in Sources */,
 				B72816AD8ECA6448D838AFDE /* CloudView.swift in Sources */,
+				A1B2C3D4E5F60718293A4B01 /* TasksView.swift in Sources */,
+				A1B2C3D4E5F60718293A4B03 /* TodayView.swift in Sources */,
 				21AD4FB98D4D6D41EE50B0FF /* GitHubLogin.swift in Sources */,
 				4DB53D53CB83F4C2FDC1243D /* HomeView.swift in Sources */,
 				BCA3B9812BC0F57D7B8EB6C7 /* ConnectorCenter.swift in Sources */,

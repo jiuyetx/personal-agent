@@ -1,8 +1,10 @@
 import SwiftUI
+import WidgetKit
 
 struct HomeView: View {
     @Environment(Account.self) private var account
     @Environment(\.scenePhase) private var phase
+    @AppStorage(OpenDelegationIntent.requestKey) private var shortcutRequested = false
     @State private var model = ChatViewModel()
     @State private var tab: Tab = .today
     @State private var sheet: Panel?
@@ -13,10 +15,12 @@ struct HomeView: View {
     @State private var pendingReview: String?
     @State private var reloadID = 0
     @State private var chatActions: [PendingAction] = []
+    @State private var pendingLibraryDraft: LibraryDraft?
 
     private enum Tab { case today, chat, progress }
     private enum Panel: Identifiable {
-        case login, settings, history, tasks, actions, goals, connectors
+        case login, settings, history, tasks, actions, goals, connectors, memory, library, saveArtifact
+        case connect(ChatStream.ConnectionRequest), restartDigest(String)
         case review(String), workflow(String)
 
         var id: String {
@@ -28,6 +32,11 @@ struct HomeView: View {
             case .actions: "actions"
             case .goals: "goals"
             case .connectors: "connectors"
+            case .memory: "memory"
+            case .library: "library"
+            case .saveArtifact: "saveArtifact"
+            case .connect(let request): "connect-" + request.kind
+            case .restartDigest(let id): "restart-digest-" + id
             case .review(let id): "review-" + id
             case .workflow(let id): "workflow-" + id
             }
@@ -43,13 +52,14 @@ struct HomeView: View {
                     if let api = account.api, let session = account.session {
                         TodayView(api: api, session: session, reloadID: reloadID, select: openConversation,
                                   review: { sheet = .review($0) }, workflow: { sheet = .workflow($0) },
-                                  openTasks: { sheet = .tasks }, suggest: startDelegation, connectors: { sheet = .connectors })
+                                  openTasks: { sheet = .tasks }, suggest: startDelegation,
+                                  reconnect: { sheet = .restartDigest($0) })
                             .id(session.tag)
                     } else {
                         ContentUnavailableView {
-                            Label("今日", systemImage: "sun.max")
+                            Label("有什么想持续交给 Agent？", systemImage: "sun.max")
                         } description: {
-                            Text("简报、委托结果和待确认事项会在这里出现。")
+                            Text("可以从整理重要邮件、追踪一件事，或准备明天的日程开始。")
                         } actions: {
                             Button("开始对话") { tab = .chat }.buttonStyle(.borderedProminent)
                         }
@@ -64,7 +74,11 @@ struct HomeView: View {
             NavigationStack {
                 ChatView(model: model, signIn: showLogin, history: showHistory,
                          actions: chatActions, review: { sheet = .review($0) },
-                         connect: { sheet = .connectors })
+                         connect: { sheet = .connect($0) },
+                         saveArtifact: signedIn ? { draft in
+                             pendingLibraryDraft = draft
+                             sheet = .saveArtifact
+                         } : nil)
                     .navigationTitle("Personal Agent")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -106,6 +120,10 @@ struct HomeView: View {
         }
         .tint(Color.agentGreen)
         .onOpenURL { url in
+            if url.scheme == "personalagent", url.path.isEmpty {
+                if url.host == "today" { tab = .today }
+                if url.host == "chat" { tab = .chat }
+            }
             if let id = Self.targetID(from: url, host: "conversation") { pendingConversation = id }
             if let id = Self.targetID(from: url, host: "action") {
                 pendingReview = id
@@ -113,11 +131,19 @@ struct HomeView: View {
                 else { showLogin() }
             }
         }
+        .onChange(of: shortcutRequested, initial: true) { _, requested in
+            if requested {
+                shortcutRequested = false
+                tab = .chat
+            }
+        }
         .onChange(of: pendingConversation) { _, id in
             if id != nil { openPendingConversation() }
         }
         .onChange(of: account.session?.tag, initial: true) { previous, current in
             model.stop()
+            TodayWidgetSnapshot.write(nil)
+            WidgetCenter.shared.reloadTimelines(ofKind: TodayWidgetSnapshot.widget)
             let draft = previous == nil ? model.draft : ""
             model = ChatViewModel(api: account.api, session: account.session)
             model.draft = draft
@@ -127,6 +153,7 @@ struct HomeView: View {
                 pendingPrompt = nil
                 pendingConversation = nil
                 pendingReview = nil
+                pendingLibraryDraft = nil
             }
             if sheet?.id == "login" && current != nil { sheet = nil }
             openPendingConversation()
@@ -176,6 +203,26 @@ struct HomeView: View {
                     case .goals: GoalsView(api: api, session: session)
                     case .review(let id): ActionReviewView(api: api, session: session, id: id)
                     case .workflow(let id): WorkflowDetailView(api: api, session: session, id: id)
+                    case .memory: MemoryView(api: api, session: session, openSource: openConversation)
+                    case .library: LibraryView(api: api, session: session, openConversation: openConversation)
+                    case .saveArtifact:
+                        if let pendingLibraryDraft { KnowledgeEditor(api: api, session: session, source: pendingLibraryDraft) }
+                    case .restartDigest(let id):
+                        ConnectionPromptView(request: .init(kind: "gmail", mode: "read", account: id,
+                                                           reason: "expired", resume: true), restoresDigest: true) { link in
+                            guard account.session?.tag == session.tag, link.id == id else { return false }
+                            let digest: MailDigestStatus = try await api.connector(.digest, session: session,
+                                fields: ["account": link.id, "action": "on"])
+                            guard digest.enabled else { throw AgentError.unavailable("暂未能开启日报，请重试。") }
+                            return true
+                        }
+                    case .connect(let request):
+                        ConnectionPromptView(request: request) { link in
+                            if model.connectionRequest == request {
+                                return model.resumeAfterConnection(link)
+                            }
+                            return request.account == nil || request.account == link.id
+                        }
                     default: EmptyView()
                     }
                 }
@@ -190,6 +237,10 @@ struct HomeView: View {
             Menu {
                 Button("历史记录", systemImage: "clock.arrow.circlepath", action: showHistory)
                     .disabled(model.busy)
+                if signedIn {
+                    Button("资料库", systemImage: "tray") { sheet = .library }
+                    Button("记忆与隐私", systemImage: "brain") { sheet = .memory }
+                }
                 Button("设置", systemImage: "gearshape") { sheet = .settings }
             } label: {
                 Label("菜单", systemImage: "line.3.horizontal").labelStyle(.iconOnly)
@@ -277,6 +328,7 @@ private struct SettingsView: View {
     @Environment(Account.self) private var account
     @Environment(\.dismiss) private var dismiss
     @State private var confirmLogout = false
+    @AppStorage(TodayWidgetSnapshot.preference) private var widgetEnabled = false
 
     var body: some View {
         NavigationStack {
@@ -296,6 +348,15 @@ private struct SettingsView: View {
                     }
                 }
                 Section("通知与隐私") {
+                    Toggle("在小组件中显示数量", isOn: $widgetEnabled)
+                        .onChange(of: widgetEnabled) {
+                            if !widgetEnabled {
+                                TodayWidgetSnapshot.write(nil)
+                                WidgetCenter.shared.reloadTimelines(ofKind: TodayWidgetSnapshot.widget)
+                            }
+                        }
+                    Text("开启后，小组件只显示今日交付和待确认数量。数量在打开 App 刷新后更新。")
+                        .font(.footnote).foregroundStyle(.secondary)
                     if let url = URL(string: UIApplication.openSettingsURLString) {
                         Link("iOS 通知与权限", destination: url)
                     }

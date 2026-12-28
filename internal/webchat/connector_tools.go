@@ -67,15 +67,18 @@ func (s *server) googleConn(ctx context.Context, owner int64, kind, account stri
 		}
 	}
 	if account != "" {
+		if !validID.MatchString(account) {
+			return grantRecord{}, errInvalid
+		}
 		for _, rec := range match {
 			if rec.Account.ID == account {
 				return rec, nil
 			}
 		}
-		return grantRecord{}, errors.New("no such " + kind + " connection; call google_accounts for valid IDs")
+		return grantRecord{}, &connectionRequired{Kind: kind, Mode: "read", Account: account, Reason: "missing"}
 	}
 	if len(match) == 0 {
-		return grantRecord{}, errors.New("no " + kind + " account is connected; ask the user to connect one in the app")
+		return grantRecord{}, &connectionRequired{Kind: kind, Mode: "read", Reason: "missing"}
 	}
 	if len(match) > 1 {
 		var choices []string
@@ -97,7 +100,7 @@ func (s *server) googleRead(ctx context.Context, owner int64, kind, account, op 
 	gctx := context.WithValue(ctx, oauth2.HTTPClient, s.googleApps.client)
 	out, err := s.connectorOperation(gctx, owner, "", op, in)
 	if errors.Is(err, errGoogleLogin) {
-		return nil, errors.New("Google authorization expired; ask the user to reconnect the account in the app")
+		return nil, &connectionRequired{Kind: kind, Mode: "read", Account: rec.Account.ID, Reason: "expired"}
 	}
 	return out, err
 }

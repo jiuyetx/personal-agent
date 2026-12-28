@@ -3,6 +3,7 @@ package webchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -34,19 +35,23 @@ type workflowStepView struct {
 
 type workflowView struct {
 	workflowListRow
-	Steps     []workflowStepView `json:"steps"`
-	Events    []workflow.Event   `json:"events"`
-	Artifacts []workflowArtifact `json:"artifacts"`
-	Summary   *workflowArtifact  `json:"summary,omitempty"`
-	Usage     workflowUsage      `json:"usage"`
-	Useful    *bool              `json:"useful,omitempty"`
-	Deadline  time.Time          `json:"deadline"`
+	Steps      []workflowStepView  `json:"steps"`
+	Events     []workflow.Event    `json:"events"`
+	Artifacts  []workflowArtifact  `json:"artifacts"`
+	Summary    *workflowArtifact   `json:"summary,omitempty"`
+	Usage      workflowUsage       `json:"usage"`
+	Useful     *bool               `json:"useful,omitempty"`
+	Connection *connectionRequired `json:"connection,omitempty"`
+	Deadline   time.Time           `json:"deadline"`
 }
 
 func workflowViewOf(v workflowState) workflowView {
 	out := workflowView{
 		workflowListRow: workflowListRow{ID: v.Input.ID, Kind: v.Run.Kind, Status: v.Run.Status, Created: v.Run.Created},
 		Events:          v.Run.Events, Usage: v.Usage, Useful: v.Useful, Deadline: v.Run.Deadline,
+	}
+	if v.Run.Status == workflow.Failed {
+		out.Connection = v.Connection
 	}
 	for _, step := range v.Run.Steps {
 		out.Steps = append(out.Steps, workflowStepView{step.Name, step.Needs, step.Code, step.Attempts,
@@ -88,7 +93,15 @@ func (s *server) workflowsAPI(w http.ResponseWriter, r *http.Request) {
 		out, err := st.workflowMetrics(ctx, owner)
 		reply(w, status(err), out)
 	case (r.Method == "GET" || r.Method == "HEAD") && id == "":
+		query := strings.TrimSpace(r.URL.Query().Get("q"))
+		if len(query) > 240 {
+			reply(w, 400, nil)
+			return
+		}
 		out, err := st.workflowList(ctx, owner)
+		if err == nil && query != "" {
+			out, err = st.workflowSearch(ctx, owner, out, query)
+		}
 		reply(w, status(err), out)
 	case r.Method == "GET" || r.Method == "HEAD":
 		v, err := st.workflowChange(ctx, ref, nil)
@@ -100,6 +113,10 @@ func (s *server) workflowsAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		in.Query = strings.TrimSpace(in.Query)
 		v, err := s.newWorkflow(ctx, st, owner, in)
+		var required *connectionRequired
+		if errors.As(err, &required) {
+			err = errInvalid
+		}
 		if err == nil {
 			v, err = st.workflowCreate(ctx, workflowRef{owner, in.ID}, v)
 		}
@@ -125,6 +142,9 @@ func (s *server) workflowsAPI(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				ok = v.Run.Control(in.Action, time.Now())
+				if ok && in.Action == "retry" {
+					v.Connection = nil
+				}
 			}
 			return ok
 		})

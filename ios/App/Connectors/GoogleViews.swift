@@ -229,3 +229,88 @@ struct GoogleAgenda: View {
         } catch { if !Task.isCancelled { problem = GoogleConnections.explain(error) } }
     }
 }
+
+struct ConnectionPromptView: View {
+    @Environment(Account.self) private var account
+    @Environment(\.dismiss) private var dismiss
+    @State private var google = GoogleConnections()
+    @State private var operation: Task<Void, Never>?
+    @State private var problem: String?
+    @State private var linked: GoogleLink?
+    let request: ChatStream.ConnectionRequest
+    var restoresDigest = false
+    let completed: (GoogleLink) async throws -> Bool
+
+    private var kind: ConnectorKind { request.kind == "gmail" ? .gmail : .calendar }
+    private var manage: Bool { request.mode == "manage" }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    ConnectorIcon(kind: kind, size: 62)
+                    Text(request.reason == "expired" ? "重新连接 \(kind.title)" : "连接 \(kind.title)")
+                        .font(.title2.bold())
+                    Text(explanation).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if let problem {
+                        Text(problem).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Button(buttonTitle, action: authorize)
+                        .buttonStyle(.borderedProminent).disabled(operation != nil)
+                        .accessibilityIdentifier("authorizeRequiredConnector")
+                }.padding(24).frame(maxWidth: 420).frame(maxWidth: .infinity)
+            }
+            .toolbar { Button("稍后处理") { dismiss() } }
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large])
+        .onDisappear { operation?.cancel() }
+    }
+
+    private var buttonTitle: String {
+        if operation != nil { return linked == nil ? "正在等待 Google…" : "正在恢复任务…" }
+        if restoresDigest { return linked == nil ? "授权并重新开启日报" : "重试开启日报" }
+        return "使用 Google 授权"
+    }
+
+    private var explanation: String {
+        if restoresDigest {
+            return "重新授权并开启每日读取后，Agent 会在北京时间 08:30 整理该邮箱的收件箱。"
+        }
+        if manage {
+            return "此任务需要管理权限才能准备操作。发送邮件或新建日程前，仍会请你查看并确认。"
+        }
+        return request.resume
+            ? "只申请读取权限。授权成功后，Agent 将继续刚才的任务。"
+            : "只申请读取权限。授权完成后可回到原任务查看状态。"
+    }
+
+    private func authorize() {
+        guard operation == nil, let tag = account.session?.tag else { return }
+        problem = nil
+        operation = Task {
+            defer { operation = nil }
+            do {
+                let link: GoogleLink
+                if let linked { link = linked }
+                else { link = try await google.authorize(kind, manage: manage, account: account) }
+                try Task.checkCancellation()
+                guard account.session?.tag == tag else { return }
+                guard request.account == nil || request.account == link.id else {
+                    problem = "已连接另一个账号。请选择原来的 Google 账号以继续。"
+                    return
+                }
+                linked = link
+                if try await completed(link) { dismiss() }
+                else { problem = "连接成功，原任务状态已变化。请返回对话查看。" }
+            } catch is CancellationError {
+            } catch AgentError.http(401) {
+                if account.session?.tag == tag { account.expire() }
+            } catch {
+                if !Task.isCancelled {
+                    problem = linked != nil && restoresDigest ? "授权已完成。日报暂未恢复，可以重试。" : GoogleConnections.authorizationError(error)
+                }
+            }
+        }
+    }
+}

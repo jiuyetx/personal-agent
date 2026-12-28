@@ -3,6 +3,7 @@ package webchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -17,7 +18,7 @@ import (
 )
 
 // Long-term memory is owner-scoped, encrypted at rest like turns, and never
-// leaves the webchat store. Entries are immutable: forgetting is a delete.
+// stays in the owner scope. Categories and provenance are sealed with the text.
 const (
 	memoryContentRunes = 2000
 	memoryStoreLimit   = 200
@@ -27,6 +28,7 @@ const (
 )
 
 type memoryEntry struct {
+	Kind         string    `json:"kind,omitempty"`
 	ID           string    `json:"id"`
 	Content      string    `json:"content"`
 	Conversation string    `json:"conversation_id,omitempty"`
@@ -35,11 +37,13 @@ type memoryEntry struct {
 }
 
 type memoryRequest struct {
+	Kind         string `json:"kind,omitempty"`
 	Content      string `json:"content"`
 	Conversation string `json:"conversation_id"`
 }
 
 type memoryPayload struct {
+	Kind         string `json:"kind,omitempty"`
 	Content      string `json:"content"`
 	Conversation string `json:"conversation_id,omitempty"`
 }
@@ -76,14 +80,39 @@ func rememberText(message string) (string, bool) {
 }
 
 func (s *store) addMemory(ctx context.Context, owner int64, content, conversation string) (memoryEntry, error) {
-	id := randomID()
-	plain, err := json.Marshal(memoryPayload{Content: content, Conversation: conversation})
+	return s.saveMemory(ctx, owner, "", memoryRequest{Content: content, Conversation: conversation})
+}
+
+func memoryKind(kind string) string {
+	switch kind {
+	case "", "note":
+		return "note"
+	case "profile", "preference", "episode":
+		return kind
+	default:
+		return ""
+	}
+}
+
+func (s *store) saveMemory(ctx context.Context, owner int64, id string, q memoryRequest) (memoryEntry, error) {
+	q.Content = strings.TrimSpace(q.Content)
+	if err := checkMemory(q); err != nil {
+		return memoryEntry{}, err
+	}
+	kind := memoryKind(q.Kind)
+	if id != "" {
+		return s.editMemory(ctx, owner, id, q.Content, kind)
+	}
+	content, conversation := q.Content, q.Conversation
+
+	id = randomID()
+	plain, err := json.Marshal(memoryPayload{Kind: kind, Content: content, Conversation: conversation})
 	if err != nil {
 		return memoryEntry{}, err
 	}
 	data := s.aead.Seal(nil, nil, plain, memoryBinding(owner, id))
 	var entry memoryEntry
-	entry.ID, entry.Content, entry.Conversation = id, content, conversation
+	entry.ID, entry.Content, entry.Conversation, entry.Kind = id, content, conversation, kind
 	err = s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		if conversation != "" {
 			var exists bool
@@ -106,11 +135,44 @@ func (s *store) addMemory(ctx context.Context, owner int64, content, conversatio
 	return entry, err
 }
 
+func (s *store) editMemory(ctx context.Context, owner int64, id, content, kind string) (memoryEntry, error) {
+	if !validID.MatchString(id) {
+		return memoryEntry{}, errMissing
+	}
+	m := memoryEntry{ID: id, Content: content, Kind: kind}
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		var old []byte
+		err := tx.QueryRow(ctx, `SELECT payload,created_at FROM webchat.memories WHERE owner_id=$1 AND id=$2 FOR UPDATE`, owner, id).Scan(&old, &m.Created)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errMissing
+		}
+		if err != nil {
+			return err
+		}
+		plain, err := s.aead.Open(nil, nil, old, memoryBinding(owner, id))
+		if err != nil {
+			return err
+		}
+		var payload memoryPayload
+		if err = json.Unmarshal(plain, &payload); err != nil {
+			return err
+		}
+		m.Conversation = payload.Conversation
+		plain, err = json.Marshal(memoryPayload{Kind: kind, Content: content, Conversation: m.Conversation})
+		if err != nil {
+			return err
+		}
+		sealed := s.aead.Seal(nil, nil, plain, memoryBinding(owner, id))
+		return tx.QueryRow(ctx, `UPDATE webchat.memories SET payload=$3,updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING updated_at`, owner, id, sealed).Scan(&m.Updated)
+	})
+	return m, err
+}
+
 func (s *store) memories(ctx context.Context, owner int64) ([]memoryEntry, error) {
 	result := []memoryEntry{}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id,payload,created_at,updated_at FROM webchat.memories
-            WHERE owner_id=$1 ORDER BY created_at DESC LIMIT $2`, owner, memoryStoreLimit)
+            WHERE owner_id=$1 ORDER BY updated_at DESC, id LIMIT $2`, owner, memoryStoreLimit)
 		if err != nil {
 			return err
 		}
@@ -129,7 +191,7 @@ func (s *store) memories(ctx context.Context, owner int64) ([]memoryEntry, error
 			if err := json.Unmarshal(plain, &p); err != nil {
 				return err
 			}
-			m.Content, m.Conversation = p.Content, p.Conversation
+			m.Content, m.Conversation, m.Kind = p.Content, p.Conversation, memoryKind(p.Kind)
 			result = append(result, m)
 		}
 		return rows.Err()
@@ -227,12 +289,58 @@ func rankMemories(entries []memoryEntry, question string, limit int) []memoryEnt
 	return result
 }
 
+func personalMemories(entries []memoryEntry, question string, limit int) []memoryEntry {
+	if limit <= 0 {
+		return nil
+	}
+	out := make([]memoryEntry, 0, limit)
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		if entry.Kind == "preference" {
+			out = append(out, entry)
+			seen[entry.ID] = true
+			if len(out) >= min(limit, 2) {
+				break
+			}
+		}
+	}
+	for _, entry := range rankMemories(entries, question, limit) {
+		if len(out) >= limit {
+			break
+		}
+		if !seen[entry.ID] {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func memoryChangeRequested(question string) bool {
+	q := strings.TrimSpace(strings.ToLower(question))
+	for _, prefix := range []string{"记住", "请记住", "帮我记住", "请帮我记住", "记一下", "以后请", "以后不用提醒", "以后别提醒", "以后不再提醒", "忘记", "请忘记", "帮我忘记", "删除这条记忆", "更新记忆", "请更新记忆", "更正记忆", "remember ", "please remember ", "forget ", "please forget ", "update my memory", "correct my memory"} {
+		if strings.HasPrefix(q, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func memoryRecallRequested(question string) bool {
+	q := strings.TrimSpace(strings.ToLower(question))
+	for _, phrase := range []string{"上次", "之前聊", "回顾记忆", "你记得", "where we left", "last time", "what do you remember"} {
+		if strings.Contains(q, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 func readMemoryBody(w http.ResponseWriter, r *http.Request, v any) error {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		return errInvalid
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 	dec.DisallowUnknownFields()
 	if dec.Decode(v) != nil || dec.Decode(new(any)) != io.EOF {
 		return errInvalid
@@ -242,7 +350,7 @@ func readMemoryBody(w http.ResponseWriter, r *http.Request, v any) error {
 
 func checkMemory(q memoryRequest) error {
 	q.Content = strings.TrimSpace(q.Content)
-	if !memoryContentOK(q.Content) || q.Conversation != "" && !validID.MatchString(q.Conversation) {
+	if !memoryContentOK(q.Content) || memoryKind(q.Kind) == "" || q.Conversation != "" && !validID.MatchString(q.Conversation) {
 		return errInvalid
 	}
 	return nil
@@ -267,7 +375,17 @@ func (s *server) memories(w http.ResponseWriter, r *http.Request) {
 		if err = checkMemory(q); err != nil {
 			break
 		}
-		data, err = s.store.addMemory(ctx, owner, strings.TrimSpace(q.Content), q.Conversation)
+		if st, ok := s.store.(*store); ok {
+			if id != "" && q.Conversation != "" {
+				err = errInvalid
+				break
+			}
+			data, err = st.saveMemory(ctx, owner, id, q)
+		} else if id == "" && q.Kind == "" {
+			data, err = s.store.addMemory(ctx, owner, strings.TrimSpace(q.Content), q.Conversation)
+		} else {
+			err = errInvalid
+		}
 	case r.Method == "DELETE":
 		if !validID.MatchString(id) {
 			err = errMissing

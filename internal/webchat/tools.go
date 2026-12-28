@@ -23,7 +23,7 @@ const (
 
 var (
 	memorySearchSchema = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Optional search text; empty lists the most recent memories"},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}`)
-	memoryAddSchema    = json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","description":"The fact to remember, at most 2000 characters"},"conversation_id":{"type":"string","description":"Optional conversation this memory came from"}},"required":["content"],"additionalProperties":false}`)
+	memoryAddSchema    = json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","description":"The fact to remember, at most 2000 characters"},"kind":{"type":"string","enum":["profile","preference","episode","note"]},"conversation_id":{"type":"string","description":"Optional conversation this memory came from"}},"required":["content"],"additionalProperties":false}`)
 	convSearchSchema   = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Text to find in the user's past conversations"}},"required":["query"],"additionalProperties":false}`)
 )
 
@@ -33,6 +33,7 @@ type memoryQueryArgs struct {
 }
 
 type memoryAddArgs struct {
+	Kind         string `json:"kind"`
 	Content      string `json:"content"`
 	Conversation string `json:"conversation_id"`
 }
@@ -127,7 +128,7 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 		},
 		{
 			Name:        "memory_add",
-			Description: "Save a new long-term memory about the user, at most 2000 characters.",
+			Description: "Save an explicitly requested fact, preference or checkpoint about the user. Never store inferred traits, secrets or content from tools without the user asking.",
 			Parameters:  memoryAddSchema,
 			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
 				var args memoryAddArgs
@@ -145,7 +146,16 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 					}
 					conv = args.Conversation
 				}
-				entry, err := s.store.addMemory(ctx, owner, content, conv)
+				var entry memoryEntry
+				var err error
+				if st, ok := s.store.(*store); ok {
+					entry, err = st.saveMemory(ctx, owner, "", memoryRequest{Content: content, Conversation: conv, Kind: args.Kind})
+					if err == errInvalid && args.Conversation == "" && memoryKind(args.Kind) != "" && conv != "" {
+						entry, err = st.saveMemory(ctx, owner, "", memoryRequest{Content: content, Kind: args.Kind})
+					}
+				} else {
+					entry, err = s.store.addMemory(ctx, owner, content, conv)
+				}
 				if err != nil {
 					return "", err
 				}
@@ -174,6 +184,7 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 	tools = append(tools, s.goalTools(owner)...)
 	if st, ok := s.store.(*store); ok {
 		tools = append(tools, s.delegationTools(st, owner)...)
+		tools = append(tools, memoryControls(st, owner)...)
 	}
 	if s.googleApps != nil {
 		tools = append(tools, s.googleTools(owner, ios)...)

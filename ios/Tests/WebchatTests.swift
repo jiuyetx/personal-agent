@@ -118,6 +118,21 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
+    private static func requestData(_ request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var body = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while body.count < 32768 {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            body.append(contentsOf: buffer.prefix(count))
+        }
+        return body
+    }
+
     override func startLoading() {
         let url = request.url!
         var code = 200
@@ -138,6 +153,16 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             body = #"[{"conversation_id":"\#(id)","title":"计划","revision":3,"updated_at":"2026-08-01T10:00:00Z"}]"#
         case "/v1/conversations/" + id:
             body = url.query == "before=2" ? #"[{"revision":1,"question":"a","answer":"b"}]"# : "[]"
+        case "/v1/memories":
+            body = #"[{"id":"\#(id)","kind":"preference","content":"先给结论","conversation_id":"\#(id)"}]"#
+        case "/v1/memories/" + id:
+            if request.httpMethod == "DELETE" { code = 204 }
+            else { body = #"{"id":"\#(id)","kind":"episode","content":"等待审批","conversation_id":"\#(id)"}"# }
+        case "/v1/knowledge":
+            let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value
+            body = #"[{"id":"\#(id)","title":"项目备忘","created_at":"2026-08-01T10:00:00Z","text":"\#(q ?? "")"}]"#
+        case "/v1/conversations/search":
+            body = #"[{"conversation_id":"\#(id)","title":"项目","field":"answer","snippet":"审批","revision":1}]"#
         case "/v1/feed":
             body = request.httpMethod == "POST" ? "{}" : #"[{"id":"action:\#(id)","kind":"approval","title":"需要确认","target":"\#(id)","at":1785578400,"read":false}]"#
         case "/v1/actions/" + id:
@@ -155,6 +180,13 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         case "/v1/chat":
             type = "text/event-stream; charset=utf-8"
             switch url.host {
+            case "resume.example.org":
+                let fields = try? JSONDecoder().decode([String: String].self, from: Self.requestData(request))
+                if fields?["conversation_id"] == id && fields?["message"] == "整理邮件" {
+                    body = meta + chunk + done.replacingOccurrences(of: ":1", with: ":2")
+                } else {
+                    body = meta + connectionEvent + chunk + done
+                }
             case "denied.example.org": code = 401
             case "offline.example.org", "slow.example.org": body = meta + chunk
             case "device.example.org":
@@ -502,3 +534,48 @@ func loginClient(_ name: String = "chat") -> Webchat {
     let paused = try await api.controlWorkflow(fixture, id: id, action: "pause")
     #expect(paused.run.status == "paused")
 }
+
+
+private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gmail\",\"mode\":\"read\",\"account\":\"\(id)\",\"reason\":\"expired\",\"resume\":true}\n\n"
+
+@Test func verifiedConnectionEventUsesKnownConnectorAndFollowsMeta() throws {
+    let events = try parse(meta + connectionEvent + done)
+    #expect(events.first == .connection(.init(kind: "gmail", mode: "read", account: id, reason: "expired", resume: true)))
+    for bad in [connectionEvent, meta + connectionEvent + connectionEvent,
+                meta + connectionEvent.replacingOccurrences(of: "gmail", with: "unknown"),
+                meta + connectionEvent.replacingOccurrences(of: id, with: "invalid")] {
+        #expect(throws: AgentError.invalidResponse) { try parse(bad) }
+    }
+}
+
+@Test func personalMemoryAndLibraryProtocol() async throws {
+    let api = client()
+    let memory = try #require(try await api.memories(fixture).first)
+    #expect(memory.kind == .preference)
+    let amended = try await api.saveMemory(fixture, id: memory.id, kind: .episode, content: "等待审批")
+    #expect(amended.kind == .episode && amended.conversationId == id)
+    try await api.removeMemory(fixture, id: memory.id)
+    let files = try await api.knowledge(fixture, query: "计划 & 进展")
+    #expect(files.first?.text == "计划 & 进展")
+    let hits = try await api.searchConversations(fixture, query: "审批")
+    #expect(hits.first?.title == "项目")
+}
+
+#if os(iOS)
+@Test @MainActor func reconnectResumesOriginalRequestOnlyForTheSameAccount() async throws {
+    let model = ChatViewModel(api: client("resume"), session: fixture)
+    model.draft = "整理邮件"
+    model.send()
+    for _ in 0..<200 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(model.connectionRequest?.account == id)
+    let wrong = GoogleLink(id: trace, kind: .gmail, email: "other@example.org", mode: "read")
+    #expect(!model.resumeAfterConnection(wrong))
+    #expect(model.turns.count == 1)
+    let correct = GoogleLink(id: id, kind: .gmail, email: "owner@example.org", mode: "read")
+    #expect(model.resumeAfterConnection(correct))
+    for _ in 0..<200 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(model.turns.count == 2)
+    #expect(model.turns.last?.question == "整理邮件")
+    #expect(model.connectionRequest == nil)
+}
+#endif

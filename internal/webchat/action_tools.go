@@ -69,10 +69,14 @@ func (s *server) proposeAction(ctx context.Context, owner int64, source, kind st
 func (s *server) manageConn(ctx context.Context, owner int64, kind, account string) (grantRecord, error) {
 	rec, err := s.googleConn(ctx, owner, kind, account)
 	if err != nil {
+		var required *connectionRequired
+		if errors.As(err, &required) {
+			required.Mode = "manage"
+		}
 		return rec, err
 	}
 	if rec.Account.Mode != "manage" {
-		return rec, fmt.Errorf("%s 账号 %s 只有只读权限；请让用户在 App 连接器中重新授权为管理模式", kind, rec.Account.Email)
+		return rec, &connectionRequired{Kind: kind, Mode: "manage", Account: rec.Account.ID, Reason: "upgrade"}
 	}
 	return rec, nil
 }

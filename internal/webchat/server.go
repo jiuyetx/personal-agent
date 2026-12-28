@@ -167,6 +167,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("DELETE /v1/conversations/{id}", s.manage)
 	mux.HandleFunc("GET /v1/memories", s.memories)
 	mux.HandleFunc("POST /v1/memories", s.memories)
+	mux.HandleFunc("POST /v1/memories/{id}", s.memories)
 	mux.HandleFunc("DELETE /v1/memories/{id}", s.memories)
 	mux.HandleFunc("GET /v1/scheduled", s.scheduled)
 	mux.HandleFunc("POST /v1/scheduled", s.scheduled)
@@ -432,7 +433,11 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	}
 	if remember {
 		if err := t.step("memory.remember", func() error {
-			_, err := s.store.addMemory(ctx, owner, text, q.ID)
+			source := q.ID
+			if snap.Revision == 0 {
+				source = ""
+			}
+			_, err := s.store.addMemory(ctx, owner, text, source)
 			return err
 		}); err != nil {
 			return nil, err

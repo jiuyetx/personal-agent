@@ -17,12 +17,13 @@ type feedItem struct {
 	Kind   string `json:"kind"`
 	Title  string `json:"title"`
 	Detail string `json:"detail,omitempty"`
+	Reason string `json:"reason,omitempty"`
 	Target string `json:"target"`
 	At     int64  `json:"at"`
 	Read   bool   `json:"read"`
 }
 
-var feedReadID = regexp.MustCompile(`^(digest|workflow|action|schedule|suggestion):[0-9a-f]{32}(:[0-9]{1,12})?$`)
+var feedReadID = regexp.MustCompile(`^(digest|workflow|action|schedule|suggestion|followup):[0-9a-f]{32}(:[0-9]{1,12})?$`)
 
 func (s *server) feedAPI(w http.ResponseWriter, r *http.Request) {
 	owner, err := s.authorize(r)
@@ -39,17 +40,22 @@ func (s *server) feedAPI(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if r.Method == http.MethodPost {
 		var q struct {
-			ID string `json:"id"`
+			ID          string `json:"id"`
+			Disposition string `json:"disposition,omitempty"`
 		}
 		if !readV2Body(w, r, &q) {
 			return
 		}
-		if !feedReadID.MatchString(q.ID) {
+		if !feedReadID.MatchString(q.ID) || q.Disposition != "" &&
+			(!(strings.HasPrefix(q.ID, "suggestion:") || strings.HasPrefix(q.ID, "followup:")) ||
+				(q.Disposition != "accepted" && q.Disposition != "dismissed")) {
 			reply(w, 400, nil)
 			return
 		}
 		err := st.scoped(ctx, owner, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, "INSERT INTO webchat.feed_reads(owner_id,id) VALUES($1,$2) ON CONFLICT DO NOTHING", owner, q.ID); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO webchat.feed_reads(owner_id,id,disposition) VALUES($1,$2,nullif($3,''))
+			ON CONFLICT (owner_id,id) DO UPDATE SET disposition=excluded.disposition, read_at=now()
+			WHERE webchat.feed_reads.disposition IS NULL AND excluded.disposition IS NOT NULL`, owner, q.ID, q.Disposition); err != nil {
 				return err
 			}
 			_, err := tx.Exec(ctx, `DELETE FROM webchat.feed_reads WHERE owner_id=$1 AND id IN
@@ -72,6 +78,7 @@ func (s *store) feedItems(ctx context.Context, owner int64, now time.Time) ([]fe
 	}
 	var deliveries []delivery
 	reads := map[string]bool{}
+	dismissedFollowups := 0
 	since := now.AddDate(0, 0, -7)
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id,kind,value,state,target,at FROM (
@@ -124,7 +131,7 @@ func (s *store) feedItems(ctx context.Context, owner int64, now time.Time) ([]fe
 			case "ScheduleIssue":
 				item.Kind, item.Title, item.Detail = "schedule_issue", "定时任务未能交付", "在定时任务中查看状态与下次运行时间。"
 			case "Suggestion":
-				item.Kind, item.Title, item.Detail = "suggestion", "目标即将到期", value
+				item.Kind, item.Title, item.Detail, item.Reason = "suggestion", "目标即将到期", value, "目标日期在未来三天内。"
 			}
 			items = append(items, item)
 		}
@@ -148,22 +155,54 @@ func (s *store) feedItems(ctx context.Context, owner int64, now time.Time) ([]fe
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		rows, err = tx.Query(ctx, "SELECT id FROM webchat.feed_reads WHERE owner_id=$1", owner)
+		rows, err = tx.Query(ctx, "SELECT id,coalesce(disposition,''),read_at FROM webchat.feed_reads WHERE owner_id=$1", owner)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
+			var id, disposition string
+			var at time.Time
+			if err := rows.Scan(&id, &disposition, &at); err != nil {
 				return err
 			}
 			reads[id] = true
+			if strings.HasPrefix(id, "followup:") && disposition == "dismissed" && at.After(now.AddDate(0, 0, -14)) {
+				dismissedFollowups++
+			}
 		}
 		return rows.Err()
 	})
 	if err != nil {
 		return nil, err
+	}
+	if dismissedFollowups < 2 {
+		rows, payloads, err := s.goalList(ctx, owner)
+		if err != nil {
+			return nil, err
+		}
+		already := map[string]bool{}
+		for _, item := range items {
+			if item.Kind == "suggestion" {
+				already[item.Target] = true
+			}
+		}
+		for i, goal := range rows {
+			if goal.Status != "active" || already[goal.ID] || goal.Updated.After(since) {
+				continue
+			}
+			for _, step := range payloads[i].Steps {
+				if step.Status != "pending" {
+					continue
+				}
+				id := "followup:" + goal.ID + ":" + fmt.Sprint(goal.Updated.Unix())
+				if !reads[id] {
+					items = append(items, feedItem{ID: id, Kind: "suggestion", Title: "可继续推进的目标", Detail: goal.Title,
+						Reason: "目标至少一周未更新。下一步：" + clipRunes(step.Title, 100), Target: goal.ID, At: goal.Updated.Unix()})
+				}
+				break
+			}
+		}
 	}
 	seenConversation := map[string]bool{}
 	for _, item := range items {

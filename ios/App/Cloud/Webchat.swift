@@ -105,8 +105,40 @@ struct ActionPreview: Decodable, Sendable {
 struct FeedItem: Decodable, Identifiable, Sendable {
     let id, kind, title, target: String
     let detail: String?
+    let reason: String?
     let at: Int64
     let read: Bool
+}
+
+enum MemoryKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case note, profile, preference, episode
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .note: "笔记"
+        case .profile: "个人资料"
+        case .preference: "偏好"
+        case .episode: "进展记录"
+        }
+    }
+}
+
+struct AgentMemory: Decodable, Identifiable, Sendable {
+    let id, content: String
+    let kind: MemoryKind?
+    let conversationId: String?
+}
+
+struct KnowledgeFile: Decodable, Identifiable, Sendable {
+    let id, title: String
+    let text: String?
+    let createdAt: String
+}
+
+struct ConversationMatch: Decodable, Identifiable, Sendable {
+    let conversationId, title, field, snippet: String
+    let revision: Int
+    var id: String { "\(conversationId)-\(revision)-\(field)" }
 }
 
 struct WorkflowRun: Decodable, Identifiable, Sendable {
@@ -164,8 +196,9 @@ struct WorkflowDetail: Decodable, Sendable {
     let artifacts: [Artifact]?
     let summary: Artifact?
     let deadline: String
+    let connection: ChatStream.ConnectionRequest?
 
-    enum CodingKeys: String, CodingKey { case steps, artifacts, summary, deadline }
+    enum CodingKeys: String, CodingKey { case steps, artifacts, summary, deadline, connection }
 
     init(from decoder: Decoder) throws {
         run = try WorkflowRun(from: decoder)
@@ -174,6 +207,7 @@ struct WorkflowDetail: Decodable, Sendable {
         artifacts = try values.decodeIfPresent([Artifact].self, forKey: .artifacts)
         summary = try values.decodeIfPresent(Artifact.self, forKey: .summary)
         deadline = try values.decode(String.self, forKey: .deadline)
+        connection = try values.decodeIfPresent(ChatStream.ConnectionRequest.self, forKey: .connection)
     }
 }
 
@@ -515,9 +549,71 @@ struct Webchat: Sendable {
         try await read(request("v1/feed", cookie: session.cookie, tag: session.tag))
     }
 
-    func markFeedRead(_ session: CloudSession, id: String) async throws {
+    func markFeedRead(_ session: CloudSession, id: String, disposition: String? = nil) async throws {
         struct Acknowledgement: Decodable {}
-        let _: Acknowledgement = try await postJSON("v1/feed", session, ["id": id])
+        var fields = ["id": id]
+        fields["disposition"] = disposition
+        let _: Acknowledgement = try await postJSON("v1/feed", session, fields)
+    }
+
+    func memories(_ session: CloudSession) async throws -> [AgentMemory] {
+        try await read(request("v1/memories", cookie: session.cookie, tag: session.tag))
+    }
+
+    func saveMemory(_ session: CloudSession, id: String?, kind: MemoryKind, content: String) async throws -> AgentMemory {
+        if let id, !Self.isID(id) { throw AgentError.invalidResponse }
+        guard (1...2000).contains(content.unicodeScalars.count) else { throw AgentError.oversized }
+        return try await postJSON("v1/memories" + (id.map { "/" + $0 } ?? ""), session,
+                                  ["kind": kind.rawValue, "content": content])
+    }
+
+    func removeMemory(_ session: CloudSession, id: String) async throws {
+        try await remove("v1/memories", session: session, id: id)
+    }
+
+    func searchConversations(_ session: CloudSession, query: String) async throws -> [ConversationMatch] {
+        try await read(queryRequest("v1/conversations/search", session: session, name: "q", value: query, limit: 512))
+    }
+
+    func knowledge(_ session: CloudSession, query: String = "") async throws -> [KnowledgeFile] {
+        try await read(queryRequest("v1/knowledge", session: session, name: "q", value: query, limit: 240))
+    }
+
+    func knowledgeFile(_ session: CloudSession, id: String) async throws -> KnowledgeFile {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        return try await read(request("v1/knowledge/" + id, cookie: session.cookie, tag: session.tag))
+    }
+
+    static func validatesKnowledge(title: String, text: String) -> Bool {
+        (1...240).contains(title.unicodeScalars.count) &&
+        (1...(24 * 1024)).contains(text.utf8.count) &&
+        !text.contains("\0") && !title.contains(where: \.isNewline)
+    }
+
+    func addKnowledge(_ session: CloudSession, title: String, text: String) async throws -> KnowledgeFile {
+        guard Self.validatesKnowledge(title: title, text: text) else { throw AgentError.oversized }
+        return try await postJSON("v1/knowledge", session, ["title": title, "text": text])
+    }
+
+    func removeKnowledge(_ session: CloudSession, id: String) async throws {
+        try await remove("v1/knowledge", session: session, id: id)
+    }
+
+    private func remove(_ path: String, session: CloudSession, id: String) async throws {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        let req = try request(path + "/" + id, method: "DELETE", cookie: session.cookie, tag: session.tag)
+        let (_, response) = try await network.data(for: req)
+        try check(response, type: nil)
+    }
+
+    private func queryRequest(_ path: String, session: CloudSession, name: String, value: String, limit: Int) throws -> URLRequest {
+        guard value.utf8.count <= limit else { throw AgentError.oversized }
+        var req = try request(path, cookie: session.cookie, tag: session.tag)
+        if !value.isEmpty, let url = req.url, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.queryItems = [URLQueryItem(name: name, value: value)]
+            req.url = components.url
+        }
+        return req
     }
 
     func action(_ session: CloudSession, id: String) async throws -> PendingAction {
@@ -525,8 +621,8 @@ struct Webchat: Sendable {
         return try await read(request("v1/actions/\(id)", cookie: session.cookie, tag: session.tag))
     }
 
-    func workflows(_ session: CloudSession) async throws -> [WorkflowRun] {
-        try await read(request("v1/workflows", cookie: session.cookie, tag: session.tag))
+    func workflows(_ session: CloudSession, query: String = "") async throws -> [WorkflowRun] {
+        try await read(queryRequest("v1/workflows", session: session, name: "q", value: query, limit: 240))
     }
 
     func workflow(_ session: CloudSession, id: String) async throws -> WorkflowDetail {
@@ -638,6 +734,7 @@ struct Webchat: Sendable {
 
     func chat(_ session: CloudSession, id: String?, message: String,
               device: (@MainActor @Sendable (ChatStream.DeviceCall) async -> String)? = nil,
+              connection: (@MainActor @Sendable (ChatStream.ConnectionRequest) -> Void)? = nil,
               delta: @MainActor @Sendable (String) -> Void) async throws -> Receipt {
         let req = try chatRequest(session, id: id, message: message)
         let (bytes, response) = try await network.bytes(for: req)
@@ -654,6 +751,7 @@ struct Webchat: Sendable {
                 // A failed post leaves the server waiting out its timeout;
                 // never abort the chat over a device round trip.
                 try? await deviceResult(session, requestID: call.requestID, result: result)
+            case .connection(let request): await connection?(request)
             case .done(let receipt): return receipt
             }
         }

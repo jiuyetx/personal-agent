@@ -40,6 +40,7 @@ func (s *server) workflowExecutor(st *store, owner int64, v workflowState) (*wor
 		err := e.Register(v.Input.Kind, name, func(ctx context.Context, _ workflow.Job) workflow.Result {
 			artifacts, usage, err := s.workflowStep(ctx, st, owner, v, name)
 			out.artifacts, out.usage = artifacts, usage
+			errors.As(err, &out.connection)
 			return workflow.Result{Code: workflowStepCode(err)}
 		}, nil)
 		if err != nil {
@@ -50,18 +51,20 @@ func (s *server) workflowExecutor(st *store, owner int64, v workflowState) (*wor
 }
 
 type workflowStepOutput struct {
-	artifacts []workflowArtifact
-	usage     workflowUsage
+	artifacts  []workflowArtifact
+	usage      workflowUsage
+	connection *connectionRequired
 }
 
 func workflowStepCode(err error) workflow.Code {
 	var api *googleapi.Error
+	var required *connectionRequired
 	switch {
 	case err == nil:
 		return workflow.Success
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return workflow.Timeout
-	case errors.Is(err, errInvalid), errors.Is(err, errDenied), errors.Is(err, errGoogleLogin):
+	case errors.Is(err, errInvalid), errors.Is(err, errDenied), errors.Is(err, errGoogleLogin), errors.As(err, &required):
 		return workflow.Invalid
 	case errors.Is(err, errMissing):
 		return workflow.NoData
@@ -273,6 +276,9 @@ func (s *server) runWorkflowStep(ctx context.Context, st *store, ref workflowRef
 			return false
 		}
 		current.Usage.add(out.usage)
+		if out.connection != nil {
+			current.Connection = out.connection
+		}
 		if res.Code == workflow.Success && len(out.artifacts) > 0 {
 			current.Artifacts[v.Run.Steps[claim.Step].Name] = out.artifacts
 		}
@@ -305,7 +311,7 @@ func (s *server) newWorkflow(ctx context.Context, st *store, owner int64, in wor
 		for _, choice := range []struct{ kind, id string }{{"gmail", in.Gmail}, {"calendar", in.Calendar}} {
 			account, err := s.googleConn(ctx, owner, choice.kind, choice.id)
 			if err != nil {
-				return v, errInvalid
+				return v, err
 			}
 			if choice.kind == "gmail" {
 				v.Input.Gmail = account.Account.ID

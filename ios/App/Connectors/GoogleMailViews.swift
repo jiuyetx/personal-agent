@@ -39,9 +39,24 @@ enum MailDigest {
     }
 }
 
+struct MailDigestStatus: Decodable, Sendable {
+    let enabled: Bool
+    let cutoff: Int64?
+    let latest: String?
+    let problem: String?
+}
+
+extension EnvironmentValues {
+    @Entry var mailDigestTarget: Binding<String?>?
+}
+
 struct GoogleMailbox: View {
     let api: LinkedGoogleAPI
     let device: DeviceConnections
+    @Environment(\.mailDigestTarget) private var mailDigestTarget
+    @State private var schedule: MailDigestStatus?
+    @State private var updatingSchedule = false
+    @State private var scheduleProblem: String?
     @State private var digest: String?
     @State private var items: [GmailItem] = []
     @State private var search = ""
@@ -77,6 +92,7 @@ struct GoogleMailbox: View {
             } footer: {
                 Text("在本机整理该账号今天收件箱中最近 15 封邮件的主题和预览。")
             }
+            dailyDigest
             Section {
                 Toggle(isOn: Binding(get: { alerts.enabled(api.link.id) }, set: { on in
                     if on { Task { await alerts.enable(api) } } else { alerts.disable(api.link.id) }
@@ -150,8 +166,67 @@ struct GoogleMailbox: View {
         .sheet(isPresented: $writing) {
             GmailComposer(api: api, reply: nil) { notice = "Gmail 已确认发送。" }
         }
-        .task { await load() }
-        .refreshable { await load() }
+        .task { await refreshMailbox() }
+        .refreshable { await refreshMailbox() }
+    }
+
+    private var dailyDigest: some View {
+        Section {
+            Toggle(isOn: Binding(get: { schedule?.enabled == true }, set: { on in
+                Task { await updateSchedule(on ? "on" : "off") }
+            })) {
+                Label("每日自动分类与总结", systemImage: "calendar.badge.clock")
+            }.disabled(schedule == nil || updatingSchedule || busy)
+            if updatingSchedule { ProgressView("正在同步日报设置") }
+            if let scheduleProblem {
+                Text(scheduleProblem).font(.footnote).foregroundStyle(.secondary)
+                Button("刷新日报设置") { Task { await updateSchedule("status") } }
+                    .disabled(updatingSchedule || busy)
+            }
+            if let schedule, schedule.enabled {
+                if schedule.problem == "reconnect" {
+                    Text("Google 授权已失效，请重新连接邮箱并再次开启日报。")
+                } else if schedule.problem == "retry" {
+                    Text("暂时无法生成日报，服务器会自动重试。")
+                } else if let cutoff = schedule.cutoff {
+                    let time = Date(timeIntervalSince1970: TimeInterval(cutoff))
+                    if time <= .now {
+                        Text("本期日报待生成，下拉刷新查看进度。")
+                    } else {
+                        Text("下次汇总 · 北京时间 \(time, format: .dateTime.month().day()) 08:30")
+                            .environment(\.timeZone, TimeZone(secondsFromGMT: 8 * 3600)!)
+                    }
+                }
+                if let id = schedule.latest, Webchat.isID(id), let mailDigestTarget {
+                    Button("打开最近一期日报") { mailDigestTarget.wrappedValue = id }
+                }
+            }
+        } footer: {
+            Text("每天北京时间 08:30，服务器按类别整理过去 24 小时的收件箱邮件，用主题和预览生成重点摘要，保存到「历史记录」。无需打开 App，不修改邮箱，不另发通知。")
+        }
+    }
+
+    private func refreshMailbox() async {
+        await updateSchedule("status")
+        await load()
+    }
+
+    private func updateSchedule(_ action: String) async {
+        guard !updatingSchedule else { return }
+        updatingSchedule = true
+        scheduleProblem = nil
+        defer { updatingSchedule = false }
+        do {
+            let result: MailDigestStatus = try await api.call(.digest, ["action": action])
+            schedule = result
+        } catch {
+            if !Task.isCancelled {
+                schedule = nil
+                scheduleProblem = (error as? AgentError) == .http(404)
+                    ? "请确认服务端已更新邮件日报接口，且邮箱仍已连接。"
+                    : GoogleConnections.explain(error)
+            }
+        }
     }
 
     private static let filters = ["in:inbox", "in:inbox is:unread", "is:important", "is:starred", "in:sent"]

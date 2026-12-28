@@ -85,15 +85,15 @@ test('Google connectors use an exact route allowlist, no asset fallback or autom
   for (const [path,method,code] of [
     ['/auth/google/connectors/callback?state=sample&code=synthetic','GET',204],
     ['/v1/connectors/accounts','GET',204], ['/v1/connectors/connect','POST',204],
-    ['/v1/connectors/alerts','GET',405], ['/v1/connectors/send','GET',405], ['/v1/connectors/send','DELETE',405],
+    ['/v1/connectors/digest','GET',405], ['/v1/connectors/alerts','GET',405], ['/v1/connectors/send','GET',405], ['/v1/connectors/send','DELETE',405],
     ['/v1/connectors/invented','POST',404], ['/auth/google/connectors/callback','POST',405]
   ]) {
     assert.equal((await worker.fetch(new Request(origin + path,{method}),env)).status,code)
   }
-  for (const op of ['finish','disconnect','list','alerts','get','modify','prepare','send','events','createEvent']) {
+  for (const op of ['finish','disconnect','list','alerts','digest','get','modify','prepare','send','events','createEvent']) {
     assert.equal((await worker.fetch(new Request(origin + '/v1/connectors/' + op, { method: 'POST' }), env)).status, 204)
   }
-  assert.equal(seen.length, 13)
+  assert.equal(seen.length, 14)
 })
 
 test('social login forwards only exact methods, preserving callbacks and the Webchat cookie', async t => {

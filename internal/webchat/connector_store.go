@@ -74,6 +74,12 @@ func (s *store) saveConnection(ctx context.Context, owner int64, g grantRecord) 
 		if g.revision == 0 {
 			_, e := tx.Exec(ctx, `INSERT INTO webchat.google_connections(owner_id,id,payload) VALUES($1,$2,$3)
                 ON CONFLICT(owner_id,id) DO UPDATE SET payload=excluded.payload,revision=webchat.google_connections.revision+1`, owner, id, payload)
+			if e != nil {
+				return e
+			}
+			// Reauthorization replaces the grant. Consent for background reads
+			// is separate and never carries over to a new grant.
+			_, e = tx.Exec(ctx, "DELETE FROM webchat.mail_digests WHERE owner_id=$1 AND account_id=$2", owner, id)
 			return e
 		}
 		tag, e := tx.Exec(ctx, "UPDATE webchat.google_connections SET payload=$3,revision=revision+1 WHERE owner_id=$1 AND id=$2 AND revision=$4 AND payload=$5", owner, id, payload, g.revision, g.previous)

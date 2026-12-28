@@ -100,7 +100,7 @@ func (s *store) actionList(ctx context.Context, owner int64) ([]actionRow, []act
 	var rows []actionRow
 	var receipts [][]byte
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		q, err := tx.Query(ctx, "SELECT "+actionFields+",receipt FROM webchat.actions WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 50", owner)
+		q, err := tx.Query(ctx, "SELECT "+actionFields+",receipt FROM webchat.actions WHERE owner_id=$1 ORDER BY (status='pending') DESC, created_at DESC, id LIMIT 100", owner)
 		if err != nil {
 			return err
 		}
@@ -162,13 +162,12 @@ func (s *store) actionGet(ctx context.Context, owner int64, id string) (actionRo
 	return x, p, receipt, nil
 }
 
-// actionDecide moves a pending action to a terminal status with its sealed
-// receipt in one scoped write. The status guard makes double approval and
-// cancel-during-execution lose cleanly.
-func (s *store) actionDecide(ctx context.Context, owner int64, id, status string, receipt []byte) error {
+// A durable pending → executing claim happens before any external write.
+// A stopped process leaves an unresolved claim, which must never be replayed.
+func (s *store) actionTransition(ctx context.Context, owner int64, id, from, to string, receipt []byte) error {
 	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE webchat.actions SET status=$3, receipt=$4, decided_at=now()
-			WHERE owner_id=$1 AND id=$2 AND status='pending'`, owner, id, status, receipt)
+			WHERE owner_id=$1 AND id=$2 AND status=$5`, owner, id, to, receipt, from)
 		if err != nil {
 			return err
 		}
@@ -185,19 +184,4 @@ func (s *store) actionSealReceipt(owner int64, id string, r actionReceipt) ([]by
 		return nil, err
 	}
 	return s.aead.Seal(nil, nil, plain, actionBinding(owner, id)), nil
-}
-
-// actionSetPayload rewrites the sealed proposal while the action is still
-// pending; used to record a forced calendar approval.
-func (s *store) actionSetPayload(ctx context.Context, owner int64, id string, payload []byte) error {
-	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, "UPDATE webchat.actions SET payload=$3 WHERE owner_id=$1 AND id=$2 AND status='pending'", owner, id, payload)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return errConflict
-		}
-		return nil
-	})
 }

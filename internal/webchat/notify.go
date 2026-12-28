@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -45,13 +46,27 @@ func (c Config) notifier() (notify.Notifier, error) {
 // already be short, sanitized summaries — never prompts, tokens, paths or
 // secrets. Delivery is best-effort: failures are logged and dropped.
 func (s *server) push(level notify.Level, eventID, convID, title, body string) {
-	n := s.notifier
-	if n == nil {
-		return
-	}
 	notice := notify.Notice{ID: eventID, Level: level, Title: title, Body: body}
 	if convID != "" {
 		notice.URL = conversationURL(convID)
+	}
+	s.deliverNotice(notice)
+}
+
+func (s *server) notifyApproval(owner int64, id string) {
+	if owner <= 0 || s.barkOwner != owner || !validID.MatchString(id) {
+		return
+	}
+	s.deliverNotice(notify.Notice{
+		ID: "approval-" + id, Level: notify.Active, Title: "Personal Agent",
+		Body: "有一项操作需要你确认。", URL: pushScheme + "://action/" + id,
+	})
+}
+
+func (s *server) deliverNotice(notice notify.Notice) {
+	n := s.notifier
+	if n == nil {
+		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -61,4 +76,15 @@ func (s *server) push(level notify.Level, eventID, convID, title, body string) {
 			fmt.Fprintln(os.Stderr, "Bark 推送失败（已放弃）:", err)
 		}
 	}()
+}
+
+func (c Config) barkRecipient() (int64, error) {
+	if c.BarkOwner == "" {
+		return 0, nil
+	}
+	owner, err := strconv.ParseInt(c.BarkOwner, 10, 64)
+	if err != nil || owner <= 0 || owner >= 1<<53 {
+		return 0, fmt.Errorf("invalid WEBCHAT_BARK_OWNER_ID")
+	}
+	return owner, nil
 }

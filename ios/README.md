@@ -1,8 +1,16 @@
 # Personal Agent for iOS
 
-打开应用直接进入云端对话窗口。可以先写问题，发送时再登录，也可以从输入框旁的拼图进入连接器。应用使用 Swift 6、SwiftUI、MVVM、URLSession 和 SSE，无第三方运行时依赖。
+打开应用进入「今日」。可以在「对话」先写问题，发送时再登录。应用使用 Swift 6、SwiftUI、MVVM、URLSession 和 SSE，无第三方运行时依赖。
 
 <img src="docs/home.png" width="245" alt="云端对话首页"> <img src="docs/login.png" width="245" alt="Google 和 GitHub 登录选项"> <img src="docs/connectors.png" width="245" alt="连接器中心">
+
+## 今日、对话与进展
+
+- 「今日」汇集待确认操作、邮件日报、定时任务交付和后台报告。目标临近截止时显示复盘建议。已读状态跟随云端账号。
+- 「对话」可以委托定时提醒、Gmail 日报和后台报告。例如「工作日早上九点提醒我复查安排」或「后台做一份邮件与日历简报」。后台简报需要相应的 Google 授权。
+- 「进展」可查看目标、定时任务和后台工作流，打开详情查看来源、暂停、恢复或重试。发送邮件等外部操作仍须预览并确认。
+- 「设置」管理连接和账号。「Gmail 设置 → 分类规则」可纠正或删除已保存的规则。
+- Bark 待确认通知可选。服务端须同时配置设备密钥与 `WEBCHAT_BARK_OWNER_ID`，通知只发给绑定账号，点击可打开操作详情。
 
 ## 运行
 

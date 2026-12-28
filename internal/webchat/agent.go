@@ -2,6 +2,7 @@ package webchat
 
 import (
 	"context"
+	"time"
 
 	"personal-agent/internal/chat"
 )
@@ -113,4 +114,23 @@ func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snap
 			return answer, err
 		},
 	}
+}
+
+type scheduledConversation struct {
+	convStore
+	store    *store
+	task     schedRow
+	next     time.Time
+	terminal string
+}
+
+func (c scheduledConversation) Commit(ctx context.Context, _ string, rev int64, answer *chat.Turn) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if answer == nil {
+		return errInvalid
+	}
+	return c.store.scheduledDeliver(ctx, c.owner, c.task.ID, c.id,
+		turn{Revision: rev + 1, Question: answer.Question, Answer: answer.Answer}, c.task.NextRunAt, c.next, c.terminal)
 }

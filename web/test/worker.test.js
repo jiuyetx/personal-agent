@@ -62,7 +62,7 @@ test('task management only forwards supported routes, preserving the session bin
       ['/v1/traces/owners',['GET']], ['/v1/conversations/search',['GET']], ['/v1/conversations/'+id,['GET','DELETE']],
       ['/v1/memories',['GET','POST']], ['/v1/memories/'+id,['DELETE']],
       ['/v1/scheduled',['GET','POST']], ['/v1/scheduled/'+id,['POST']], ['/v1/today',['GET']],
-      ['/v1/actions',['GET']], ['/v1/actions/'+id,['POST']],
+      ['/v1/feed',['GET','POST']], ['/v1/actions',['GET']], ['/v1/actions/'+id,['GET','POST']],
       ['/v1/mail-rules',['GET','POST']], ['/v1/mail-rules/'+id,['DELETE']],
       ['/v1/goals',['GET','POST']], ['/v1/goals/'+id,['GET','POST']],
       ['/v1/workflows',['GET','POST']], ['/v1/workflows/'+id,['GET','POST']], ['/v1/workflow-metrics',['GET']],
@@ -77,7 +77,7 @@ test('task management only forwards supported routes, preserving the session bin
   for (const path of ['/v1/grants/other', '/v1/tasks/other', '/v1/tasks/'+id+'/approve', '/v1/workflows/' + id + '/retry', '/v1/knowledge/not-an-id']) {
     assert.equal((await send('POST',path)).status, 404)
   }
-  assert.equal(forwarded.length, 35)
+  assert.equal(forwarded.length, 38)
 })
 
 test('Google connectors use an exact route allowlist, no asset fallback or automatic redirects', async t => {

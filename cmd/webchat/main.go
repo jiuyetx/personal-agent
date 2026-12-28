@@ -62,7 +62,7 @@ func main() {
 			DatabaseURL: env("WEBCHAT_DATABASE_URL"), Key: key, Model: env("WEBCHAT_MODEL"),
 			OllamaURL: env("WEBCHAT_OLLAMA_URL"), TraceDir: env("WEBCHAT_TRACE_DIR"),
 			BarkDeviceKey: env("WEBCHAT_BARK_DEVICE_KEY"), BarkServer: env("WEBCHAT_BARK_SERVER"),
-			BarkGroup: env("WEBCHAT_BARK_GROUP"), BarkURL: env("WEBCHAT_BARK_URL"),
+			BarkGroup: env("WEBCHAT_BARK_GROUP"), BarkURL: env("WEBCHAT_BARK_URL"), BarkOwner: env("WEBCHAT_BARK_OWNER_ID"),
 		})
 		cancel()
 		if err == nil {

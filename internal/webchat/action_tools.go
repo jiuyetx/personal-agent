@@ -60,6 +60,7 @@ func (s *server) proposeAction(ctx context.Context, owner int64, source, kind st
 	if err != nil {
 		return "", err
 	}
+	s.notifyApproval(owner, row.ID)
 	return fmt.Sprintf("已提交待确认操作 %s（%s）。它不会自动执行，用户需要在 App 的「待确认」中批准。", row.ID, row.Summary), nil
 }
 

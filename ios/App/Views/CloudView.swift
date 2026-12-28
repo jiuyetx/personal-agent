@@ -5,6 +5,7 @@ struct HistoryView: View {
     @Environment(Account.self) private var account
     @State private var conversations: [Conversation]?
     @State private var problem: String?
+    @State private var query = ""
     let api: Webchat
     let session: CloudSession
     let select: (String) -> Void
@@ -22,7 +23,7 @@ struct HistoryView: View {
                     if conversations.isEmpty {
                         ContentUnavailableView("还没有云端对话", systemImage: "bubble.left.and.bubble.right")
                     } else {
-                        List(conversations) { item in
+                        List(conversations.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }) { item in
                             Button {
                                 dismiss()
                                 select(item.id)
@@ -44,6 +45,7 @@ struct HistoryView: View {
                     }
                 } else { ProgressView() }
             }
+            .searchable(text: $query, prompt: "搜索对话标题")
             .navigationTitle("云端历史")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() } }

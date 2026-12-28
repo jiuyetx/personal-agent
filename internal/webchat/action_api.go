@@ -2,6 +2,7 @@ package webchat
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -17,7 +18,20 @@ type apiAction struct {
 	Source  string         `json:"source"`
 	Created int64          `json:"created_at"`
 	Decided int64          `json:"decided_at,omitempty"`
+	Preview *actionPreview `json:"preview,omitempty"`
 	Receipt *actionReceipt `json:"receipt,omitempty"`
+}
+
+type actionPreview struct {
+	Account    string `json:"account"`
+	To         string `json:"to,omitempty"`
+	Subject    string `json:"subject,omitempty"`
+	Body       string `json:"body,omitempty"`
+	Title      string `json:"title,omitempty"`
+	Start      string `json:"start,omitempty"`
+	End        string `json:"end,omitempty"`
+	MessageID  string `json:"message_id,omitempty"`
+	MailAction string `json:"mail_action,omitempty"`
 }
 
 func apiActionOf(x actionRow, r *actionReceipt) apiAction {
@@ -25,6 +39,10 @@ func apiActionOf(x actionRow, r *actionReceipt) apiAction {
 		Source: x.Source, Created: x.Created.Unix(), Receipt: r}
 	if x.Decided != nil {
 		out.Decided = x.Decided.Unix()
+	}
+	if out.Status == "executing" && x.Decided != nil && time.Since(*x.Decided) > 90*time.Second {
+		out.Status = "uncertain"
+		out.Receipt = &actionReceipt{Error: "无法确认外部操作结果。请先在原应用核对。"}
 	}
 	return out
 }
@@ -65,6 +83,20 @@ func (s *server) actionsAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		reply(w, 200, out)
+	case r.Method == "GET" && id != "":
+		if !validID.MatchString(id) {
+			reply(w, 404, nil)
+			return
+		}
+		row, p, receipt, err := st.actionGet(ctx, owner, id)
+		out := apiActionOf(row, receipt)
+		if err == nil && row.Status == "pending" && s.googleApps != nil {
+			rec, lookup := s.googleConn(ctx, owner, actionKindConnector(row.Kind), p.Account)
+			if lookup == nil && rec.Account.Mode == "manage" {
+				out.Preview = &actionPreview{rec.Account.Email, p.To, p.Subject, p.Body, p.Title, p.Start, p.End, p.MessageID, p.MailAction}
+			}
+		}
+		reply(w, status(err), out)
 	case r.Method == "POST" && id != "":
 		if !validID.MatchString(id) {
 			reply(w, 404, nil)
@@ -84,7 +116,7 @@ func (s *server) actionsAPI(w http.ResponseWriter, r *http.Request) {
 				reply(w, status(err), nil)
 				return
 			}
-			if err := st.actionDecide(ctx, owner, id, "cancelled", sealed); err != nil {
+			if err := st.actionTransition(ctx, owner, id, "pending", "cancelled", sealed); err != nil {
 				reply(w, status(err), nil)
 				return
 			}
@@ -100,24 +132,28 @@ func (s *server) actionsAPI(w http.ResponseWriter, r *http.Request) {
 			reply(w, 400, nil)
 			return
 		}
-		row, receipt, err := s.executeAction(ctx, owner, id, body.Force)
+		_, _, err := s.executeAction(ctx, owner, id, body.Force)
 		var conflict conflictError
 		if errors.As(err, &conflict) {
-			reply(w, 409, map[string]any{"error": "conflict", "conflicts": conflict.Conflicts})
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(409)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "conflict", "conflicts": conflict.Conflicts})
 			return
 		}
-		// Re-read for the decided state; executeAction returns the pre-decide row.
-		fresh, _, rcp, gerr := st.actionGet(ctx, owner, id)
+		// A provider error can still have a recorded terminal result.
+		readCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer stop()
+		fresh, _, rcp, gerr := st.actionGet(readCtx, owner, id)
 		if gerr != nil {
-			fresh = row
-			rcp = receipt
+			reply(w, status(gerr), nil)
+			return
 		}
-		if err != nil && fresh.Status == "pending" && !errors.Is(err, errConflict) {
-			// Transient failure: the action stays pending for another approval.
+		if err != nil && fresh.Status == "pending" {
 			reply(w, status(err), nil)
 			return
 		}
 		reply(w, 200, apiActionOf(fresh, rcp))
+
 	default:
 		reply(w, 405, nil)
 	}

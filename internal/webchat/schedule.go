@@ -23,6 +23,7 @@ const (
 
 var (
 	scheduleCreateSchema = json.RawMessage(`{"type":"object","properties":{"kind":{"type":"string","enum":["reminder","prompt"],"description":"reminder sends the text verbatim; prompt runs it as a chat question and delivers the answer"},"when":{"type":"string","description":"in 30m | once YYYY-MM-DD HH:MM | every 2h | @hourly | @daily HH:MM | @weekdays HH:MM | @weekly mon,wed HH:MM | @monthly 1 HH:MM | five-field cron 'minute hour day month weekday'. All times are Asia/Shanghai."},"text":{"type":"string","description":"Reminder text, or the instruction/question to execute at fire time"}},"required":["kind","when","text"],"additionalProperties":false}`)
+	scheduleMoveSchema   = json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Task id from schedule_list"},"when":{"type":"string","description":"New run expression, Asia/Shanghai. Same supported formats as schedule_create."}},"required":["id","when"],"additionalProperties":false}`)
 	scheduleListSchema   = json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
 	scheduleUpdateSchema = json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Task id from schedule_list"},"action":{"type":"string","enum":["pause","resume","cancel"]}},"required":["id","action"],"additionalProperties":false}`)
 )
@@ -47,7 +48,7 @@ func formatSched(x schedRow) string {
 	if x.Status == "active" || x.Status == "paused" {
 		next = x.NextRunAt.In(schedule.China).Format("2006-01-02 15:04")
 	}
-	return fmt.Sprintf("%s [%s %s] every %s, next %s 北京时间, ran %d times", x.ID, kind, x.Status, x.Spec, next, x.Runs)
+	return fmt.Sprintf("%s [%s %s] schedule=%s, next %s 北京时间, ran %d times", x.ID, kind, x.Status, x.Spec, next, x.Runs)
 }
 
 // scheduleTools returns the create/list/update tools bound to one owner and
@@ -62,7 +63,7 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 	if !ok {
 		return nil
 	}
-	return []chat.Tool{
+	tools := []chat.Tool{
 		{
 			Name:        "schedule_create",
 			Description: "Create a scheduled task that fires at a future time: a reminder text, or a prompt executed as a chat turn whose answer is delivered back. Times are Asia/Shanghai; 'when' accepts in 30m, once YYYY-MM-DD HH:MM, every 2h, @daily HH:MM, @weekdays HH:MM, @weekly mon HH:MM, @monthly D HH:MM, or a five-field cron expression.",
@@ -124,7 +125,16 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 					if i >= schedListLimit {
 						break
 					}
-					fmt.Fprintf(&b, "- %s\n", formatSched(x))
+					fmt.Fprintf(&b, "- %s", formatSched(x))
+					if store, ok := s.store.(*store); ok {
+						if _, raw, err := store.scheduledGet(ctx, owner, x.ID); err == nil {
+							var p schedPayload
+							if json.Unmarshal(raw, &p) == nil {
+								fmt.Fprintf(&b, " — %q", clipRunes(p.Text, 180))
+							}
+						}
+					}
+					b.WriteByte('\n')
 				}
 				return strings.TrimSuffix(b.String(), "\n"), nil
 			},
@@ -146,6 +156,37 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 			},
 		},
 	}
+	if db, ok := s.store.(*store); ok {
+		tools = append(tools, chat.Tool{
+			Name:        "schedule_reschedule",
+			Description: "Change the run time or recurrence of an existing task explicitly selected by the user. Preserves its contents, delivery conversation and paused state.",
+			Parameters:  scheduleMoveSchema,
+			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
+				var args struct {
+					ID   string `json:"id"`
+					When string `json:"when"`
+				}
+				if decodeStrict(raw, &args) != nil || !validID.MatchString(args.ID) {
+					return "", errInvalid
+				}
+				now := time.Now()
+				spec, err := schedule.Parse(args.When, now)
+				if err != nil {
+					return "", errInvalid
+				}
+				next, ok := spec.First(now)
+				if !ok {
+					return "", errInvalid
+				}
+				row, err := db.scheduledReschedule(ctx, owner, args.ID, spec.String(), next)
+				if err != nil {
+					return "", err
+				}
+				return formatSched(row), nil
+			},
+		})
+	}
+	return tools
 }
 
 // The scheduler runs inside the webchat process. It leases due tasks through
@@ -219,14 +260,15 @@ func (s *server) fireScheduled(ctx context.Context, st *store, owner int64, id s
 			return
 		}
 		pctx, cancel := context.WithTimeout(ctx, 150*time.Second)
-		_, runErr := s.runScheduledPrompt(pctx, owner, row.Conv, payload.Text)
+		runErr := s.runScheduledPrompt(pctx, st, owner, row, payload.Text, next, terminal)
 		cancel()
 		s.release(owner)
-		outcome := terminal
-		if runErr != nil && sch.Once.IsZero() == false {
-			outcome = "failed"
+		if runErr != nil && !errors.Is(runErr, errConflict) {
+			if !sch.Once.IsZero() {
+				terminal = "failed"
+			}
+			_ = st.scheduledAdvance(ctx, owner, id, fireAt, next, terminal)
 		}
-		_ = st.scheduledAdvance(ctx, owner, id, fireAt, next, outcome)
 		return
 	}
 	if row.Kind == schedule.Reminder {
@@ -265,10 +307,13 @@ func (s *server) scheduledRevision(ctx context.Context, owner int64, conv string
 
 // runScheduledPrompt executes the prompt through the shared chat pipeline in
 // the task's conversation and commits the resulting turn itself.
-func (s *server) runScheduledPrompt(ctx context.Context, owner int64, conv, prompt string) (string, error) {
+func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64, task schedRow, prompt string, next time.Time, terminal string) error {
+	conv := task.Conv
+	scope := scheduledExecution{taskID: task.ID, goalID: conv}
+	ctx = context.WithValue(ctx, scheduledExecutionKey{}, scope)
 	t := &trace{ID: randomID(), Start: time.Now()}
 	if err := s.journal.record(t); err != nil {
-		return "", err
+		return err
 	}
 	defer func() {
 		t.Duration = time.Since(t.Start).Microseconds()
@@ -285,10 +330,14 @@ func (s *server) runScheduledPrompt(ctx context.Context, owner int64, conv, prom
 	case errors.Is(err, errMissing):
 		snap = chat.Snapshot{}
 	default:
-		return "", err
+		return err
 	}
-	answer, _, err := s.chatService(t, owner, conv, &snap, nil, nil, false).Reply(ctx, prompt, nil)
-	return answer, err
+	service := s.chatService(t, owner, conv, &snap, nil, nil, false)
+	service.Store = scheduledConversation{
+		convStore: convStore{s.store, owner, conv}, store: st, task: task, next: next, terminal: terminal,
+	}
+	_, _, err = service.Reply(ctx, prompt, nil)
+	return err
 }
 
 func (s *server) release(owner int64) {

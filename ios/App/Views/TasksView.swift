@@ -12,6 +12,7 @@ struct TasksView: View {
     let api: Webchat
     let session: CloudSession
     let select: (String) -> Void
+    var focusID: String? = nil
 
     private var active: [ScheduledTask] { (tasks ?? []).filter(\.isActive) }
     private var rest: [ScheduledTask] { (tasks ?? []).filter { !$0.isActive } }
@@ -47,7 +48,7 @@ struct TasksView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
-                    Button("新建", systemImage: "plus") { creating = true }
+                    if focusID == nil { Button("新建", systemImage: "plus") { creating = true } }
                 }
             }
             .task { await reload() }
@@ -112,7 +113,8 @@ struct TasksView: View {
 
     private func reload() async {
         problem = nil
-        do { tasks = try await api.scheduled(session) }
+        do { let rows = try await api.scheduled(session)
+            tasks = rows.filter { focusID == nil || $0.id == focusID } }
         catch AgentError.http(401) { dismiss(); account.expire() }
         catch { if !Task.isCancelled { problem = error.localizedDescription } }
     }

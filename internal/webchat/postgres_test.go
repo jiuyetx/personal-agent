@@ -95,6 +95,7 @@ func TestIsolatedPostgres(t *testing.T) {
 	t.Run("MailDigest", func(t *testing.T) { checkMailDigest(t, db) })
 	t.Run("V2Workflows", func(t *testing.T) { checkV2Workflows(t, db) })
 	t.Run("DelegatedChat", func(t *testing.T) { checkDelegatedChat(t, db) })
+	t.Run("Personalization", func(t *testing.T) { checkPersonalization(t, db) })
 	t.Run("AgentFeed", func(t *testing.T) { checkAgentFeed(t, db) })
 	t.Run("ScheduleAPI", func(t *testing.T) { checkScheduleAPI(t, db) })
 	t.Run("ConnectorIsolation", func(t *testing.T) { checkConnectorIsolation(t, db) })

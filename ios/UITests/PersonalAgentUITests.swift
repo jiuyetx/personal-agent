@@ -74,6 +74,7 @@ final class PersonalAgentUITests: XCTestCase {
         app.tabBars.buttons["对话"].tap()
         XCTAssertTrue(app.textFields["messageInput"].exists || app.textViews["messageInput"].exists)
         XCTAssertFalse(app.buttons["connectors"].exists)
+        XCTAssertTrue(app.buttons["voiceDraft"].exists)
         XCTAssertFalse(app.buttons["sendMessage"].isEnabled)
         XCTAssertFalse(app.buttons["deviceChat"].exists)
         XCTAssertFalse(app.buttons["newNote"].exists)

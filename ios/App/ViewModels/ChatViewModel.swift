@@ -14,6 +14,10 @@ final class ChatViewModel {
     private(set) var expired = false
     private(set) var needsRefresh = false
     private(set) var healthPreview: String?
+    private(set) var connectionRequest: ChatStream.ConnectionRequest?
+    private var interruptedMessage: String?
+    private var resumeCount = 0
+    @ObservationIgnored private var historyCache: [(id: String, turns: [Turn])] = []
     var draft = ""
     var problem: String?
     var busy: Bool { generating || loading }
@@ -53,8 +57,27 @@ final class ChatViewModel {
         healthDecision?.finish()
     }
 
-    func send() {
+    func resumeAfterConnection(_ link: GoogleLink) -> Bool {
+        guard let request = connectionRequest, request.kind == link.kind.rawValue else { return false }
+        if let account = request.account, account != link.id { return false }
+        guard request.mode == link.mode else { return false }
+        connectionRequest = nil
+        if request.resume, !busy, draft.isEmpty, resumeCount < 2, let interruptedMessage {
+            draft = interruptedMessage
+            self.interruptedMessage = nil
+            resumeCount += 1
+            send(resuming: true)
+        } else {
+            interruptedMessage = nil
+        }
+        return true
+    }
+
+    func send(resuming: Bool = false) {
         guard canSend, let api, let session else { return }
+        if !resuming { resumeCount = 0 }
+        connectionRequest = nil
+        interruptedMessage = nil
         let message = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         draft = ""
         question = message
@@ -72,13 +95,14 @@ final class ChatViewModel {
             do {
                 try Task.checkCancellation()
                 var healthResult: String?
+                var request: ChatStream.ConnectionRequest?
                 let receipt = try await api.chat(session, id: conversationID, message: message,
                     device: { [self] call in
                         if call.tool == "device_activity", let healthResult { return healthResult }
                         let result = await device.deviceTool(call.tool, question: message, approveHealth: approveHealth)
                         if call.tool == "device_activity" { healthResult = result }
                         return result
-                    }) { [weak self] text in
+                    }, connection: { request = $0 }) { [weak self] text in
                     self?.partial += text
                 }
                 try Task.checkCancellation()
@@ -90,6 +114,9 @@ final class ChatViewModel {
                     return
                 }
                 turns.append(Turn(revision: revision, question: message, answer: partial))
+                cache(receipt.conversationId)
+                connectionRequest = request
+                if request?.resume == true { interruptedMessage = message }
             } catch {
                 draft = message
                 if Task.isCancelled {
@@ -110,6 +137,8 @@ final class ChatViewModel {
     func clear() {
         guard !busy else { return }
         turns = []
+        connectionRequest = nil
+        interruptedMessage = nil
         conversationID = nil
         draft = ""
         problem = nil
@@ -128,16 +157,45 @@ final class ChatViewModel {
             if earlier {
                 turns.insert(contentsOf: rows, at: 0)
             } else {
-                if conversationID != id { draft = "" }
+                if conversationID != id {
+                    draft = ""
+                    connectionRequest = nil
+                    interruptedMessage = nil
+                }
                 conversationID = id
                 turns = rows
                 needsRefresh = false
             }
+            cache(id)
         } catch {
             if !Task.isCancelled {
                 expired = (error as? AgentError) == .http(401)
-                problem = error.localizedDescription
+                if !earlier, Self.allowsCachedHistory(error), let cached = historyCache.first(where: { $0.id == id }) {
+                    if conversationID != id {
+                        draft = ""
+                        connectionRequest = nil
+                        interruptedMessage = nil
+                    }
+                    conversationID = id
+                    turns = cached.turns
+                    needsRefresh = true
+                    problem = "暂时无法联网。正在显示本次登录中已读取的历史，请刷新后再发送。"
+                } else {
+                    problem = error.localizedDescription
+                }
             }
         }
+    }
+
+    private func cache(_ id: String) {
+        historyCache.removeAll { $0.id == id }
+        historyCache.insert((id, Array(turns.suffix(20))), at: 0)
+        if historyCache.count > 8 { historyCache.removeLast() }
+    }
+
+    private static func allowsCachedHistory(_ error: Error) -> Bool {
+        if error is URLError { return true }
+        if case .http(let status) = error as? AgentError { return (500...599).contains(status) }
+        return false
     }
 }

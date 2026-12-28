@@ -13,9 +13,18 @@ struct ChatStream {
         let tool: String
     }
 
+    struct ConnectionRequest: Decodable, Equatable, Sendable {
+        let kind: String
+        let mode: String
+        let account: String?
+        let reason: String
+        let resume: Bool
+    }
+
     enum Event: Equatable {
         case text(String)
         case device(DeviceCall)
+        case connection(ConnectionRequest)
         case done(Receipt)
     }
 
@@ -31,6 +40,7 @@ struct ChatStream {
     private var event = ""
     private var data = [String]()
     private var previousCR = false
+    private var receivedConnection = false
 
     init(expectedID: String? = nil) { self.expectedID = expectedID }
 
@@ -81,6 +91,15 @@ struct ChatStream {
                 throw AgentError.invalidResponse
             }
             return .device(DeviceCall(requestID: request.requestId, tool: request.tool))
+        case "connection_required":
+            guard meta != nil, !receivedConnection else { throw AgentError.invalidResponse }
+            let request = try decode(ConnectionRequest.self)
+            guard ["gmail", "calendar"].contains(request.kind),
+                  ["read", "manage"].contains(request.mode),
+                  ["missing", "expired", "upgrade"].contains(request.reason),
+                  request.account.map(Webchat.isID) ?? true else { throw AgentError.invalidResponse }
+            receivedConnection = true
+            return .connection(request)
         case "done":
             let result = try decode(Receipt.self)
             guard result.traceId == meta?.traceId, result.conversationId == meta?.conversationId,

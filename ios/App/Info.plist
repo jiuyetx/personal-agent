@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>用于将你主动说出的委托转换成可编辑草稿。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>识别在本机进行。你确认发送后，才会把草稿文字交给 Agent。</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>查看未来七天的系统日程，并在你确认后添加活动。应用不会将日程上传到 Personal Agent 服务器。</string>
     <key>NSRemindersFullAccessUsageDescription</key>

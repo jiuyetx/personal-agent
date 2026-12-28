@@ -8,9 +8,14 @@ struct ChatView: View {
     let history: () -> Void
     let actions: [PendingAction]
     let review: (String) -> Void
-    let connect: () -> Void
+    let connect: (ChatStream.ConnectionRequest) -> Void
+    let saveArtifact: ((LibraryDraft) -> Void)?
     @State private var atBottom = true
     @FocusState private var focused: Bool
+    @Environment(\.scenePhase) private var phase
+    @State private var voice = VoiceDraft()
+    @State private var voicePrefix = ""
+    @State private var showVoiceError = false
 
     private var empty: Bool { model.turns.isEmpty && !model.busy }
 
@@ -31,6 +36,20 @@ struct ChatView: View {
                     .ignoresSafeArea()
             }
         }
+        .onChange(of: voice.transcript) { _, text in
+            if !text.isEmpty {
+                model.draft = voicePrefix.isEmpty ? text : voicePrefix + " " + text
+            }
+        }
+        .onChange(of: voice.problem) { _, problem in
+            if problem != nil { showVoiceError = true }
+        }
+        .onChange(of: phase) { if phase == .background || (phase == .inactive && voice.recording) { voice.stop() } }
+        .onChange(of: model.conversationID) { voice.stop() }
+        .onDisappear { voice.stop() }
+        .alert("语音输入", isPresented: $showVoiceError) {
+            Button("好", role: .cancel) {}
+        } message: { Text(voice.problem ?? "") }
         .onChange(of: model.expired) {
             if model.expired && account.session?.tag == model.session?.tag { account.expire() }
         }
@@ -42,13 +61,6 @@ struct ChatView: View {
             Button("不发送", role: .cancel) { model.respondToHealthRequest(allow: false) }
         } message: { summary in
             Text("今日活动\n\(summary)\n\n以上数据将发送给云端模型，回复会保存在对话历史中。")
-        }
-    }
-
-    private var needsConnection: Bool {
-        guard !model.generating, let answer = model.turns.last?.answer.lowercased() else { return false }
-        return ["连接 gmail", "连接邮箱", "连接 google", "连接日历", "connect gmail", "connect your"].contains {
-            answer.contains($0)
         }
     }
 
@@ -64,8 +76,8 @@ struct ChatView: View {
                     if model.draft.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             suggestion("帮我安排今天的工作", symbol: "calendar", tint: .agentGreen)
-                            suggestion("把一段文字整理成要点", symbol: "text.alignleft", tint: .indigo)
-                            suggestion("和我一起梳理一个想法", symbol: "lightbulb", tint: .orange)
+                            suggestion("帮我整理重要邮件", symbol: "envelope", tint: .indigo)
+                            suggestion("帮我跟进一个目标", symbol: "target", tint: .orange)
                         }
                         .padding(.top, 30)
                     }
@@ -117,6 +129,14 @@ struct ChatView: View {
                     }
                     ForEach(model.turns) { turn in
                         exchange(turn.question, turn.answer).id(turn.id)
+                            .contextMenu {
+                                if let saveArtifact, !turn.answer.isEmpty {
+                                    Button("保存回复到资料库", systemImage: "tray.and.arrow.down") {
+                                        let title = turn.question.split(whereSeparator: \.isNewline).first.map(String.init) ?? "对话回复"
+                                        saveArtifact(LibraryDraft(title: String(title.prefix(100)), text: turn.answer))
+                                    }
+                                }
+                            }
                     }
                     if model.generating { exchange(model.question, model.partial) }
                     ForEach(actions) { action in
@@ -127,9 +147,11 @@ struct ChatView: View {
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.buttonStyle(.bordered)
                     }
-                    if needsConnection {
-                        Button("连接所需应用", systemImage: "link", action: connect)
+                    if let request = model.connectionRequest, !model.generating {
+                        Button(request.kind == "gmail" ? "连接 Gmail 并继续" : "连接 Google 日历并继续",
+                               systemImage: "link") { connect(request) }
                             .buttonStyle(.bordered)
+                            .accessibilityIdentifier("connectForTask")
                     }
                     Color.clear.frame(height: 1).id("end")
                         .onAppear { atBottom = true }
@@ -167,7 +189,9 @@ struct ChatView: View {
                 HStack {
                     Text(problem).font(.footnote)
                     Spacer()
-                    if model.needsRefresh {
+                    if model.needsRefresh, let id = model.conversationID {
+                        Button("刷新") { Task { await model.open(id) } }.fixedSize()
+                    } else if model.needsRefresh {
                         Button("查看历史", action: history).fixedSize()
                     } else {
                         Button("关闭", systemImage: "xmark.circle") { model.problem = nil }.labelStyle(.iconOnly)
@@ -177,8 +201,21 @@ struct ChatView: View {
             HStack(alignment: .bottom, spacing: 5) {
                 TextField("交给 Agent…", text: $model.draft, axis: .vertical)
                     .lineLimit(1...6).padding(.vertical, 12)
-                    .focused($focused).disabled(model.busy)
+                    .focused($focused).disabled(model.busy || voice.recording || voice.starting)
                     .accessibilityIdentifier("messageInput")
+                if !model.busy {
+                    Button(voice.recording ? "停止听写" : "语音输入",
+                           systemImage: voice.recording ? "waveform.circle.fill" : "mic") {
+                        if voice.recording || voice.starting { voice.stop() }
+                        else {
+                            voicePrefix = model.draft
+                            focused = false
+                            Task { await voice.start() }
+                        }
+                    }
+                    .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    .accessibilityIdentifier("voiceDraft")
+                }
                 if model.generating {
                     Button("停止", systemImage: "stop.circle.fill") { model.stop() }
                         .font(.system(size: 34)).labelStyle(.iconOnly).frame(width: 46, height: 46)
@@ -189,7 +226,7 @@ struct ChatView: View {
                         else if model.session?.tag == account.session?.tag { model.send() }
                     }
                     .font(.system(size: 35)).labelStyle(.iconOnly).frame(width: 46, height: 46)
-                    .disabled(!model.canSend || account.busy).accessibilityIdentifier("sendMessage")
+                    .disabled(!model.canSend || account.busy || voice.recording || voice.starting).accessibilityIdentifier("sendMessage")
                 }
             }
             .padding(6)

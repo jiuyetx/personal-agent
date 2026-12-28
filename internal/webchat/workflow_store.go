@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -54,11 +55,12 @@ func (u *workflowUsage) add(v workflowUsage) {
 }
 
 type workflowState struct {
-	Run       workflow.Run
-	Input     workflowInput
-	Artifacts map[string][]workflowArtifact
-	Usage     workflowUsage
-	Useful    *bool
+	Run        workflow.Run
+	Input      workflowInput
+	Artifacts  map[string][]workflowArtifact
+	Usage      workflowUsage
+	Useful     *bool
+	Connection *connectionRequired `json:",omitempty"`
 }
 
 type workflowRef struct {
@@ -210,6 +212,44 @@ func (s *store) workflowList(ctx context.Context, owner int64) ([]workflowListRo
 			out = append(out, row)
 		}
 		return rows.Err()
+	})
+	return out, err
+}
+
+// Search the bounded list's owner-encrypted outputs, returning only run metadata.
+func (s *store) workflowSearch(ctx context.Context, owner int64, rows []workflowListRow, query string) ([]workflowListRow, error) {
+	out := []workflowListRow{}
+	query = strings.ToLower(query)
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		for _, row := range rows {
+			if strings.Contains(strings.ToLower(workflowLabel(row.Kind)), query) {
+				out = append(out, row)
+				continue
+			}
+			if row.Status != workflow.Completed {
+				continue
+			}
+			v, err := s.workflowLoad(ctx, tx, workflowRef{owner, row.ID}, false)
+			if errors.Is(err, errMissing) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			found := false
+			for _, key := range []string{"report", "summary"} {
+				for _, a := range v.Artifacts[key] {
+					if strings.Contains(strings.ToLower(a.Title+"\n"+a.Text), query) {
+						found = true
+						break
+					}
+				}
+			}
+			if found {
+				out = append(out, row)
+			}
+		}
+		return nil
 	})
 	return out, err
 }

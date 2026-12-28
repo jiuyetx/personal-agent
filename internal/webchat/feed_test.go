@@ -193,4 +193,10 @@ func checkDelegatedChat(t *testing.T, db *store) {
 		len(items) != 1 || items[0].Target != runs[0].ID || items[0].Kind != "workflow" {
 		t.Fatal("background report was not delivered to the feed", res.Code, res.Body)
 	}
+	found := request(s.routes(), "GET", "/v1/workflows?q=release%20fixture", "", token)
+	var matched []workflowListRow
+	if found.Code != 200 || json.Unmarshal(found.Body.Bytes(), &matched) != nil || len(matched) != 1 || matched[0].ID != runs[0].ID {
+		t.Fatal("workflow content search", found.Code, found.Body)
+	}
+
 }

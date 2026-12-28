@@ -1,9 +1,11 @@
 import SwiftUI
+import WidgetKit
 
 // Today aggregates server-side progress (mail digests, scheduled tasks) with
 // on-device agenda so the app opens on results instead of a blank chat.
 struct TodayView: View {
     @Environment(Account.self) private var account
+    @AppStorage(TodayWidgetSnapshot.preference) private var widgetEnabled = false
     @State private var info: TodayInfo?
     @State private var feed: [FeedItem]?
     @State private var read = Set<String>()
@@ -19,7 +21,7 @@ struct TodayView: View {
     let workflow: (String) -> Void
     let openTasks: () -> Void
     let suggest: (String) -> Void
-    let connectors: () -> Void
+    let reconnect: (String) -> Void
 
     private var beijing: TimeZone { TimeZone(secondsFromGMT: 8 * 3600)! }
 
@@ -50,6 +52,7 @@ struct TodayView: View {
                     Section {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("今天暂无新的交付").font(.headline)
+                            Button("帮我整理重要邮件") { suggest("帮我整理今天的重要邮件。") }
                             Button("交给 Agent 一件事") { suggest("") }
                         }.padding(.vertical, 4)
                     }
@@ -65,6 +68,8 @@ struct TodayView: View {
         }
         .refreshable { await reload() }
         .task(id: reloadID) { await reload() }
+        .onChange(of: widgetEnabled) { publishWidget() }
+        .onChange(of: read) { publishWidget() }
     }
 
     @ViewBuilder
@@ -82,8 +87,12 @@ struct TodayView: View {
                                 if let detail = item.detail {
                                     Text(detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
                                 }
-                                Text(Date(timeIntervalSince1970: TimeInterval(item.at)), format: .dateTime.month().day().hour().minute())
-                                    .font(.caption).foregroundStyle(.secondary)
+                                if let reason = item.reason {
+                                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                                } else {
+                                    Text(Date(timeIntervalSince1970: TimeInterval(item.at)), format: .dateTime.month().day().hour().minute())
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             Spacer(minLength: 4)
                             if !item.read && !read.contains(item.id) {
@@ -96,7 +105,7 @@ struct TodayView: View {
                     .accessibilityIdentifier("feed-" + item.kind)
                     .swipeActions {
                         if item.kind == "suggestion" {
-                            Button("忽略") { Task { await markRead(item) } }.tint(.gray)
+                            Button("暂时不用") { Task { await markRead(item, disposition: "dismissed") } }.tint(.gray)
                         }
                     }
                 }
@@ -120,15 +129,15 @@ struct TodayView: View {
         case "approval", "attention", "action_running": review(item.target)
         case "workflow", "workflow_issue": workflow(item.target)
         case "schedule_issue": openTasks()
-        case "suggestion": suggest("帮我复盘即将到期的目标「\(item.detail ?? "")」，告诉我下一步。")
+        case "suggestion": suggest("帮我复盘目标「\(item.detail ?? "")」，根据已记录的进度给出下一步。")
         default: select(item.target)
         }
-        if item.kind != "approval" { Task { await markRead(item) } }
+        if item.kind != "approval" { Task { await markRead(item, disposition: item.kind == "suggestion" ? "accepted" : nil) } }
     }
 
-    private func markRead(_ item: FeedItem) async {
+    private func markRead(_ item: FeedItem, disposition: String?) async {
         guard !item.read, read.insert(item.id).inserted else { return }
-        do { try await api.markFeedRead(session, id: item.id) }
+        do { try await api.markFeedRead(session, id: item.id, disposition: disposition) }
         catch {
             read.remove(item.id)
             if (error as? AgentError) == .http(401), account.session?.tag == session.tag { account.expire() }
@@ -159,7 +168,7 @@ struct TodayView: View {
                                 .environment(\.timeZone, beijing)
                         }
                         if digest.problem == "reconnect" {
-                            Button("重新连接 Gmail", action: connectors).font(.caption).foregroundStyle(.orange)
+                            Button("重新连接 Gmail") { reconnect(digest.account) }.font(.caption).foregroundStyle(.orange)
                         } else if digest.problem == "retry" {
                             Text("暂时无法生成，服务器会自动重试").font(.caption).foregroundStyle(.secondary)
                         }
@@ -240,6 +249,21 @@ struct TodayView: View {
         }
     }
 
+    private func publishWidget() {
+        guard account.session?.tag == session.tag else { return }
+        if widgetEnabled, let feed {
+            let pending = feed.filter { $0.kind == "approval" }.count
+            let deliveries = feed.filter {
+                ["digest", "workflow", "delivery"].contains($0.kind) && !$0.read && !read.contains($0.id) &&
+                    Calendar.current.isDateInToday(Date(timeIntervalSince1970: TimeInterval($0.at)))
+            }.count
+            TodayWidgetSnapshot.write(.init(pending: pending, deliveries: deliveries, recordedAt: .now))
+        } else {
+            TodayWidgetSnapshot.write(nil)
+        }
+        WidgetCenter.shared.reloadTimelines(ofKind: TodayWidgetSnapshot.widget)
+    }
+
     private func reload() async {
         problem = nil
         async let items = api.feed(session)
@@ -249,6 +273,7 @@ struct TodayView: View {
             guard !Task.isCancelled else { return }
             feed = loaded
             read.formIntersection(Set(loaded.map(\.id)))
+            publishWidget()
         } catch AgentError.http(401) {
             if !Task.isCancelled, account.session?.tag == session.tag { account.expire() }
             return
@@ -380,6 +405,8 @@ struct WorkflowDetailView: View {
     @State private var busy = false
     @State private var confirmCancel = false
     @State private var pollID = 0
+    @State private var export: LibraryDraft?
+    @State private var repair: ChatStream.ConnectionRequest?
     let api: Webchat
     let session: CloudSession
     let id: String
@@ -401,20 +428,27 @@ struct WorkflowDetailView: View {
                             Button("继续") { control("resume") }.disabled(busy)
                         }
                         if detail.run.status == "failed" {
-                            Button("重试失败步骤") { control("retry") }.disabled(busy)
+                            if let connection = detail.connection {
+                                Button("重新授权并继续", systemImage: "link") {
+                                    repair = .init(kind: connection.kind, mode: connection.mode, account: connection.account,
+                                                   reason: connection.reason, resume: true)
+                                }.disabled(busy)
+                            } else {
+                                Button("重试失败步骤") { control("retry") }.disabled(busy)
+                            }
                         }
                         if ["active", "paused", "failed"].contains(detail.run.status) {
                             Button("取消任务", role: .destructive) { confirmCancel = true }.disabled(busy)
                         }
                     }
                     if let summary = detail.summary {
-                        Section(summary.title) { Text(summary.text).textSelection(.enabled) }
+                        Section(summary.title) { artifact(summary) }
                     }
                     if let artifacts = detail.artifacts, !artifacts.isEmpty {
                         Section("交付与来源") {
                             ForEach(Array(artifacts.enumerated()), id: \.offset) { _, item in
                                 DisclosureGroup(item.title) {
-                                    Text(item.text).textSelection(.enabled)
+                                    artifact(item)
                                     if let source = item.source {
                                         if let url = URL(string: source), url.scheme == "https" {
                                             Link("查看来源", destination: url)
@@ -456,6 +490,28 @@ struct WorkflowDetailView: View {
             }
             .confirmationDialog("取消这项委托？", isPresented: $confirmCancel) {
                 Button("取消任务", role: .destructive) { control("cancel") }
+            }
+        }
+        .sheet(isPresented: Binding(get: { repair != nil }, set: { if !$0 { repair = nil } })) {
+            if let repair {
+                ConnectionPromptView(request: repair) { link in
+                    guard repair.account == nil || repair.account == link.id else { return false }
+                    control("retry")
+                    return true
+                }
+            }
+        }
+        .sheet(item: $export) { draft in
+            KnowledgeEditor(api: api, session: session, source: draft)
+        }
+    }
+
+    private func artifact(_ item: WorkflowDetail.Artifact) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.text).textSelection(.enabled)
+            Button("存入资料库", systemImage: "tray.and.arrow.down") {
+                let text = item.source.map { item.text + "\n\n来源 " + $0 } ?? item.text
+                export = LibraryDraft(title: item.title, text: text)
             }
         }
     }

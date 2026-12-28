@@ -105,8 +105,9 @@ final class GoogleConnections {
         }
     }
 
+    @discardableResult
     func authorize(_ kind: ConnectorKind, manage: Bool, account: Account,
-                   open: @MainActor (URL) async throws -> URL = AuthBrowser.connectGoogle) async throws {
+                   open: @MainActor (URL) async throws -> URL = AuthBrowser.connectGoogle) async throws -> GoogleLink {
         guard let session = account.session, let api = account.api, kind.google else { throw AgentError.http(401) }
         guard authorizingTag != session.tag else { throw AgentError.unavailable("请先完成当前授权。") }
         authorizingTag = session.tag
@@ -133,6 +134,7 @@ final class GoogleConnections {
         accounts.removeAll { $0.id == link.id }
         accounts.append(link)
         problem = nil
+        return link
     }
 
     func disconnect(_ link: GoogleLink, account: Account) async throws {

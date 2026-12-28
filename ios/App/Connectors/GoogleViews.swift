@@ -229,3 +229,68 @@ struct GoogleAgenda: View {
         } catch { if !Task.isCancelled { problem = GoogleConnections.explain(error) } }
     }
 }
+
+struct ConnectionPromptView: View {
+    @Environment(Account.self) private var account
+    @Environment(\.dismiss) private var dismiss
+    @State private var google = GoogleConnections()
+    @State private var operation: Task<Void, Never>?
+    @State private var problem: String?
+    let request: ChatStream.ConnectionRequest
+    let completed: (GoogleLink) -> Bool
+
+    private var kind: ConnectorKind { request.kind == "gmail" ? .gmail : .calendar }
+    private var manage: Bool { request.mode == "manage" }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    ConnectorIcon(kind: kind, size: 62)
+                    Text(request.reason == "expired" ? "重新连接 \(kind.title)" : "连接 \(kind.title)")
+                        .font(.title2.bold())
+                    Text(explanation).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if let problem {
+                        Text(problem).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Button(operation != nil ? "正在等待 Google…" : "使用 Google 授权", action: authorize)
+                        .buttonStyle(.borderedProminent).disabled(operation != nil)
+                        .accessibilityIdentifier("authorizeRequiredConnector")
+                }.padding(24).frame(maxWidth: 420).frame(maxWidth: .infinity)
+            }
+            .toolbar { Button("稍后处理") { dismiss() } }
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large])
+        .onDisappear { operation?.cancel() }
+    }
+
+    private var explanation: String {
+        if manage {
+            return "此任务需要管理权限才能准备操作。发送邮件或新建日程前，仍会请你查看并确认。"
+        }
+        return request.resume
+            ? "只申请读取权限。授权成功后，Agent 将继续刚才的任务。"
+            : "只申请读取权限。授权完成后可回到原任务查看状态。"
+    }
+
+    private func authorize() {
+        guard operation == nil, let tag = account.session?.tag else { return }
+        problem = nil
+        operation = Task {
+            defer { operation = nil }
+            do {
+                let link = try await google.authorize(kind, manage: manage, account: account)
+                try Task.checkCancellation()
+                guard account.session?.tag == tag else { return }
+                if completed(link) { dismiss() }
+                else { problem = "已连接另一个账号。请选择原来的 Google 账号以继续。" }
+            } catch is CancellationError {
+            } catch AgentError.http(401) {
+                if account.session?.tag == tag { account.expire() }
+            } catch {
+                if !Task.isCancelled { problem = GoogleConnections.authorizationError(error) }
+            }
+        }
+    }
+}

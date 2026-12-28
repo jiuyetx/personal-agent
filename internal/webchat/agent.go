@@ -104,7 +104,7 @@ func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snap
 			if err != nil {
 				return nil, err
 			}
-			return memoryTexts(rankMemories(entries, question, memoryPromptCount)), nil
+			return memoryTexts(personalMemories(entries, question, memoryPromptCount)), nil
 		},
 		Answer: func(ctx context.Context, req chat.Request) (string, error) {
 			answer, err := s.infer(ctx, t, owner, wireTurns(req.History), wireMemories(req.Memories), req.Question, conv, emit, events, device)

@@ -147,7 +147,7 @@ struct GoalsView: View {
     }
 }
 
-private struct GoalDetail: View {
+struct GoalDetail: View {
     let api: Webchat
     let session: CloudSession
     @State var goal: Goal

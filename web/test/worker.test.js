@@ -60,7 +60,8 @@ test('task management only forwards supported routes, preserving the session bin
     { method, headers: { 'X-Webchat-Session': 'page' } }), env)
   for (const [path, methods] of [['/v1/grants',['POST']], ['/v1/tasks',['GET','POST']], ['/v1/tasks/'+id,['GET','POST','DELETE']],
       ['/v1/traces/owners',['GET']], ['/v1/conversations/search',['GET']], ['/v1/conversations/'+id,['GET','DELETE']],
-      ['/v1/memories',['GET','POST']], ['/v1/memories/'+id,['DELETE']]]) {
+      ['/v1/memories',['GET','POST']], ['/v1/memories/'+id,['DELETE']],
+      ['/v1/scheduled',['GET','POST']], ['/v1/scheduled/'+id,['POST']], ['/v1/today',['GET']]]) {
     for (const method of methods) {
       assert.equal((await send(method, path)).status, 204)
       assert.equal(forwarded.at(-1), method + ' ' + path)
@@ -71,7 +72,7 @@ test('task management only forwards supported routes, preserving the session bin
   for (const path of ['/v1/grants/other', '/v1/tasks/other', '/v1/tasks/'+id+'/approve']) {
     assert.equal((await send('POST',path)).status, 404)
   }
-  assert.equal(forwarded.length, 13)
+  assert.equal(forwarded.length, 17)
 })
 
 test('Google connectors use an exact route allowlist, no asset fallback or automatic redirects', async t => {

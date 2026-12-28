@@ -112,14 +112,19 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		db.db.Close()
 		return nil, nil, errors.New("incomplete Google OAuth configuration")
 	}
+	stopDigest := func() {}
 	if c.GoogleClientID != "" {
 		s.googleApps = newGooglePlugin(c, db)
-		// Open's context only covers startup. Stop the worker before closing
+		// Open's context only covers startup. Stop the workers before closing
 		// the pool, including when a page or a model call is in flight.
-		stop := s.startDigestWorker(db)
-		return s.routes(), func() { stop(); db.db.Close() }, nil
+		stopDigest = s.startDigestWorker(db)
 	}
-	return s.routes(), db.db.Close, nil
+	stopScheduler := s.startScheduler()
+	return s.routes(), func() {
+		stopScheduler()
+		stopDigest()
+		db.db.Close()
+	}, nil
 }
 
 func privateHeaders(w http.ResponseWriter) {
@@ -156,6 +161,10 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/memories", s.memories)
 	mux.HandleFunc("POST /v1/memories", s.memories)
 	mux.HandleFunc("DELETE /v1/memories/{id}", s.memories)
+	mux.HandleFunc("GET /v1/scheduled", s.scheduled)
+	mux.HandleFunc("POST /v1/scheduled", s.scheduled)
+	mux.HandleFunc("POST /v1/scheduled/{id}", s.scheduled)
+	mux.HandleFunc("GET /v1/today", s.today)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		privateHeaders(w)
 		mux.ServeHTTP(w, r)

@@ -1,0 +1,184 @@
+import SwiftUI
+
+// Task center for server-side scheduled work. Rows come from
+// GET /v1/scheduled; deliveries land in each task's conversation.
+struct TasksView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(Account.self) private var account
+    @State private var tasks: [ScheduledTask]?
+    @State private var problem: String?
+    @State private var creating = false
+    @State private var busyID: String?
+    let api: Webchat
+    let session: CloudSession
+    let select: (String) -> Void
+
+    private var active: [ScheduledTask] { (tasks ?? []).filter(\.isActive) }
+    private var rest: [ScheduledTask] { (tasks ?? []).filter { !$0.isActive } }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let problem {
+                    ContentUnavailableView {
+                        Label("暂时无法载入", systemImage: "wifi.exclamationmark")
+                    } description: { Text(problem) } actions: {
+                        Button("重试") { Task { await reload() } }
+                    }
+                } else if let tasks {
+                    if tasks.isEmpty {
+                        ContentUnavailableView("还没有定时任务", systemImage: "calendar.badge.clock",
+                                               description: Text("在对话里说「每天早上八点提醒我…」或点右上角新建。"))
+                    } else {
+                        List {
+                            if !active.isEmpty {
+                                Section("进行中") { ForEach(active) { row($0) } }
+                            }
+                            if !rest.isEmpty {
+                                Section("历史") { ForEach(rest) { row($0) } }
+                            }
+                        }
+                        .refreshable { await reload() }
+                    }
+                } else { ProgressView() }
+            }
+            .navigationTitle("定时任务")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("新建", systemImage: "plus") { creating = true }
+                }
+            }
+            .task { await reload() }
+            .sheet(isPresented: $creating) {
+                ScheduleEditor(api: api, session: session) { Task { await reload() } }
+            }
+        }
+    }
+
+    private func row(_ task: ScheduledTask) -> some View {
+        Button {
+            dismiss()
+            select(task.conversationId)
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: task.kind == "prompt" ? "sparkles" : "bell.fill")
+                    .foregroundStyle(task.isActive ? Color.agentGreen : Color.secondary)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(task.text).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(3)
+                    HStack(spacing: 8) {
+                        Text(statusTitle(task.status)).font(.caption.weight(.semibold))
+                            .foregroundStyle(task.isActive ? Color.agentGreen : Color.secondary)
+                        if let next = task.nextRunAt, task.isActive {
+                            Text("下次 \(Date(timeIntervalSince1970: TimeInterval(next)), format: .dateTime.month().day().hour().minute())")
+                                .font(.caption).foregroundStyle(.secondary)
+                                .environment(\.timeZone, TimeZone(secondsFromGMT: 8 * 3600)!)
+                        }
+                        Text("已执行 \(task.runs) 次").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text(task.spec).font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if busyID == task.id { ProgressView() }
+            }
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if task.isActive {
+                Button("取消", role: .destructive) { Task { await update(task, "cancel") } }
+                Button("暂停") { Task { await update(task, "pause") } }
+                    .tint(.orange)
+            } else if task.status == "paused" {
+                Button("恢复") { Task { await update(task, "resume") } }
+                    .tint(Color.agentGreen)
+                Button("取消", role: .destructive) { Task { await update(task, "cancel") } }
+            }
+        }
+    }
+
+    private func statusTitle(_ status: String) -> String {
+        switch status {
+        case "active": "进行中"
+        case "paused": "已暂停"
+        case "done": "已完成"
+        case "cancelled": "已取消"
+        case "failed": "失败"
+        default: status
+        }
+    }
+
+    private func reload() async {
+        problem = nil
+        do { tasks = try await api.scheduled(session) }
+        catch AgentError.http(401) { dismiss(); account.expire() }
+        catch { if !Task.isCancelled { problem = error.localizedDescription } }
+    }
+
+    private func update(_ task: ScheduledTask, _ action: String) async {
+        guard busyID == nil else { return }
+        busyID = task.id
+        defer { busyID = nil }
+        do {
+            _ = try await api.updateSchedule(session, id: task.id, action: action)
+            await reload()
+        } catch { problem = error.localizedDescription }
+    }
+}
+
+private struct ScheduleEditor: View {
+    let api: Webchat
+    let session: CloudSession
+    let saved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var kind = "reminder"
+    @State private var when = ""
+    @State private var text = ""
+    @State private var busy = false
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("类型", selection: $kind) {
+                        Text("提醒（原样发送）").tag("reminder")
+                        Text("执行（AI 处理后回复）").tag("prompt")
+                    }
+                    TextField("时间，如 in 30m、every 2h、@daily 08:30、@weekdays 09:00、0 9 * * mon-fri", text: $when)
+                        .autocorrectionDisabled()
+                    TextField(kind == "prompt" ? "要执行的指令" : "提醒内容", text: $text, axis: .vertical)
+                        .lineLimit(3...6)
+                } footer: {
+                    Text("时间均按北京时间。也支持 once 2026-01-05 09:00 和五字段 cron。执行任务会在绑定的对话里运行。")
+                }
+                if let problem { Text(problem).foregroundStyle(.secondary) }
+            }
+            .navigationTitle("新建定时任务")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("创建") { Task { await create() } }
+                        .disabled(busy || when.trimmingCharacters(in: .whitespaces).isEmpty || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .interactiveDismissDisabled(busy)
+        }
+    }
+
+    private func create() async {
+        busy = true
+        problem = nil
+        defer { busy = false }
+        do {
+            _ = try await api.createSchedule(session, kind: kind,
+                                             when: when.trimmingCharacters(in: .whitespaces),
+                                             text: text.trimmingCharacters(in: .whitespacesAndNewlines))
+            saved()
+            dismiss()
+        } catch { problem = error.localizedDescription }
+    }
+}

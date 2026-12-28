@@ -26,6 +26,7 @@ import (
 	"personal-agent/internal/orchestrator"
 	"personal-agent/internal/planner"
 	"personal-agent/internal/postgres"
+	"personal-agent/internal/schedule"
 	"personal-agent/internal/tools"
 	"personal-agent/internal/workflow"
 )
@@ -67,6 +68,7 @@ type state struct {
 	Digest                 digestSettings
 	Plans                  []planner.Run
 	Jobs                   []job
+	Crons                  []schedule.Task `json:",omitempty"`
 	Account                account
 	Cursor, Token, Project string
 	Seen                   []string
@@ -85,6 +87,8 @@ type bot struct {
 	cloud           *cloud
 	db              *postgres.Store
 	events          *[]learning.Event
+	cronBusy        bool
+	cronDone        chan cronResult
 	state
 	file string
 	app  *cli.App
@@ -321,7 +325,7 @@ func (b *bot) handle(ctx context.Context, line string, now time.Time) string {
 	cmd, _, _ := strings.Cut(line, " ")
 	switch cmd {
 	case "/help":
-		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n" + episode.Help + "\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 [实际分钟] 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/learn week [日期] 查询周报，/learn notes 关键词 查笔记，/learn quiz [考点] 查测验\n/learn ask 上周完成率，接着 /learn ask 按主题拆开\n/quiz [考点] 领题，/quiz diagnose 计划编号 [考点] 做首次诊断，/quiz code go 练习代码题，/answer 题号 答案，/quiz history 查看答卷，/quiz explain 题号 查错题的原理和反例\n/coach 45 查归因和复习草稿，/coach 45 recap 加看近两周顺延和隔周错题；选方案后用 /approve 确认，/coach 45 multi 查看笔记复习建议，/coach stats 查看采纳率\n/coach review 汇总试用、正式采纳和七天复测\n/coach trace 查看运行步骤，/coach on 或 /coach off 切换当前项目教练\n/trial guide 体验 Go 并发四轮对照，/trial stats 查进度，/trial review 复盘配对\n/retest 查看七天复测；/mistake 校对由本机截图识别生成的错题\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/dataops 查数据水位，/dataops on 开启异常预警\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n/trace [stats 或编号] 查看脱敏链路\n/google help 查看个人日历和邮件命令\n/task 后台复习、监控笔记、暂停或继续任务\n/tools 查看工具和权限，/tools pending 查看待审批操作，/tools audit 查记录\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
+		return "直接发文字聊天。/project agent 切换项目，/project all 返回全局。\n" + episode.Help + "\n/plan 安排明天的学习计划，上午九点提醒我\n/progress 查看进度，/done 计划编号 步骤编号 [实际分钟] 标记完成\n/carry 顺延建议，/recommend 推荐学习\n/learn week [日期] 查询周报，/learn notes 关键词 查笔记，/learn quiz [考点] 查测验\n/learn ask 上周完成率，接着 /learn ask 按主题拆开\n/quiz [考点] 领题，/quiz diagnose 计划编号 [考点] 做首次诊断，/quiz code go 练习代码题，/answer 题号 答案，/quiz history 查看答卷，/quiz explain 题号 查错题的原理和反例\n/coach 45 查归因和复习草稿，/coach 45 recap 加看近两周顺延和隔周错题；选方案后用 /approve 确认，/coach 45 multi 查看笔记复习建议，/coach stats 查看采纳率\n/coach review 汇总试用、正式采纳和七天复测\n/coach trace 查看运行步骤，/coach on 或 /coach off 切换当前项目教练\n/trial guide 体验 Go 并发四轮对照，/trial stats 查进度，/trial review 复盘配对\n/retest 查看七天复测；/mistake 校对由本机截图识别生成的错题\n/brief 晨报，/review-day 复盘，/digest 设置定时推送\n/dataops 查数据水位，/dataops on 开启异常预警\n/memory-check 查看记忆检查\n/plans 查看记录，/plan-info 编号 查看详情\n/approve 编号 both 确认提醒和归档，/reject 编号 放弃\n/search 关键词\n/read ID\n/ask 关键词 | 问题\n/agent 用自然语言查笔记\n/agent 查记忆 我平时怎么去公司？\n/recall 问题\n/agent 查看提醒、取消提醒 2\n/history、/reset、/memories、/pending\n/remember 偏好 语言=中文\n明天上午九点提醒我准备面试\n/remind 10m 休息\n/daily 08:30 读书\n/reminders、/cancel 编号\n/schedule @daily 08:30 | 喝水 创建定时提醒，run 前缀执行指令\n/trace [stats 或编号] 查看脱敏链路\n/google help 查看个人日历和邮件命令\n/task 后台复习、监控笔记、暂停或继续任务\n/tools 查看工具和权限，/tools pending 查看待审批操作，/tools audit 查记录\n时间按北京时间。确认、删除记忆及同步请在本机操作。"
 	case "/search", "/read", "/ask", "/agent", "/recall", "/project", "/history", "/reset", "/remember", "/memories", "/pending":
 	default:
 		if strings.HasPrefix(line, "/") {
@@ -467,6 +471,11 @@ func (b *bot) serve(ctx context.Context) error {
 			if err := b.finishWorkflow(ctx, reply, time.Now()); err != nil {
 				return err
 			}
+		case r := <-b.cronDone:
+			b.cronFinish(r)
+			if e := b.save(); e != nil {
+				return e
+			}
 		case result := <-auditResults:
 			auditing = false
 			now := time.Now()
@@ -554,8 +563,9 @@ func (b *bot) serve(ctx context.Context) error {
 		b.googleNext(ctx, now)
 		qualityChecked := b.sweepDataOps(ctx, now)
 		changed := b.due(now)
+		cronChanged := b.cronDue(ctx, now)
 		expiredTools := b.Actions.Expire(now)
-		if b.digestDue(now) || changed || qualityChecked || expiredTools {
+		if b.digestDue(now) || changed || cronChanged || qualityChecked || expiredTools {
 			if e := b.save(); e != nil {
 				return e
 			}

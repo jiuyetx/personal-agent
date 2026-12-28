@@ -101,7 +101,7 @@ func TestGoogleConnectorTools(t *testing.T) {
 	for _, tool := range tools {
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"google_accounts", "gmail_search", "gmail_read", "google_calendar"} {
+	for _, want := range []string{"google_accounts", "gmail_search", "gmail_read", "gmail_digest", "google_calendar"} {
 		if !names[want] {
 			t.Fatal("missing tool", want)
 		}
@@ -128,6 +128,12 @@ func TestGoogleConnectorTools(t *testing.T) {
 	if !strings.Contains(classified, "category=其他,priority=中") || !strings.Contains(detail, "priority: 中") ||
 		strings.Contains(mail, "priority=") || strings.Contains(read, "priority:") {
 		t.Fatal("iOS triage fields must be scoped to iOS chats", classified, detail)
+	}
+
+	digest := runTool(t, tools, "gmail_digest", `{"hours":24}`)
+	if !strings.Contains(digest, "Gmail digest, last 24 hours: 1 messages") ||
+		!strings.Contains(digest, "## 其他 (1)") || !strings.Contains(digest, "abc123") {
+		t.Fatal(digest)
 	}
 
 	agenda := runTool(t, tools, "google_calendar", `{}`)

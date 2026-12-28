@@ -23,8 +23,9 @@ func TestApplyMigrationsOrder(t *testing.T) {
 	if err := ApplyMigrations(context.Background(), rec); err != nil {
 		t.Fatal(err)
 	}
-	if len(rec.statements) != 7 {
-		t.Fatalf("expected 7 migrations, got %d", len(rec.statements))
+	entries, _ := migrationFiles.ReadDir("migrations")
+	if len(rec.statements) != len(entries) {
+		t.Fatalf("expected %d migrations, got %d", len(entries), len(rec.statements))
 	}
 	var names []string
 	for i, sql := range rec.statements {
@@ -32,7 +33,6 @@ func TestApplyMigrationsOrder(t *testing.T) {
 			t.Fatalf("migration %d is empty", i)
 		}
 	}
-	entries, _ := migrationFiles.ReadDir("migrations")
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}

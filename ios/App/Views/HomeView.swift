@@ -20,7 +20,7 @@ struct HomeView: View {
     private enum Tab { case today, chat, progress }
     private enum Panel: Identifiable {
         case login, settings, history, tasks, actions, goals, connectors, memory, library, saveArtifact
-        case connect(ChatStream.ConnectionRequest)
+        case connect(ChatStream.ConnectionRequest), restartDigest(String)
         case review(String), workflow(String)
 
         var id: String {
@@ -36,6 +36,7 @@ struct HomeView: View {
             case .library: "library"
             case .saveArtifact: "saveArtifact"
             case .connect(let request): "connect-" + request.kind
+            case .restartDigest(let id): "restart-digest-" + id
             case .review(let id): "review-" + id
             case .workflow(let id): "workflow-" + id
             }
@@ -52,7 +53,7 @@ struct HomeView: View {
                         TodayView(api: api, session: session, reloadID: reloadID, select: openConversation,
                                   review: { sheet = .review($0) }, workflow: { sheet = .workflow($0) },
                                   openTasks: { sheet = .tasks }, suggest: startDelegation,
-                                  reconnect: { sheet = .connect(.init(kind: "gmail", mode: "read", account: $0, reason: "expired", resume: false)) })
+                                  reconnect: { sheet = .restartDigest($0) })
                             .id(session.tag)
                     } else {
                         ContentUnavailableView {
@@ -206,6 +207,15 @@ struct HomeView: View {
                     case .library: LibraryView(api: api, session: session, openConversation: openConversation)
                     case .saveArtifact:
                         if let pendingLibraryDraft { KnowledgeEditor(api: api, session: session, source: pendingLibraryDraft) }
+                    case .restartDigest(let id):
+                        ConnectionPromptView(request: .init(kind: "gmail", mode: "read", account: id,
+                                                           reason: "expired", resume: true), restoresDigest: true) { link in
+                            guard account.session?.tag == session.tag, link.id == id else { return false }
+                            let digest: MailDigestStatus = try await api.connector(.digest, session: session,
+                                fields: ["account": link.id, "action": "on"])
+                            guard digest.enabled else { throw AgentError.unavailable("暂未能开启日报，请重试。") }
+                            return true
+                        }
                     case .connect(let request):
                         ConnectionPromptView(request: request) { link in
                             if model.connectionRequest == request {

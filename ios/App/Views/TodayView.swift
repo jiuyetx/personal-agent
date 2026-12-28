@@ -168,7 +168,7 @@ struct TodayView: View {
                                 .environment(\.timeZone, beijing)
                         }
                         if digest.problem == "reconnect" {
-                            Button("重新连接 Gmail") { reconnect(digest.account) }.font(.caption).foregroundStyle(.orange)
+                            Button("重新连接并恢复日报") { reconnect(digest.account) }.font(.caption).foregroundStyle(.orange)
                         } else if digest.problem == "retry" {
                             Text("暂时无法生成，服务器会自动重试").font(.caption).foregroundStyle(.secondary)
                         }

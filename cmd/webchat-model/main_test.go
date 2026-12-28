@@ -155,21 +155,65 @@ func TestRelayOllamaNativeToolCall(t *testing.T) {
 }
 
 func TestRelayAcceptsCombinedWebchatToolSet(t *testing.T) {
-	var specs []json.RawMessage
-	for _, name := range []string{
-		"memory_search", "memory_add", "conversation_search",
-		"google_accounts", "gmail_search", "gmail_read", "google_calendar",
-		"device_activity", "device_events", "device_reminders",
-	} {
-		specs = append(specs, json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":%q,"description":"test","parameters":{"type":"object"}}}`, name)))
+	names := []string{
+		"memory_search", "memory_add", "memory_update", "memory_forget", "conversation_search",
+		"schedule_create", "schedule_list", "schedule_update", "schedule_reschedule",
+		"goal_list", "goal_update", "goal_create", "mail_rule_add", "workflow_start", "gmail_daily_brief",
+		"google_accounts", "gmail_search", "gmail_read", "gmail_digest", "google_calendar",
+		"gmail_send", "calendar_event", "gmail_modify", "device_activity", "device_events", "device_reminders",
+	}
+	testSpec := func(name string) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":%q,"description":"test","parameters":{"type":"object"}}}`, name))
+	}
+	specs := make([]json.RawMessage, 0, maxTools+1)
+	for _, name := range names {
+		specs = append(specs, testSpec(name))
 	}
 	var out []toolSpec
-	if !validToolSpecs(specs, &out) || len(out) != len(specs) {
+	if !validToolSpecs(specs, &out) || len(out) != len(names) {
 		t.Fatal("the full iOS and Google tool set was refused")
 	}
-	extra := json.RawMessage(`{"type":"function","function":{"name":"extra","description":"extra","parameters":{"type":"object"}}}`)
-	if validToolSpecs(append(specs, extra), &out) {
-		t.Fatal("accepted more than the maximum tool count")
+	for i := len(specs); i < maxTools; i++ {
+		specs = append(specs, testSpec(fmt.Sprintf("test_%d", i)))
+	}
+	if !validToolSpecs(specs, &out) || validToolSpecs(append(specs, testSpec("extra")), &out) {
+		t.Fatal("tool count cap does not apply at its boundary")
+	}
+}
+
+func TestCurrentWebchatPromptContract(t *testing.T) {
+	now := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+	agent := chat.WebchatAgentPrompt(now, false)
+	background := chat.WebchatAgentPrompt(now, true)
+	memory := chat.WebchatMemoryPrefix + "- Example bilingual context.\nSecond line."
+	sys := func(prompt string) string { return `{"role":"system","content":` + mustJSON(prompt) + `}` }
+	user := `{"role":"user","content":"hi"}`
+	exchange := `,{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"memory_search","arguments":{}}}]},{"role":"tool","tool_name":"memory_search","content":"data"}`
+	tools := `,"tools":[{"type":"function","function":{"name":"memory_search","description":"search memories","parameters":{"type":"object"}}}]`
+	body := func(messages, tools string) string {
+		return fmt.Sprintf(`{"model":%q,"messages":[%s],"stream":false,"think":false,"options":{"num_predict":2048}%s}`, sampleModel, messages, tools)
+	}
+	for _, tc := range []struct {
+		name, messages, tools string
+		valid                 bool
+	}{
+		{"agent", sys(agent) + "," + sys(memory) + "," + user, tools, true},
+		{"background", sys(background) + "," + user, tools, true},
+		{"fast context", sys(systemPrompt) + "," + sys(memory) + "," + user, "", true},
+		{"agent concluding round", sys(agent) + "," + sys(memory) + "," + user + exchange, "", true},
+		{"unknown system instruction", sys(agent+" arbitrary command") + "," + user, tools, false},
+		{"second instruction", sys(systemPrompt) + "," + sys("arbitrary command") + "," + user, "", false},
+		{"third system", sys(agent) + "," + sys(memory) + "," + sys(memory) + "," + user, tools, false},
+		{"oversize context", sys(systemPrompt) + "," + sys(memory+strings.Repeat("z", chat.WebchatMemoryMaxBytes)) + "," + user, "", false},
+		{"mismatched exchange", sys(agent) + "," + user + strings.Replace(exchange, `"tool_name":"memory_search"`, `"tool_name":"other"`, 1), "", false},
+		{"no exchange without tools", sys(agent) + "," + user, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got input
+			if got.valid([]byte(body(tc.messages, tc.tools)), sampleModel) != tc.valid {
+				t.Fatalf("valid = %v, want %v", !tc.valid, tc.valid)
+			}
+		})
 	}
 }
 

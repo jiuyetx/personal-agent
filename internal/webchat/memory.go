@@ -23,7 +23,6 @@ const (
 	memoryContentRunes = 2000
 	memoryStoreLimit   = 200
 	memoryPromptCount  = 5
-	memoryPromptBytes  = 4096
 	rememberAnswer     = "已记住这条信息。"
 )
 

@@ -59,3 +59,40 @@ func TestDualQwenRelayLive(t *testing.T) {
 		})
 	}
 }
+
+// Run the same authenticated chat handler used by the app, with synthetic
+// accounts and memory. This exercises both V3 request shapes and the save.
+func TestPersonalizedRelayLive(t *testing.T) {
+	port := os.Getenv("WEBCHAT_TEST_RELAY_PORT")
+	if port == "" {
+		t.Skip("requires local dual-model relay")
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		t.Fatal("invalid loopback port")
+	}
+	for _, tc := range []struct{ tier, question string }{
+		{"fast", "只回复数字 17。"},
+		{"primary", "分析 10+7，只回复结果数字，不调用工具。"},
+	} {
+		t.Run(tc.tier, func(t *testing.T) {
+			db := &fakeStore{mems: []memoryEntry{{Kind: "preference", Content: "请简短回答。"}}}
+			s := testServer(t, db, fmt.Sprintf("http://127.0.0.1:%d", n))
+			s.model.model, s.fast, s.tools = "qwen3.6:35b", "qwen3.5:4b", true
+			s.model.client = client(90 * time.Second)
+			r := streamRequest(testOrigin, signIn(s, 1001), fmt.Sprintf(`{"message":%q}`, tc.question))
+			r.Header.Set("X-Webchat-Device", "ios")
+			w := httptest.NewRecorder()
+			s.routes().ServeHTTP(w, r)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "event: delta") ||
+				!strings.Contains(w.Body.String(), "event: done") || db.committed != 1 {
+				t.Fatalf("chat stalled or was not saved: HTTP %d, saved %d", w.Code, db.committed)
+			}
+			rows, err := recent(s.journal.dir, w.Header().Get("X-Trace-ID"))
+			if err != nil || len(rows) != 1 || len(rows[0].Calls) != 1 ||
+				!rows[0].Calls[0].OK || rows[0].Calls[0].Tier != tc.tier {
+				t.Fatalf("unexpected model routing: %+v, %v", rows, err)
+			}
+		})
+	}
+}

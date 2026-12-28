@@ -20,7 +20,8 @@ import (
 const (
 	address      = "127.0.0.1:11439"
 	upstream     = "http://127.0.0.1:11434/api/chat"
-	systemPrompt = "You are a chat assistant. You have no tools or access to files, notes, accounts or other conversations."
+	systemPrompt = chat.WebchatPlainPrompt
+	maxTools     = 32
 )
 
 func main() {
@@ -144,9 +145,9 @@ func isJSONObjectRaw(raw json.RawMessage) bool {
 	return len(raw) > 0 && raw[0] == '{' && json.Valid(raw)
 }
 
-// Webchat can offer three memory/history, four Google and three iOS tools.
+// Bound schemas for the combined memory, delegation, Google and iOS tools.
 func validToolSpecs(raws []json.RawMessage, out *[]toolSpec) bool {
-	if len(raws) == 0 || len(raws) > 10 {
+	if len(raws) == 0 || len(raws) > maxTools {
 		return false
 	}
 	seen := map[string]bool{}
@@ -199,9 +200,8 @@ func parseToolCalls(raws []json.RawMessage) ([]toolCall, bool) {
 }
 
 // toolMessage validates one message of a tool-loop conversation and reports
-// its size contribution. Tool exchanges only appear when the request carries
-// a non-empty tools array.
-func toolMessage(raw json.RawMessage, i int, m *message, size *int) bool {
+// its size contribution. The first system message is validated separately.
+func toolMessage(raw json.RawMessage, m *message, size *int) bool {
 	var callsRaw []json.RawMessage
 	var toolName string
 	fields := map[string]any{"role": &m.Role, "content": &m.Content}
@@ -219,10 +219,7 @@ func toolMessage(raw json.RawMessage, i int, m *message, size *int) bool {
 	for _, c := range calls {
 		*size += len(c.Function.Name) + len(c.Function.Arguments)
 	}
-	if i == 0 {
-		return m.Role == "system" && (m.Content == systemPrompt || m.Content == chat.ToolSystemPrompt) &&
-			len(calls) == 0 && toolName == ""
-	}
+
 	switch m.Role {
 	case "user":
 		return len(calls) == 0 && toolName == "" && strings.TrimSpace(m.Content) != "" && len(m.Content) <= 8192
@@ -249,54 +246,88 @@ func (in *input) valid(raw []byte, model string, fast ...string) bool {
 		(in.Model != model && (len(fast) != 1 || fast[0] == "" || in.Model != fast[0])) || in.Think || !object(options, map[string]any{"num_predict": &in.Options.NumPredict}) || in.Options.NumPredict != 2048 {
 		return false
 	}
-	// scanObject deletes optional entries it consumes, so a missing key means
-	// the request carried a tools array.
+	// scanObject deletes optional entries it consumes.
 	_, toolsPending := optional["tools"]
-	toolMode := !toolsPending
-	if toolMode && !validToolSpecs(toolsRaw, &in.Tools) {
+	offered := !toolsPending
+	if offered && !validToolSpecs(toolsRaw, &in.Tools) {
 		return false
 	}
-	// Exactly one system instruction; without tools, up to 20 complete turns
-	// and one question. Tool loops may interleave assistant calls and tool
-	// results, so parity no longer applies and the window is wider.
-	n := len(messages)
-	limit := 42
-	if toolMode {
-		limit = 64
+	if len(messages) < 2 || len(messages) > 65 {
+		return false
 	}
-	if n < 2 || n > limit || !toolMode && n%2 != 0 {
+	var system message
+	if !object(messages[0], map[string]any{"role": &system.Role, "content": &system.Content}) || system.Role != "system" {
+		return false
+	}
+	agentPrompt := chat.IsWebchatAgentPrompt(system.Content)
+	toolMode := offered || agentPrompt
+	switch {
+	case agentPrompt:
+		if in.Stream {
+			return false
+		}
+	case offered:
+		if system.Content != systemPrompt && system.Content != chat.ToolSystemPrompt {
+			return false
+		}
+	default:
+		if system.Content != systemPrompt {
+			return false
+		}
+	}
+	in.Messages = append(in.Messages, system)
+	start := 1
+	var memory message
+	if object(messages[start], map[string]any{"role": &memory.Role, "content": &memory.Content}) && memory.Role == "system" {
+		if !chat.IsWebchatMemoryContext(memory.Content) {
+			return false
+		}
+		in.Messages = append(in.Messages, memory)
+		start++
+	}
+	n := len(messages) - start
+	if n < 1 || !toolMode && (n > 41 || n%2 == 0) {
 		return false
 	}
 	history := 0
-	for i, rawMessage := range messages {
+	exchange := false
+	pendingTool := ""
+	for i, rawMessage := range messages[start:] {
 		var m message
 		if toolMode {
-			if !toolMessage(rawMessage, i, &m, &history) {
+			if !toolMessage(rawMessage, &m, &history) || i == 0 && m.Role != "user" {
 				return false
+			}
+			// The API serializes each call and its result as an adjacent pair.
+			if pendingTool != "" {
+				if m.Role != "tool" || m.ToolName != pendingTool {
+					return false
+				}
+				pendingTool = ""
+				exchange = true
+			} else if m.Role == "tool" {
+				return false
+			} else if len(m.ToolCalls) != 0 {
+				if len(m.ToolCalls) != 1 {
+					return false
+				}
+				pendingTool = m.ToolCalls[0].Function.Name
 			}
 		} else {
 			if !object(rawMessage, map[string]any{"role": &m.Role, "content": &m.Content}) || strings.TrimSpace(m.Content) == "" {
 				return false
 			}
-			switch {
-			case i == 0:
-				if m.Role != "system" || m.Content != systemPrompt {
-					return false
-				}
-			case i%2 == 1:
-				if m.Role != "user" || len(m.Content) > 8192 {
-					return false
-				}
-			default:
-				if m.Role != "assistant" {
-					return false
-				}
+			if i%2 == 0 && (m.Role != "user" || len(m.Content) > 8192) || i%2 != 0 && m.Role != "assistant" {
+				return false
 			}
-			if i > 0 && i < n-1 {
+			if i < n-1 {
 				history += len(m.Content)
 			}
 		}
 		in.Messages = append(in.Messages, m)
+	}
+	if pendingTool != "" || toolMode && !offered && !exchange {
+		return false
 	}
 	budget := 32 << 10
 	if toolMode {

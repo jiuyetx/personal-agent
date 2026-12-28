@@ -38,7 +38,7 @@ func apiSched(x schedRow, text string) apiSchedule {
 	if x.Status == "active" || x.Status == "paused" {
 		out.NextRunAt = x.NextRunAt.Unix()
 	}
-	if !x.LastRunAt.IsZero() {
+	if x.LastRunAt != nil {
 		out.LastRunAt = x.LastRunAt.Unix()
 	}
 	return out

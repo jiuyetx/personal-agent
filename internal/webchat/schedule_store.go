@@ -13,15 +13,15 @@ import (
 // schedRow mirrors one webchat.scheduled record. Payload stays sealed until
 // scheduledGet opens it for the owning scope.
 type schedRow struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"`
-	Spec      string    `json:"spec"`
-	Conv      string    `json:"conversation_id"`
-	NextRunAt time.Time `json:"next_run_at"`
-	LastRunAt time.Time `json:"last_run_at,omitempty"`
-	Runs      int       `json:"runs"`
-	Status    string    `json:"status"`
-	Created   time.Time `json:"created_at"`
+	ID        string     `json:"id"`
+	Kind      string     `json:"kind"`
+	Spec      string     `json:"spec"`
+	Conv      string     `json:"conversation_id"`
+	NextRunAt time.Time  `json:"next_run_at"`
+	LastRunAt *time.Time `json:"last_run_at,omitempty"`
+	Runs      int        `json:"runs"`
+	Status    string     `json:"status"`
+	Created   time.Time  `json:"created_at"`
 }
 
 type schedClaim struct {

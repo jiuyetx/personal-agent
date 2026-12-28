@@ -35,6 +35,9 @@
 		F280807A5D6303D9B9C773BF /* GoogleMailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0F972B1B041B9691F2F4E2 /* GoogleMailViews.swift */; };
 		A1B2C3D4E5F60718293A4B01 /* TasksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B02 /* TasksView.swift */; };
 		A1B2C3D4E5F60718293A4B03 /* TodayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B04 /* TodayView.swift */; };
+		A1B2C3D4E5F60718293A4B05 /* ActionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B06 /* ActionsView.swift */; };
+		A1B2C3D4E5F60718293A4B07 /* GoalsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B08 /* GoalsView.swift */; };
+		A1B2C3D4E5F60718293A4B09 /* MailRulesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B10 /* MailRulesView.swift */; };
 		DDAA1C02CB3C47A486DBE251 /* MailAlerts.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEBB1C02CB3C47A486DBE251 /* MailAlerts.swift */; };
 /* End PBXBuildFile section */
 
@@ -76,6 +79,9 @@
 		9704A65595E389FA44B6AA5D /* CloudView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CloudView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B02 /* TasksView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TasksView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B04 /* TodayView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TodayView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B06 /* ActionsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ActionsView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B08 /* GoalsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GoalsView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B10 /* MailRulesView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MailRulesView.swift; sourceTree = "<group>"; };
 		B2D1660E06FFA9310485DE3C /* GitHubLogin.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GitHubLogin.swift; sourceTree = "<group>"; };
 		B4EA10B9D85CAC5DBB61713F /* PersonalAgentUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PersonalAgentUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B5F497030AAC2A0827782A0F /* WebchatTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WebchatTests.swift; sourceTree = "<group>"; };
@@ -211,6 +217,9 @@
 				9704A65595E389FA44B6AA5D /* CloudView.swift */,
 				A1B2C3D4E5F60718293A4B02 /* TasksView.swift */,
 				A1B2C3D4E5F60718293A4B04 /* TodayView.swift */,
+				A1B2C3D4E5F60718293A4B06 /* ActionsView.swift */,
+				A1B2C3D4E5F60718293A4B08 /* GoalsView.swift */,
+				A1B2C3D4E5F60718293A4B10 /* MailRulesView.swift */,
 				B2D1660E06FFA9310485DE3C /* GitHubLogin.swift */,
 				06D6A6A472503309B9EA408B /* HomeView.swift */,
 				C85EE2BBF6D9D938D6BE8819 /* LoginView.swift */,
@@ -387,6 +396,9 @@
 				B72816AD8ECA6448D838AFDE /* CloudView.swift in Sources */,
 				A1B2C3D4E5F60718293A4B01 /* TasksView.swift in Sources */,
 				A1B2C3D4E5F60718293A4B03 /* TodayView.swift in Sources */,
+				A1B2C3D4E5F60718293A4B05 /* ActionsView.swift in Sources */,
+				A1B2C3D4E5F60718293A4B07 /* GoalsView.swift in Sources */,
+				A1B2C3D4E5F60718293A4B09 /* MailRulesView.swift in Sources */,
 				21AD4FB98D4D6D41EE50B0FF /* GitHubLogin.swift in Sources */,
 				4DB53D53CB83F4C2FDC1243D /* HomeView.swift in Sources */,
 				BCA3B9812BC0F57D7B8EB6C7 /* ConnectorCenter.swift in Sources */,

@@ -171,8 +171,10 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 		},
 	}
 	tools = append(tools, s.scheduleTools(owner, conversation)...)
+	tools = append(tools, s.goalTools(owner)...)
 	if s.googleApps != nil {
 		tools = append(tools, s.googleTools(owner, ios)...)
+		tools = append(tools, s.actionTools(owner, conversation)...)
 	}
 	return tools
 }

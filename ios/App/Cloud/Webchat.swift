@@ -76,6 +76,59 @@ struct TodayInfo: Decodable, Sendable {
     let tasks: Int
 }
 
+struct ActionReceipt: Decodable, Sendable {
+    let ok: Bool
+    let detail: String?
+    let error: String?
+    let conflicts: [String]?
+}
+
+struct PendingAction: Decodable, Identifiable, Sendable {
+    let id: String
+    let kind: String
+    let status: String
+    let summary: String
+    let source: String
+    let createdAt: Int64
+    let decidedAt: Int64?
+    let receipt: ActionReceipt?
+
+    var isPending: Bool { status == "pending" }
+}
+
+// Thrown when approving a calendar action is refused for overlapping events;
+// the action stays pending and can be approved again with force.
+struct ActionConflict: Error {
+    let conflicts: [String]
+}
+
+struct MailRule: Decodable, Identifiable, Sendable {
+    let id: String
+    let match: String
+    let value: String
+    let category: String
+    let createdAt: Int64
+}
+
+struct GoalStep: Decodable, Identifiable, Sendable {
+    let id: String
+    let title: String
+    let due: String?
+    let status: String
+}
+
+struct Goal: Decodable, Identifiable, Sendable {
+    let id: String
+    let title: String
+    let status: String
+    let targetDate: String?
+    let detail: String?
+    let steps: [GoalStep]?
+    let note: String?
+    let createdAt: Int64
+    let updatedAt: Int64
+}
+
 enum LoginProvider: String, Sendable {
     case apple, google
 
@@ -363,6 +416,78 @@ struct Webchat: Sendable {
 
     func today(_ session: CloudSession) async throws -> TodayInfo {
         try await read(request("v1/today", cookie: session.cookie, tag: session.tag))
+    }
+
+    // MARK: - Confirmed actions, mail rules and goals (V1.3/V1.4)
+
+    private func postJSON<T: Decodable & Sendable>(_ path: String, _ session: CloudSession,
+                                                   _ payload: [String: Any]) async throws -> T {
+        var req = try request(path, method: "POST", cookie: session.cookie, tag: session.tag)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await network.data(for: req)
+        try check(response)
+        return try decode(data)
+    }
+
+    func actions(_ session: CloudSession) async throws -> [PendingAction] {
+        let rows: [PendingAction] = try await read(request("v1/actions", cookie: session.cookie, tag: session.tag))
+        guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
+        return rows
+    }
+
+    // decideAction approves or cancels a pending action. Approving a calendar
+    // event can be refused with 409 + the overlap list; that surfaces as
+    // ActionConflict so the UI can offer a forced retry.
+    func decideAction(_ session: CloudSession, id: String, action: String, force: Bool = false) async throws -> PendingAction {
+        guard Self.isID(id), action == "approve" || action == "cancel" else { throw AgentError.invalidResponse }
+        var req = try request("v1/actions/" + id, method: "POST", cookie: session.cookie, tag: session.tag)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["action": action, "force": force])
+        let (data, response) = try await network.data(for: req)
+        if let http = response as? HTTPURLResponse, http.statusCode == 409 {
+            struct ConflictBody: Decodable { let conflicts: [String]? }
+            let body: ConflictBody? = try? decode(data)
+            throw ActionConflict(conflicts: body?.conflicts ?? [])
+        }
+        try check(response)
+        let out: PendingAction = try decode(data)
+        guard Self.isID(out.id) else { throw AgentError.invalidResponse }
+        return out
+    }
+
+    func mailRules(_ session: CloudSession) async throws -> [MailRule] {
+        let rows: [MailRule] = try await read(request("v1/mail-rules", cookie: session.cookie, tag: session.tag))
+        guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
+        return rows
+    }
+
+    func addMailRule(_ session: CloudSession, match: String, value: String, category: String) async throws -> MailRule {
+        try await post("v1/mail-rules", session, ["match": match, "value": value, "category": category])
+    }
+
+    func removeMailRule(_ session: CloudSession, id: String) async throws {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        let req = try request("v1/mail-rules/" + id, method: "DELETE", cookie: session.cookie, tag: session.tag)
+        let (_, response) = try await network.data(for: req)
+        try check(response, type: nil)
+    }
+
+    func goals(_ session: CloudSession) async throws -> [Goal] {
+        let rows: [Goal] = try await read(request("v1/goals", cookie: session.cookie, tag: session.tag))
+        guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
+        return rows
+    }
+
+    func createGoal(_ session: CloudSession, title: String, detail: String, targetDate: String, plan: Bool) async throws -> Goal {
+        try await postJSON("v1/goals", session, [
+            "title": title, "detail": detail, "target_date": targetDate, "plan": plan
+        ])
+    }
+
+    func updateGoal(_ session: CloudSession, id: String, fields: [String: String]) async throws -> Goal {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        return try await post("v1/goals/" + id, session, fields)
     }
 
     func logout(_ session: CloudSession) async throws {

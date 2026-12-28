@@ -289,6 +289,7 @@ private struct GmailDetail: View {
     @State private var problem: String?
     @State private var summary: String?
     @State private var sent = false
+    @State private var correcting = false
 
     var body: some View {
         ScrollView {
@@ -319,7 +320,22 @@ private struct GmailDetail: View {
             }.padding(20).frame(maxWidth: 720, alignment: .leading)
         }
         .navigationTitle(api.link.email).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if api.account.api != nil && api.account.session != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("纠正分类", systemImage: "tag") { correcting = true }
+                }
+            }
+        }
         .task { if message.body == nil { await update() } }
+        .sheet(isPresented: $correcting) {
+            if let web = api.account.api, let session = api.account.session {
+                MailRuleEditor(api: web, session: session,
+                               categories: MailRulesView.categories,
+                               saved: {}, presetMatch: "sender", presetValue: message.from,
+                               presetCategory: message.category ?? "")
+            }
+        }
         .toolbar {
             if api.link.canManage {
                 ToolbarItemGroup(placement: .bottomBar) {

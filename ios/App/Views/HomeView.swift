@@ -10,7 +10,7 @@ struct HomeView: View {
     @State private var pendingConversation: String?
 
     private enum Panel: String, Identifiable {
-        case login, settings, history, today, tasks
+        case login, settings, history, today, tasks, actions, goals, rules
         var id: String { rawValue }
     }
 
@@ -74,7 +74,7 @@ struct HomeView: View {
                     TodayView(api: api, session: session, select: { id in
                         let current = model
                         Task { await current.open(id) }
-                    }, openTasks: { sheet = .tasks })
+                    }, openTasks: { sheet = .tasks }, openActions: { sheet = .actions })
                 }
             case .tasks:
                 if let api = account.api, let session = account.session {
@@ -82,6 +82,18 @@ struct HomeView: View {
                         let current = model
                         Task { await current.open(id) }
                     }
+                }
+            case .actions:
+                if let api = account.api, let session = account.session {
+                    ActionsView(api: api, session: session)
+                }
+            case .goals:
+                if let api = account.api, let session = account.session {
+                    GoalsView(api: api, session: session)
+                }
+            case .rules:
+                if let api = account.api, let session = account.session {
+                    MailRulesView(api: api, session: session)
                 }
             }
         }
@@ -100,6 +112,9 @@ struct HomeView: View {
                         .disabled(model.busy)
                     Button("今日", systemImage: "sun.max") { sheet = signedIn ? .today : .login }
                     Button("定时任务", systemImage: "calendar.badge.clock") { sheet = signedIn ? .tasks : .login }
+                    Button("待确认操作", systemImage: "checkmark.shield") { sheet = signedIn ? .actions : .login }
+                    Button("长期目标", systemImage: "target") { sheet = signedIn ? .goals : .login }
+                    Button("邮件分类规则", systemImage: "line.3.horizontal.decrease.circle") { sheet = signedIn ? .rules : .login }
                     Button("历史记录", systemImage: "clock.arrow.circlepath") { showHistory() }
                         .disabled(model.busy)
                     Divider()

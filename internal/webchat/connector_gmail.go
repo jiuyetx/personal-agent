@@ -28,6 +28,7 @@ type mailbox struct {
 	rec     grantRecord
 	owner   int64
 	session string
+	rules   []mailRuleRow
 }
 type mailRow struct {
 	ID                string `json:"id"`
@@ -76,6 +77,8 @@ func (b mailbox) get(ctx context.Context, id string, full bool) (mailRow, error)
 	if slices.Contains(m.LabelIds, "CATEGORY_PROMOTIONS") {
 		row.Category, row.Priority = "推广", "低"
 	}
+	// An explicit owner rule beats both the heuristic and the promotions guard.
+	row.Category = applyMailRules(b.rules, row.From, row.Subject, m.Snippet, row.Category)
 	target := header("Reply-To")
 	if target == "" {
 		target = row.From
@@ -233,6 +236,12 @@ func (g *googlePlugin) send(ctx context.Context, b mailbox, ticket string) (any,
 	}
 	delete(g.previews, ticket)
 	g.mu.Unlock()
+	return sendPrepared(ctx, b, p)
+}
+
+// sendPrepared performs the actual Gmail send for a validated preview. Both
+// the ticketed connector flow and approved agent actions end here.
+func sendPrepared(ctx context.Context, b mailbox, p mailPreview) (any, error) {
 	headers := []string{"From: " + p.From, "To: " + p.To, "Subject: " + mime.QEncoding.Encode("UTF-8", p.Subject),
 		"Message-ID: <" + randomID() + "@personal-agent.invalid>", "MIME-Version: 1.0", "Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64"}
 	if p.ref != "" {

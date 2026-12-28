@@ -214,7 +214,12 @@ func (s *server) connectorOperation(ctx context.Context, owner int64, session, o
 	if e != nil {
 		return nil, e
 	}
-	box := mailbox{service, rec, owner, session}
+	box := mailbox{service, rec, owner, session, nil}
+	if st, ok := s.store.(*store); ok {
+		if rules, e := st.mailRules(ctx, owner); e == nil {
+			box.rules = rules
+		}
+	}
 	switch op {
 	case "alerts":
 		batch, err := box.alerts(ctx, in.Cursor)

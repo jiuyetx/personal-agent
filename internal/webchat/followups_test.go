@@ -302,17 +302,17 @@ func TestImportantMailFollowupReadsMetadataAndRejectsPromotion(t *testing.T) {
 			if !strings.Contains(query, "in:inbox is:unread is:important after:") {
 				t.Error("unbounded Gmail follow-up query")
 			}
-			return workflowTestResponse(r, 200, `{"messages":[{"id":"keep"},{"id":"promo"},{"id":"stale"}]}`), nil
+			return workflowTestResponse(r, 200, `{"messages":[{"id":"a1"},{"id":"b2"},{"id":"c3"}]}`), nil
 		case strings.Contains(r.URL.Path, "/messages/"):
 			if r.URL.Query().Get("format") != "metadata" {
 				t.Error("expected a metadata request")
 			}
 			id := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
 			labels := `"INBOX","UNREAD"`
-			if id != "stale" {
+			if id != "c3" {
 				labels += `,"IMPORTANT"`
 			}
-			if id == "promo" {
+			if id == "b2" {
 				labels += `,"CATEGORY_PROMOTIONS"`
 			}
 			body := fmt.Sprintf(`{"id":%q,"threadId":"t1","snippet":"First-round interview on Friday.","internalDate":%q,"labelIds":[%s],"payload":{"headers":[{"name":"Subject","value":"Interview invitation"}]}}`,

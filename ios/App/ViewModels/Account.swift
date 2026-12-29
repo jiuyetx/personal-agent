@@ -32,6 +32,12 @@ final class Account {
             session = verified
         } catch AgentError.http(401) {
             expire()
+        } catch is URLError {
+            guard !Task.isCancelled else { return }
+            if let saved = try? store.read(), cookie == nil {
+                session = TimelineCache(endpoint: api.endpoint).session(for: saved)
+            }
+            problem = "暂时无法联网。"
         } catch {
             if !Task.isCancelled { session = nil; problem = error.localizedDescription }
         }
@@ -85,6 +91,7 @@ final class Account {
         session = nil
         problem = AgentError.http(401).localizedDescription
         if let api {
+            TimelineCache(endpoint: api.endpoint).clear()
             do { try Keychain(endpoint: api.endpoint).clear() }
             catch { problem = error.localizedDescription }
         }
@@ -96,6 +103,7 @@ final class Account {
         defer { busy = false }
         problem = nil
         self.session = nil
+        TimelineCache(endpoint: api.endpoint).clear()
         do { try Keychain(endpoint: api.endpoint).clear() }
         catch { problem = error.localizedDescription }
         do { try await api.logout(session) }

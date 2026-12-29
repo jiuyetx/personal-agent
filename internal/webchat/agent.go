@@ -35,7 +35,11 @@ func (c convStore) Commit(ctx context.Context, _ string, rev int64, ct *chat.Tur
 		// equivalent is removing the conversation.
 		return c.s.remove(ctx, c.owner, c.id)
 	}
-	return c.s.appendTurn(ctx, c.owner, c.id, turn{Revision: rev + 1, Question: ct.Question, Answer: ct.Answer})
+	value := turn{Revision: rev + 1, Question: ct.Question, Answer: ct.Answer}
+	if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok {
+		return c.s.(*store).appendTimelineTurn(ctx, c.id, w, value)
+	}
+	return c.s.appendTurn(ctx, c.owner, c.id, value)
 }
 
 // snapshotOf converts stored turns into a chat snapshot. Turns arrive in
@@ -107,6 +111,9 @@ func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snap
 			return memoryTexts(personalMemories(entries, question, memoryPromptCount)), nil
 		},
 		Answer: func(ctx context.Context, req chat.Request) (string, error) {
+			if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && w.prompt != "" {
+				req.Question = w.prompt
+			}
 			answer, err := s.infer(ctx, t, owner, wireTurns(req.History), wireMemories(req.Memories), req.Question, conv, emit, events, device)
 			if ctx.Err() != nil {
 				return "", ctx.Err()

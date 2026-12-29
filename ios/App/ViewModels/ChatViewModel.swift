@@ -5,7 +5,21 @@ import Observation
 final class ChatViewModel {
     let api: Webchat?
     let session: CloudSession?
-    private(set) var turns: [Turn] = []
+    private(set) var items: [TimelineItem] = []
+    private(set) var dayHeaders: Set<String> = []
+    private(set) var revision = 0
+    private(set) var focusID: String?
+    private(set) var focusVersion = 0
+    private(set) var awayFromLatest = false
+    private(set) var paging = false
+    private(set) var timelineProblem: String?
+    private(set) var hasLoaded = false
+    private var before: String?
+    private var after: String?
+    private var syncing = false
+    private var sendVersion = 0
+    private var uncertain: (message: String, revision: Int)?
+    var hasEarlier: Bool { before != nil }
     private(set) var conversationID: String?
     private(set) var generating = false
     private(set) var loading = false
@@ -17,7 +31,6 @@ final class ChatViewModel {
     private(set) var connectionRequest: ChatStream.ConnectionRequest?
     private var interruptedMessage: String?
     private var resumeCount = 0
-    @ObservationIgnored private var historyCache: [(id: String, turns: [Turn])] = []
     var draft = ""
     var problem: String?
     var busy: Bool { generating || loading }
@@ -30,6 +43,11 @@ final class ChatViewModel {
     init(api: Webchat? = nil, session: CloudSession? = nil) {
         self.api = api
         self.session = session
+        if let api, let session, let page = TimelineCache(endpoint: api.endpoint).page(for: session) {
+            accept(page, replaces: true)
+            hasLoaded = true
+            needsRefresh = true
+        }
     }
 
     func approveHealth(_ preview: String) async -> Bool {
@@ -73,17 +91,20 @@ final class ChatViewModel {
         return true
     }
 
-    func send(resuming: Bool = false) {
-        guard canSend, let api, let session else { return }
+    func send(resuming: Bool = false, choice: SuggestionChoice? = nil, selection: String? = nil) {
+        guard !busy, !needsRefresh, let api, let session, (choice != nil && selection != nil || canSend) else { return }
         if !resuming { resumeCount = 0 }
         connectionRequest = nil
         interruptedMessage = nil
-        let message = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft = ""
+        let message = selection ?? draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseRevision = revision
+        if choice == nil { draft = "" }
+        uncertain = nil
         question = message
         partial = ""
         problem = nil
         generating = true
+        sendVersion += 1
         let device = self.device
         task = Task { [self] in
             defer {
@@ -96,7 +117,7 @@ final class ChatViewModel {
                 try Task.checkCancellation()
                 var healthResult: String?
                 var request: ChatStream.ConnectionRequest?
-                let receipt = try await api.chat(session, id: conversationID, message: message,
+                let receipt = try await api.chat(session, id: nil, message: message, timeline: true, choice: choice,
                     device: { [self] call in
                         if call.tool == "device_activity", let healthResult { return healthResult }
                         let result = await device.deviceTool(call.tool, question: message, approveHealth: approveHealth)
@@ -107,26 +128,32 @@ final class ChatViewModel {
                 }
                 try Task.checkCancellation()
                 conversationID = receipt.conversationId
-                let revision = receipt.revision
-                guard revision == (turns.last?.revision ?? 0) + 1 else {
-                    needsRefresh = true
-                    problem = "云端已保存回复，其他设备也更新了对话。请从历史记录重新打开。"
-                    return
+                revision = max(revision, receipt.revision)
+                if !awayFromLatest {
+                    let row = TimelineItem(kind: "turn", target: receipt.conversationId,
+                                           at: Int64(Date.now.timeIntervalSince1970 * 1_000_000),
+                                           turn: .init(revision: receipt.revision, question: message, answer: partial, choice: choice))
+                    // A sync already holding the committed item may include its suggestions.
+                    if !items.contains(where: { $0.id == row.id }) { merge([row]) }
                 }
-                turns.append(Turn(revision: revision, question: message, answer: partial))
-                cache(receipt.conversationId)
                 connectionRequest = request
                 if request?.resume == true { interruptedMessage = message }
             } catch {
-                draft = message
+                if choice == nil { draft = message }
                 if Task.isCancelled {
-                    problem = "已停止接收。再次发送前，请先查看云端历史。"
+                    needsRefresh = true
+                    if choice == nil { uncertain = (message, baseRevision) }
+                    problem = "已停止接收。刷新后可核对发送结果。"
                 } else if let failure = error as? AgentError {
                     expired = failure == .http(401)
-                    needsRefresh = failure == .http(409)
+                    needsRefresh = failure == .http(409) || failure == .interrupted ||
+                        failure == .http(504) || failure == .invalidResponse
+                    if needsRefresh, choice == nil, failure != .http(409) { uncertain = (message, baseRevision) }
                     problem = failure.localizedDescription
                 } else {
-                    problem = AgentError.interrupted.localizedDescription
+                    needsRefresh = true
+                    if choice == nil { uncertain = (message, baseRevision) }
+                    problem = "连接中断。刷新后可核对发送结果。"
                 }
             }
         }
@@ -134,68 +161,181 @@ final class ChatViewModel {
 
     func stop() { task?.cancel() }
 
-    func clear() {
-        guard !busy else { return }
-        turns = []
-        connectionRequest = nil
-        interruptedMessage = nil
-        conversationID = nil
-        draft = ""
-        problem = nil
-        needsRefresh = false
+    func sync(reset: Bool = false) async {
+        guard !syncing, !loading, !paging, !generating, let api, let session else { return }
+        syncing = true
+        if !hasLoaded || reset { loading = true }
+        defer { syncing = false; loading = false; hasLoaded = true }
+        do {
+            let version = sendVersion
+            let latest = try await api.timeline(session)
+            try Task.checkCancellation()
+            guard version == sendVersion else { return }
+            let latestIDs = Set(latest.items.map(\.id))
+            if let uncertain {
+                if draft == uncertain.message && latest.items.contains(where: { item in
+                    item.target == latest.conversationId && item.turn?.revision == uncertain.revision + 1 &&
+                        item.turn?.question == uncertain.message
+                }) {
+                    draft = ""
+                }
+                self.uncertain = nil
+                problem = nil
+            }
+            let wasAway = awayFromLatest
+            if reset || !wasAway {
+                if !reset, let after, !items.isEmpty, !latest.items.contains(where: { $0.id == items.last?.id }) {
+                    var cursor = after
+                    while true {
+                        let next = try await api.timeline(session, after: cursor)
+                        try Task.checkCancellation()
+                        guard version == sendVersion else { return }
+                        merge(next.items)
+                        guard next.more, let nextCursor = next.after, nextCursor != cursor else { break }
+                        cursor = nextCursor
+                    }
+                }
+                if after != nil && !generating {
+                    // Drop remotely deleted rows within the refreshed window.
+                    if let first = latest.items.first {
+                        updateItems(items.filter { TimelineItem.chronological($0, first) || latestIDs.contains($0.id) })
+                    } else {
+                        updateItems([])
+                    }
+                }
+                accept(latest, replaces: reset || after == nil)
+                awayFromLatest = false
+                if reset { focus("end") }
+            } else {
+                conversationID = latest.conversationId
+                revision = latest.revision
+                let displayed = Set(items.map(\.id))
+                merge(latest.items.filter { displayed.contains($0.id) })
+            }
+            TimelineCache(endpoint: api.endpoint).save(latest, session: session)
+            needsRefresh = false
+            timelineProblem = nil
+        } catch {
+            if !Task.isCancelled { reportTimeline(error) }
+        }
     }
 
-    func open(_ id: String, earlier: Bool = false) async {
-        guard !busy, let api, let session else { return }
-        loading = true
-        problem = nil
-        defer { loading = false }
+    func earlier() async {
+        guard !paging, !loading, !syncing, let before, let api, let session,
+              let previousFirst = items.first?.id else { return }
+        paging = true
+        defer { paging = false }
         do {
-            let before = earlier ? turns.first?.revision : nil
-            let rows = try await api.history(session, id: id, before: before)
+            let page = try await api.timeline(session, before: before)
             try Task.checkCancellation()
-            if earlier {
-                turns.insert(contentsOf: rows, at: 0)
-            } else {
-                if conversationID != id {
-                    draft = ""
-                    connectionRequest = nil
-                    interruptedMessage = nil
-                }
-                conversationID = id
-                turns = rows
-                needsRefresh = false
+            merge(page.items)
+            self.before = page.more ? page.before : nil
+            timelineProblem = nil
+            focus(previousFirst)
+        } catch {
+            if !Task.isCancelled { reportTimeline(error) }
+        }
+    }
+
+    func newer() async {
+        guard awayFromLatest, !paging, !loading, !syncing, let after, let api, let session else { return }
+        paging = true
+        defer { paging = false }
+        do {
+            let page = try await api.timeline(session, after: after)
+            try Task.checkCancellation()
+            merge(page.items)
+            if let cursor = page.after { self.after = cursor }
+            revision = page.revision
+            awayFromLatest = page.more
+            timelineProblem = nil
+        } catch {
+            if !Task.isCancelled { reportTimeline(error) }
+        }
+    }
+
+    func locate(_ id: String, revision: Int? = nil) async {
+        guard let api, let session else { return }
+        while loading || syncing || paging {
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return }
+        }
+        guard !Task.isCancelled else { return }
+        loading = true
+        defer { loading = false; hasLoaded = true }
+        do {
+            let page = try await api.timeline(session, anchor: id, revision: revision)
+            try Task.checkCancellation()
+            accept(page, replaces: true)
+            awayFromLatest = true
+            timelineProblem = nil
+            if let item = page.items.last(where: { $0.target == id &&
+                (page.focusRevision == nil || $0.turn?.revision == page.focusRevision) }) {
+                focus(item.id)
             }
-            cache(id)
+        } catch {
+            if !Task.isCancelled { reportTimeline(error) }
+        }
+    }
+
+    func dismiss(_ revision: Int) async {
+        guard let api, let session, !busy else { return }
+        do {
+            try await api.dismissSuggestions(session, revision: revision)
+            if let index = items.firstIndex(where: { $0.target == conversationID && $0.turn?.revision == revision }) {
+                items[index].turn?.suggestionsDismissed = true
+            }
+            await sync()
         } catch {
             if !Task.isCancelled {
-                expired = (error as? AgentError) == .http(401)
-                if !earlier, Self.allowsCachedHistory(error), let cached = historyCache.first(where: { $0.id == id }) {
-                    if conversationID != id {
-                        draft = ""
-                        connectionRequest = nil
-                        interruptedMessage = nil
-                    }
-                    conversationID = id
-                    turns = cached.turns
-                    needsRefresh = true
-                    problem = "暂时无法联网。正在显示本次登录中已读取的历史，请刷新后再发送。"
-                } else {
-                    problem = error.localizedDescription
-                }
+                if (error as? AgentError) == .http(409) { await sync() }
+                reportTimeline(error)
             }
         }
     }
 
-    private func cache(_ id: String) {
-        historyCache.removeAll { $0.id == id }
-        historyCache.insert((id, Array(turns.suffix(20))), at: 0)
-        if historyCache.count > 8 { historyCache.removeLast() }
+    private func accept(_ page: TimelinePage, replaces: Bool) {
+        conversationID = page.conversationId
+        revision = page.revision
+        if replaces || items.isEmpty {
+            updateItems(page.items)
+            before = page.more ? page.before : nil
+        } else {
+            merge(page.items)
+        }
+        after = page.after
     }
 
-    private static func allowsCachedHistory(_ error: Error) -> Bool {
-        if error is URLError { return true }
-        if case .http(let status) = error as? AgentError { return (500...599).contains(status) }
-        return false
+    private func merge(_ new: [TimelineItem]) {
+        var byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        for item in new { byID[item.id] = item }
+        updateItems(byID.values.sorted(by: TimelineItem.chronological))
+    }
+
+    private func updateItems(_ updated: [TimelineItem]) {
+        guard updated != items else { return }
+        var headers: Set<String> = []
+        if let first = updated.first { headers.insert(first.id) }
+        for (previous, item) in zip(updated, updated.dropFirst()) {
+            if !Calendar.current.isDate(previous.date, inSameDayAs: item.date) ||
+                (item.legacyTime == true && previous.legacyTime != true) {
+                headers.insert(item.id)
+            }
+        }
+        dayHeaders = headers
+        items = updated
+    }
+
+    private func focus(_ id: String) {
+        focusID = id
+        focusVersion += 1
+    }
+
+    private func reportTimeline(_ error: Error) {
+        if (error as? AgentError) == .http(401) {
+            expired = true
+        } else {
+            timelineProblem = error.localizedDescription
+        }
     }
 }

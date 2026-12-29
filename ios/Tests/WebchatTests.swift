@@ -163,6 +163,22 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             body = #"[{"id":"\#(id)","title":"项目备忘","created_at":"2026-08-01T10:00:00Z","text":"\#(q ?? "")"}]"#
         case "/v1/conversations/search":
             body = #"[{"conversation_id":"\#(id)","title":"项目","field":"answer","snippet":"审批","revision":1}]"#
+        case "/v1/timeline":
+            let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let item = #"""
+                { "kind":"turn","target":"\#(id)","at":1785578400000000,
+                "turn":{"revision":2,"question":"准备面试","answer":"先整理你的项目","suggestions":[
+                {"kind":"plan","title":"制定计划","reason":"确定顺序"},{"kind":"practice","title":"模拟面试"}]}}
+                """#
+            if request.httpMethod == "POST" {
+                body = "{}"
+            } else if params.contains(where: { $0.name == "q" }) {
+                body = #"{"hits":[{"conversation_id":"\#(id)","title":"项目","field":"answer","snippet":"审批","revision":1}],"before":"search-cursor"}"#
+            } else if params.contains(where: { $0.name == "before" }) {
+                body = #"{"conversation_id":"\#(id)","revision":2,"items":[{"kind":"turn","target":"\#(id)","at":1785578300000000,"legacy_time":true,"turn":{"revision":1,"question":"a","answer":"b"}}],"more":false}"#
+            } else {
+                body = #"{"conversation_id":"\#(id)","revision":2,"items":[\#(item)],"before":"old","after":"new","more":true}"#
+            }
         case "/v1/feed":
             body = request.httpMethod == "POST" ? "{}" : #"[{"id":"action:\#(id)","kind":"approval","title":"需要确认","target":"\#(id)","at":1785578400,"read":false}]"#
         case "/v1/actions/" + id:
@@ -181,8 +197,12 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             type = "text/event-stream; charset=utf-8"
             switch url.host {
             case "resume.example.org":
-                let fields = try? JSONDecoder().decode([String: String].self, from: Self.requestData(request))
-                if fields?["conversation_id"] == id && fields?["message"] == "整理邮件" {
+                let number = Self.attempts.withLock { counts in
+                    let host = url.host ?? ""
+                    counts[host, default: 0] += 1
+                    return counts[host]!
+                }
+                if number > 1 {
                     body = meta + chunk + done.replacingOccurrences(of: ":1", with: ":2")
                 } else {
                     body = meta + connectionEvent + chunk + done
@@ -191,7 +211,7 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             case "offline.example.org", "slow.example.org": body = meta + chunk
             case "device.example.org":
                 body = meta + "event: device_request\ndata: {\"request_id\":\"\(id)\",\"tool\":\"device_activity\"}\n\n" + chunk + done
-            case "changed.example.org": body = meta + chunk + done.replacingOccurrences(of: ":1", with: ":4")
+            case "changed.example.org": body = meta + "event: error\ndata: {\"status\":409}\n\n"
             case "busy.example.org": body = meta + chunk + "event: error\ndata: {\"status\":429}\n\n"
             case "html.example.org": type = "text/html"
             default: body = meta + chunk + done
@@ -292,10 +312,10 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     model.draft = "hello"
     model.send()
     try await waitUntil { !model.partial.isEmpty }
-    #expect(model.turns.isEmpty)
+    #expect(model.items.isEmpty)
     model.stop()
     try await waitUntil { !model.busy }
-    #expect(model.turns.isEmpty)
+    #expect(model.items.isEmpty)
     #expect(model.conversationID == nil)
     #expect(model.draft == "hello")
     #expect(model.partial.isEmpty)
@@ -307,11 +327,8 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     model.send()
     model.send()
     try await waitUntil { !model.busy }
-    #expect(model.turns == [Turn(revision: 1, question: "hello", answer: "中文🌱\n")])
+    #expect(model.items.map(\.turn) == [.init(revision: 1, question: "hello", answer: "中文🌱\n")])
     #expect(model.conversationID == id)
-    model.clear()
-    #expect(model.turns.isEmpty)
-    #expect(model.conversationID == nil)
 }
 
 @Test @MainActor func expiredSessionAndChangedRevisionAreDistinct() async throws {
@@ -322,7 +339,7 @@ private func waitUntil(_ condition: () -> Bool) async throws {
         try await waitUntil { !model.busy }
         #expect(model.expired == (host == "denied"))
         #expect(model.needsRefresh == (host == "changed"))
-        #expect(model.turns.isEmpty)
+        #expect(model.items.isEmpty)
         #expect(model.problem != nil)
         if host == "changed" {
             model.draft = "next"
@@ -570,12 +587,53 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
     #expect(model.connectionRequest?.account == id)
     let wrong = GoogleLink(id: trace, kind: .gmail, email: "other@example.org", mode: "read")
     #expect(!model.resumeAfterConnection(wrong))
-    #expect(model.turns.count == 1)
+    #expect(model.items.count == 1)
     let correct = GoogleLink(id: id, kind: .gmail, email: "owner@example.org", mode: "read")
     #expect(model.resumeAfterConnection(correct))
     for _ in 0..<200 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
-    #expect(model.turns.count == 2)
-    #expect(model.turns.last?.question == "整理邮件")
+    #expect(model.items.count == 2)
+    #expect(model.items.last?.turn?.question == "整理邮件")
     #expect(model.connectionRequest == nil)
+}
+#endif
+
+
+@Test func timelineDecodesSuggestionsAndBuildsChoiceRequest() async throws {
+    let api = client("timeline")
+    let page = try await api.timeline(fixture)
+    #expect(page.more && page.before == "old" && page.revision == 2)
+    #expect(page.items.first?.turn?.suggestions?.map(\.title) == ["制定计划", "模拟面试"])
+    let earlier = try await api.timeline(fixture, before: try #require(page.before))
+    #expect(earlier.items.first?.legacyTime == true)
+    #expect(earlier.items.first?.turn?.revision == 1)
+    let search = try await api.searchTimeline(fixture, query: "审批 & 计划")
+    #expect(search.hits.first?.revision == 1 && search.before == "search-cursor")
+    let request = try api.chatRequest(fixture, id: nil, message: "制定计划、模拟面试", timeline: true,
+                                      choice: .init(revision: 2, options: [1, 2]))
+    let data = try #require(request.httpBody)
+    let payload = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(payload["conversation_id"] == nil && payload["timeline"] as? Bool == true)
+    let choice = try #require(payload["choice"] as? [String: Any])
+    #expect(choice["revision"] as? Int == 2 && choice["options"] as? [Int] == [1, 2])
+    try await api.dismissSuggestions(fixture, revision: 2)
+}
+
+#if os(iOS)
+@Test @MainActor func historyPrependsWithoutReplacingLatestSuggestions() async throws {
+    let api = client("timeline-history")
+    let cache = TimelineCache(endpoint: api.endpoint)
+    defer { cache.clear() }
+    let model = ChatViewModel(api: api, session: fixture)
+    await model.sync()
+    #expect(model.items.count == 1 && model.hasEarlier)
+    let latest = try #require(model.items.last)
+    await model.earlier()
+    #expect(model.items.count == 2 && !model.hasEarlier)
+    #expect(model.focusID == latest.id)
+    #expect(model.items.last?.turn?.suggestions?.count == 2)
+    let cached = ChatViewModel(api: api, session: fixture)
+    #expect(cached.items.first?.id == latest.id && cached.needsRefresh)
+    let other = CloudSession(cookie: String(repeating: "z", count: 43), tag: trace)
+    #expect(ChatViewModel(api: api, session: other).items.isEmpty)
 }
 #endif

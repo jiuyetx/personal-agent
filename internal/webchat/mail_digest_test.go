@@ -282,7 +282,7 @@ func checkMailDigest(t *testing.T, db *store) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	stop()
-	if err := db.saveDigest(ctx, abandoned, digestProgress{}, turn{1, "stale", "stale"}, nil); err != nil {
+	if err := db.saveDigest(ctx, abandoned, digestProgress{}, turn{Revision: 1, Question: "stale", Answer: "stale"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	status := setting(token, id, "status", 200)
@@ -312,7 +312,7 @@ func checkMailDigest(t *testing.T, db *store) {
 		t.Fatal("still enabled")
 	}
 	setting(token, id, "on", 200)
-	if err := db.saveDigest(ctx, old, digestProgress{}, turn{1, "late", "late"}, nil); err != nil {
+	if err := db.saveDigest(ctx, old, digestProgress{}, turn{Revision: 1, Question: "late", Answer: "late"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if items, err := db.list(ctx, owner); err != nil || len(items) > 0 {

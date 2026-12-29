@@ -160,3 +160,63 @@ func (s *store) search(ctx context.Context, owner int64, query string) ([]search
 	}
 	return hits, nil
 }
+
+// The timeline keeps scanning older encrypted turns through a cursor. Each
+// request bounds decryption work, including when no turn matches.
+type timelineSearchPage struct {
+	Hits   []searchHit `json:"hits"`
+	Before string      `json:"before,omitempty"`
+}
+
+func (s *store) searchTimeline(ctx context.Context, owner int64, needle string, cursor *timelineCursor) (timelineSearchPage, error) {
+	const scanSize = 500
+	out := timelineSearchPage{Hits: []searchHit{}}
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		query := `SELECT timeline_at,conversation_id,revision,payload FROM webchat.turns WHERE owner_id=$1`
+		args := []any{owner}
+		if cursor != nil {
+			query += " AND (timeline_at,conversation_id,revision) < ($2,$3,$4)"
+			args = append(args, time.UnixMicro(cursor.At), cursor.ID, cursor.Revision)
+		}
+		rows, err := tx.Query(ctx, query+" ORDER BY timeline_at DESC,conversation_id DESC,revision DESC LIMIT 501", args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var previous timelineCursor
+		for i := 0; rows.Next(); i++ {
+			if i == scanSize || len(out.Hits) == 30 {
+				out.Before = previous.encode()
+				break
+			}
+			var at time.Time
+			key := timelineCursor{Kind: "turn"}
+			var sealed []byte
+			if err := rows.Scan(&at, &key.ID, &key.Revision, &sealed); err != nil {
+				return err
+			}
+			key.At = at.UnixMicro()
+			previous = key
+			plain, err := s.aead.Open(nil, nil, sealed, binding(owner, key.ID, key.Revision))
+			if err != nil {
+				return err
+			}
+			var value turn
+			if err := json.Unmarshal(plain, &value); err != nil {
+				return err
+			}
+			field := "question"
+			snippet, ok := hitSnippet(value.Question, needle)
+			if !ok {
+				field = "answer"
+				snippet, ok = hitSnippet(value.Answer, needle)
+			}
+			if ok {
+				out.Hits = append(out.Hits, searchHit{Conversation: key.ID, Revision: key.Revision,
+					Title: conversationTitle(value.Question), Field: field, Snippet: snippet, Updated: at})
+			}
+		}
+		return rows.Err()
+	})
+	return out, err
+}

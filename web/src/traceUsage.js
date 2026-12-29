@@ -11,6 +11,31 @@ export function callStatus(call) {
   return Object.hasOwn(failures, call.failure) ? failures[call.failure] : '调用失败'
 }
 
+export const modelHopLabels = { link: '中继连接', relay: 'Mac 模型中继', ollama: 'Ollama' }
+
+const hopCodes = {
+  ok: '成功', route: '中继路由不匹配', media: '请求媒体类型或请求头不受支持',
+  busy: '服务繁忙或暂不可用', body_read: '中继读取请求失败', body_limit: '请求体超过中继限制',
+  schema: '请求 JSON 与中继协议不匹配', model_denied: '模型不在中继允许列表',
+  options: '推理选项不符合中继要求', tool_schema: '工具定义不符合中继要求',
+  messages: '消息结构不符合中继要求', system_prompt: '系统提示与中继版本不兼容',
+  history_limit: '历史消息超过中继限制', internal: '中继封装请求失败',
+  cancelled: '请求已取消', timeout: '等待超时', connection_refused: '连接被拒绝',
+  connection_reset: '连接被重置', connection_closed: '连接在响应完成前关闭',
+  unreachable: '网络不可达', transport_error: '传输失败', result_missing: '未收到 Ollama 诊断结果',
+  relay_write: '中继写回失败', http_error: 'Ollama 返回 HTTP 错误', not_found: 'Ollama 模型或接口未找到',
+  inference_error: 'Ollama 报告推理错误', invalid_response: 'Ollama 返回格式无效',
+  incomplete_stream: 'Ollama 未发送完整响应', response_limit: 'Ollama 响应超过限制',
+  memory_limit: 'Ollama 报告模型所需内存不足', runner_stopped: 'Ollama 推理进程意外退出',
+  tools_unsupported: 'Ollama 模型不支持工具调用', bad_request: 'Ollama 拒绝请求',
+  request_limit: '请求超过 Ollama 大小限制',
+}
+
+export function modelHopStatus(hop) {
+  const label = Object.hasOwn(hopCodes, hop.code) ? hopCodes[hop.code] : '未知结果'
+  return Number.isInteger(hop.http_status) ? label + ' · HTTP ' + hop.http_status : label
+}
+
 // A blocked attempt never reached the provider. A legacy trace with no usage
 // counters is unknown, even when its inference span completed successfully.
 export function callTokens(call) {

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"personal-agent/internal/modeltrace"
 )
 
 // Decide never returns a provider-supplied label. Long or contextual answers
@@ -114,6 +116,13 @@ func Gateway(ctx context.Context, tier string, queue int64, fallback bool) {
 		}
 		a.Queue = min(max(0, queue), int64(180000000))
 		a.Fallback = fallback
+	}
+}
+
+// ModelPath records the private Webchat transport diagnostics for this attempt.
+func ModelPath(ctx context.Context, path modeltrace.Path) {
+	if a, _ := ctx.Value(attemptKey{}).(*attempt); a != nil {
+		a.Path = &path
 	}
 }
 

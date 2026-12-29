@@ -215,3 +215,52 @@ test('task failure, policy, retries and compensation stay distinct from HTTP suc
   await expect(node('policy')).toHaveAttribute('data-state','idle')
   await expect(decisions).toHaveCount(0)
 })
+
+test('model hops distinguish relay rejection, Ollama failure and successful fallback', async ({page}) => {
+  const hop = (code, duration_us, http_status) => ({code, duration_us, http_status})
+  const failure = {...sample, trace_id: '7'.repeat(32), status: 502,
+    spans: [{...sample.spans[0], ok:false}], model_calls: [{
+      ...call, model_path: {link:hop('ok',4100,502), relay:hop('ok',25), ollama:hop('http_error',4000,500)},
+    }]}
+  const fallback = {...sample, model_calls: [{
+    ...call, model_path:{link:hop('ok',150,400), relay:hop('model_denied',18,400)},
+  },{
+    ...call, tier:'primary', ok:true, failure:undefined, fallback:true,
+    model_path:{link:hop('ok',9800,200), relay:hop('ok',32), ollama:hop('ok',9500,200)},
+  }]}
+  const closed = {...failure, trace_id:'8'.repeat(32), model_calls:[{
+    ...call, model_path:{link:hop('connection_refused',50)},
+  }]}
+  await page.route('**/v1/session', r => r.fulfill({json:{session_id:'operator',operator:true}}))
+  await page.route('**/v1/traces', r => r.fulfill({json:[fallback,failure,closed,rows[2]]}))
+  await page.setViewportSize({width:320,height:800})
+  await page.goto('/trace')
+  const map = page.getByLabel('Personal Agent 架构图')
+  const node = key => map.locator('[data-node="'+key+'"]')
+  const detail = page.getByLabel('节点详情', {exact:true})
+  const calls = page.getByLabel('模型调用明细')
+  await expect(node('tunnel')).toHaveAttribute('data-state','hit')
+  await expect(node('relay')).toHaveAttribute('data-state','fail')
+  await expect(node('ollama')).toHaveAttribute('data-state','hit')
+  await node('relay').click()
+  await expect(detail).toContainText('第 1 次 · 模型不在中继允许列表 · HTTP 400')
+  await expect(detail).toContainText('第 2 次 · 成功')
+  await expect(calls.locator('.tr-call').first()).not.toContainText('Ollama')
+  await expect(calls).toContainText('主模型 · 简短首问 · 回退')
+  await page.getByTitle(failure.trace_id).click()
+  await expect(node('relay')).toHaveAttribute('data-state','hit')
+  await expect(node('ollama')).toHaveAttribute('data-state','fail')
+  await node('ollama').click()
+  await expect(detail).toContainText('Ollama 返回 HTTP 错误 · HTTP 500')
+  await page.getByRole('button',{name:'执行时间线'}).click()
+  await expect(calls).toContainText('Ollama 返回 HTTP 错误 · HTTP 500')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+  await page.getByRole('button',{name:'架构图'}).click()
+  await page.getByTitle(closed.trace_id).click()
+  await expect(node('tunnel')).toHaveAttribute('data-state','fail')
+  await expect(node('relay')).toHaveAttribute('data-state','idle')
+  await expect(node('ollama')).toHaveAttribute('data-state','idle')
+  await expect(calls).toContainText('连接被拒绝')
+  await page.getByTitle(rows[2].trace_id).click()
+  for (const key of ['tunnel','relay','ollama']) await expect(node(key)).toHaveAttribute('data-state','idle')
+})

@@ -14,14 +14,15 @@ import (
 )
 
 type workflowInput struct {
-	ID       string `json:"id"`
-	Kind     string `json:"kind"`
-	Page     string `json:"page,omitempty"`
-	Query    string `json:"query,omitempty"`
-	Goal     string `json:"goal_id,omitempty"`
-	Gmail    string `json:"gmail_account,omitempty"`
-	Calendar string `json:"calendar_account,omitempty"`
-	Summary  bool   `json:"summary,omitempty"`
+	ID       string             `json:"id"`
+	Kind     string             `json:"kind"`
+	Page     string             `json:"page,omitempty"`
+	Query    string             `json:"query,omitempty"`
+	Goal     string             `json:"goal_id,omitempty"`
+	Gmail    string             `json:"gmail_account,omitempty"`
+	Calendar string             `json:"calendar_account,omitempty"`
+	Summary  bool               `json:"summary,omitempty"`
+	Task     *personalTaskInput `json:"task,omitempty"`
 }
 
 type workflowArtifact struct {
@@ -94,11 +95,17 @@ func (s *store) workflowLoad(ctx context.Context, tx pgx.Tx, ref workflowRef, lo
 	if err != nil {
 		return v, err
 	}
+	return s.workflowOpen(ref, data)
+}
+
+func (s *store) workflowOpen(ref workflowRef, data []byte) (workflowState, error) {
+	var v workflowState
 	plain, err := s.aead.Open(nil, nil, data, workflowBinding(ref))
 	if err != nil {
 		return v, err
 	}
-	return v, json.Unmarshal(plain, &v)
+	err = json.Unmarshal(plain, &v)
+	return v, err
 }
 
 func workflowDue(v workflow.Run) *time.Time {
@@ -134,6 +141,30 @@ func (s *store) workflowCreate(ctx context.Context, ref workflowRef, v workflowS
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", fmt.Sprintf("webchat/workflows/%d", ref.Owner)); err != nil {
 			return err
 		}
+		if v.Input.Task != nil {
+			if v.Input.Task.WatchAccount != "" {
+				var ready bool
+				err := tx.QueryRow(ctx, `SELECT calendar=$2 AND changed_at=$3 FROM webchat.followup_settings WHERE owner_id=$1 FOR SHARE`,
+					ref.Owner, v.Input.Task.WatchAccount, v.Input.Task.WatchChanged).Scan(&ready)
+				if err != nil {
+					return err
+				}
+				if !ready {
+					return errConflict
+				}
+			}
+			match, err := s.findPersonalTask(ctx, tx, ref.Owner, v.Input.Task)
+			if err != nil {
+				return err
+			}
+			if match != nil {
+				v = *match
+				return nil
+			}
+			if err := ensureFollowups(ctx, tx, ref.Owner); err != nil {
+				return err
+			}
+		}
 		existing, err := s.workflowLoad(ctx, tx, ref, false)
 		if err == nil {
 			if existing.Input != v.Input {
@@ -163,8 +194,12 @@ func (s *store) workflowChange(ctx context.Context, ref workflowRef, change func
 	err := s.scoped(ctx, ref.Owner, func(tx pgx.Tx) error {
 		var err error
 		v, err = s.workflowLoad(ctx, tx, ref, change != nil)
-		if err != nil || change == nil || !change(&v) {
+		if err != nil || change == nil {
 			return err
+		}
+		previous := v.Run.Status
+		if !change(&v) {
+			return nil
 		}
 		data, err := s.workflowSeal(ref, v)
 		if err != nil {
@@ -183,7 +218,12 @@ func (s *store) workflowChange(ctx context.Context, ref workflowRef, change func
 			attempts=$6,retries=$7,model_tokens=$8,model_calls=$9,model_cost=$10,model_estimated=$11,useful=$12,payload=$13
 			WHERE owner_id=$1 AND id=$2`, ref.Owner, ref.ID, v.Run.Status, workflowDue(v.Run), finish, attempts,
 			retries, v.Usage.Tokens, v.Usage.Calls, v.Usage.Cost, v.Usage.Estimated, v.Useful, data)
-		return err
+		if err != nil || previous == v.Run.Status || (v.Run.Status != workflow.Completed && v.Run.Status != workflow.Failed) {
+			return err
+		}
+		key := fmt.Sprintf("%s/%s/%d", ref.ID, v.Run.Status, v.Run.Updated.UnixMicro())
+		return s.recordAgentEvent(ctx, tx, ref.Owner, eventID("workflow", key), false, true,
+			agentEvent{Target: ref.ID, TargetKind: "workflow"})
 	})
 	return v, err
 }
@@ -191,6 +231,7 @@ func (s *store) workflowChange(ctx context.Context, ref workflowRef, change func
 type workflowListRow struct {
 	ID      string          `json:"id"`
 	Kind    string          `json:"kind"`
+	Title   string          `json:"title,omitempty"`
 	Status  workflow.Status `json:"status"`
 	Created time.Time       `json:"created_at"`
 }
@@ -198,7 +239,7 @@ type workflowListRow struct {
 func (s *store) workflowList(ctx context.Context, owner int64) ([]workflowListRow, error) {
 	out := []workflowListRow{}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id,kind,status,created_at FROM webchat.workflows
+		rows, err := tx.Query(ctx, `SELECT id,kind,status,created_at,CASE WHEN kind='personal_task' THEN payload END FROM webchat.workflows
 			WHERE owner_id=$1 ORDER BY created_at DESC,id LIMIT 50`, owner)
 		if err != nil {
 			return err
@@ -206,8 +247,16 @@ func (s *store) workflowList(ctx context.Context, owner int64) ([]workflowListRo
 		defer rows.Close()
 		for rows.Next() {
 			var row workflowListRow
-			if err := rows.Scan(&row.ID, &row.Kind, &row.Status, &row.Created); err != nil {
+			var sealed []byte
+			if err := rows.Scan(&row.ID, &row.Kind, &row.Status, &row.Created, &sealed); err != nil {
 				return err
+			}
+			if sealed != nil {
+				task, err := s.workflowOpen(workflowRef{owner, row.ID}, sealed)
+				if err != nil {
+					return err
+				}
+				row.Title = task.title()
 			}
 			out = append(out, row)
 		}
@@ -222,7 +271,7 @@ func (s *store) workflowSearch(ctx context.Context, owner int64, rows []workflow
 	query = strings.ToLower(query)
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		for _, row := range rows {
-			if strings.Contains(strings.ToLower(workflowLabel(row.Kind)), query) {
+			if strings.Contains(strings.ToLower(workflowLabel(row.Kind)+" "+row.Title), query) {
 				out = append(out, row)
 				continue
 			}

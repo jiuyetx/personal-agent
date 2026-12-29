@@ -97,6 +97,12 @@ func (s *server) delegationTools(st *store, owner int64) []chat.Tool {
 				if decodeStrict(raw, &q) != nil {
 					return "", errInvalid
 				}
+				if work, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && q.Action == "on" {
+					original := strings.ToLower(work.originalQuestion)
+					if !containsAny(original, "日报", "每天", "daily") || !containsAny(original, "开启", "启用", "打开", "帮我", "请", "enable", "turn on") {
+						return "请先明确是否开启指定邮箱的每日读取与日报。", nil
+					}
+				}
 				rec, err := s.googleConn(ctx, owner, "gmail", q.Account)
 				if err != nil {
 					return "", err

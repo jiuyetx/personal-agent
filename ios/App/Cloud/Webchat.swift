@@ -55,6 +55,32 @@ struct SuggestionChoice: Codable, Equatable, Sendable {
     var refresh: Bool? = nil
 }
 
+struct TimelineFollowup: Codable, Equatable, Sendable {
+    struct Option: Codable, Equatable, Sendable {
+        let label: String
+    }
+    let title: String?
+    let detail: String?
+    let targetKind: String?
+    let target: String?
+    let options: [Option]?
+    var selected: Int?
+}
+
+struct FollowupChoice: Encodable, Sendable {
+    let id: String
+    let option: Int
+}
+
+struct FollowupSettings: Decodable, Sendable {
+    let gmail, calendar: String
+    let quietStart, quietEnd: Int
+}
+
+struct PushStatus: Decodable, Sendable {
+    let available: Bool
+}
+
 struct TimelineItem: Codable, Equatable, Sendable, Identifiable {
     struct Message: Codable, Equatable, Sendable {
         let revision: Int
@@ -71,6 +97,7 @@ struct TimelineItem: Codable, Equatable, Sendable, Identifiable {
     var turn: Message? = nil
     var title: String? = nil
     var state: String? = nil
+    var followup: TimelineFollowup? = nil
     var id: String { Self.key(kind, target, turn?.revision ?? 0) }
     var date: Date { Date(timeIntervalSince1970: Double(at) / 1_000_000) }
 
@@ -198,9 +225,16 @@ struct ConversationMatch: Decodable, Identifiable, Sendable {
 
 struct WorkflowRun: Decodable, Identifiable, Sendable {
     let id, kind, status, createdAt: String
+    let taskTitle: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, status, createdAt
+        case taskTitle = "title"
+    }
 
     var title: String {
         switch kind {
+        case "personal_task": taskTitle ?? "个人任务"
         case "inbox_agenda": "邮件与日历简报"
         case "goal_review": "目标与资料复盘"
         default: "网页与资料简报"
@@ -230,6 +264,8 @@ struct WorkflowDetail: Decodable, Sendable {
 
         var title: String {
             switch name {
+            case "plan": "拆解任务"
+            case "deliver": "准备交付"
             case "web": "读取网页"
             case "knowledge": "查找相关资料"
             case "gmail": "查看邮件"
@@ -587,7 +623,7 @@ struct Webchat: Sendable {
     func timeline(_ session: CloudSession, before: String? = nil, after: String? = nil,
                   anchor: String? = nil, revision: Int? = nil) async throws -> TimelinePage {
         var req = try request("v1/timeline", cookie: session.cookie, tag: session.tag)
-        let params = ["before": before, "after": after, "anchor": anchor, "revision": revision.map(String.init)]
+        let params = ["before": before, "after": after, "anchor": anchor, "revision": revision.map(String.init), "include": "followups"]
         req.url?.append(queryItems: params.compactMap { entry in
             entry.value.map { URLQueryItem(name: entry.key, value: $0) }
         })
@@ -596,7 +632,8 @@ struct Webchat: Sendable {
               page.items.allSatisfy({ item in
                   Self.isID(item.target) && item.at > 0 &&
                   (item.kind == "turn" ? (item.turn?.revision ?? 0) > 0 :
-                      ["workflow", "action"].contains(item.kind) && item.turn == nil)
+                      ["workflow", "action", "followup"].contains(item.kind) && item.turn == nil &&
+                          (item.kind != "followup" || item.followup != nil))
               }), zip(page.items, page.items.dropFirst()).allSatisfy(TimelineItem.chronological) else {
             throw AgentError.invalidResponse
         }
@@ -607,6 +644,30 @@ struct Webchat: Sendable {
         var req = try queryRequest("v1/timeline", session: session, name: "q", value: query, limit: 512)
         if let before { req.url?.append(queryItems: [URLQueryItem(name: "before", value: before)]) }
         return try await read(req)
+    }
+
+    func followups(_ session: CloudSession) async throws -> FollowupSettings {
+        try await read(request("v1/followups", cookie: session.cookie, tag: session.tag))
+    }
+
+    func followupSource(_ session: CloudSession, kind: String, account: String) async throws -> FollowupSettings {
+        try await postJSON("v1/followups", session, ["kind": kind, "account": account])
+    }
+
+    func dismissFollowup(_ session: CloudSession, id: String) async throws {
+        let _: FollowupSettings = try await postJSON("v1/followups", session, ["kind": "dismiss", "event": id])
+    }
+
+    func pushStatus(_ session: CloudSession) async throws -> PushStatus {
+        try await read(request("v1/push", cookie: session.cookie, tag: session.tag))
+    }
+
+    func removeSessionPushDevices(_ session: CloudSession) async throws {
+        let _: PushStatus = try await postJSON("v1/push", session, ["action": "remove"])
+    }
+
+    func pushDevice(_ session: CloudSession, token: String, mode: String, action: String) async throws {
+        let _: PushStatus = try await postJSON("v1/push", session, ["token": token, "mode": mode, "action": action])
     }
 
     func dismissSuggestions(_ session: CloudSession, revision: Int) async throws {
@@ -790,7 +851,7 @@ struct Webchat: Sendable {
     }
 
     func chatRequest(_ session: CloudSession, id: String?, message: String, timeline: Bool = false,
-                     choice: SuggestionChoice? = nil) throws -> URLRequest {
+                     choice: SuggestionChoice? = nil, followup: FollowupChoice? = nil) throws -> URLRequest {
         if let id, !Self.isID(id) { throw AgentError.invalidResponse }
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AgentError.http(400) }
         guard message.utf8.count <= 8192 else { throw AgentError.oversized }
@@ -803,11 +864,14 @@ struct Webchat: Sendable {
             let conversationId: String?
             let message: String
             let timeline: Bool?
+            let autonomy: Bool?
             let choice: SuggestionChoice?
+            let followup: FollowupChoice?
         }
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
-        let data = try encoder.encode(Payload(conversationId: id, message: message, timeline: timeline ? true : nil, choice: choice))
+        let data = try encoder.encode(Payload(conversationId: id, message: message, timeline: timeline ? true : nil, autonomy: timeline ? true : nil,
+                                              choice: choice, followup: followup))
         guard data.count <= 32 * 1024 else { throw AgentError.oversized }
         req.httpBody = data
         return req
@@ -825,11 +889,11 @@ struct Webchat: Sendable {
     }
 
     func chat(_ session: CloudSession, id: String?, message: String, timeline: Bool = false,
-              choice: SuggestionChoice? = nil,
+              choice: SuggestionChoice? = nil, followup: FollowupChoice? = nil,
               device: (@MainActor @Sendable (ChatStream.DeviceCall) async -> String)? = nil,
               connection: (@MainActor @Sendable (ChatStream.ConnectionRequest) -> Void)? = nil,
               delta: @MainActor @Sendable (String) -> Void) async throws -> Receipt {
-        let req = try chatRequest(session, id: id, message: message, timeline: timeline, choice: choice)
+        let req = try chatRequest(session, id: id, message: message, timeline: timeline, choice: choice, followup: followup)
         let (bytes, response) = try await network.bytes(for: req)
         defer { bytes.task.cancel() }
         try check(response, type: "text/event-stream")

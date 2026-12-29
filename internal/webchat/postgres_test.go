@@ -65,7 +65,7 @@ func TestIsolatedPostgres(t *testing.T) {
 	if res.Code != 401 || !validID.MatchString(res.Header().Get("X-Trace-Id")) {
 		t.Fatal("server wiring")
 	}
-	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories", "google_connections", "social_identities", "sessions", "mail_digests", "scheduled", "actions", "mail_rules", "goals", "knowledge_files", "workflows", "feed_reads"} {
+	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories", "google_connections", "social_identities", "sessions", "mail_digests", "scheduled", "actions", "mail_rules", "goals", "knowledge_files", "workflows", "feed_reads", "followup_settings", "agent_events", "push_devices", "push_queue"} {
 		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat."+table+" DISABLE ROW LEVEL SECURITY"); err != nil {
 			t.Fatal(err)
 		}
@@ -97,6 +97,9 @@ func TestIsolatedPostgres(t *testing.T) {
 	t.Run("DelegatedChat", func(t *testing.T) { checkDelegatedChat(t, db) })
 	t.Run("Personalization", func(t *testing.T) { checkPersonalization(t, db) })
 	t.Run("AgentFeed", func(t *testing.T) { checkAgentFeed(t, db) })
+	t.Run("AutonomousFollowup", func(t *testing.T) { checkAutonomousFollowup(t, db) })
+	t.Run("PushQueue", func(t *testing.T) { checkPushQueue(t, db) })
+	t.Run("LiveAutonomy", func(t *testing.T) { checkLiveAutonomy(t, db) })
 	t.Run("Timeline", func(t *testing.T) { checkTimeline(t, db, adminDB) })
 	t.Run("TimelineChoices", func(t *testing.T) { checkTimelineChoices(t, db) })
 	t.Run("TimelineLive", func(t *testing.T) { checkTimelineLive(t, db) })

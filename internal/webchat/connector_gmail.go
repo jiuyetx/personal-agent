@@ -31,19 +31,20 @@ type mailbox struct {
 	rules   []mailRuleRow
 }
 type mailRow struct {
-	ID                string `json:"id"`
-	From              string `json:"from"`
-	Subject           string `json:"subject"`
-	Preview           string `json:"preview"`
-	Body              string `json:"body,omitempty"`
-	ReplyTo           string `json:"reply_to,omitempty"`
-	Received          int64  `json:"received"`
-	Unread            bool   `json:"unread"`
-	Starred           bool   `json:"starred"`
-	Inbox             bool   `json:"inbox"`
-	Category          string `json:"category"`
-	Priority          string `json:"priority"`
-	thread, reference string
+	ID                     string `json:"id"`
+	From                   string `json:"from"`
+	Subject                string `json:"subject"`
+	Preview                string `json:"preview"`
+	Body                   string `json:"body,omitempty"`
+	ReplyTo                string `json:"reply_to,omitempty"`
+	Received               int64  `json:"received"`
+	Unread                 bool   `json:"unread"`
+	Starred                bool   `json:"starred"`
+	Inbox                  bool   `json:"inbox"`
+	Category               string `json:"category"`
+	Priority               string `json:"priority"`
+	thread, reference      string
+	important, promotional bool
 }
 type mailPage struct {
 	Items []mailRow `json:"items"`
@@ -74,7 +75,9 @@ func (b mailbox) get(ctx context.Context, id string, full bool) (mailRow, error)
 	label := mailtext.Classify(m)
 	row.Category, row.Priority = label.Category, label.Priority
 	// Promotional offers often contain urgency keywords. Never alert on them.
-	if slices.Contains(m.LabelIds, "CATEGORY_PROMOTIONS") {
+	row.important = slices.Contains(m.LabelIds, "IMPORTANT")
+	row.promotional = slices.Contains(m.LabelIds, "CATEGORY_PROMOTIONS")
+	if row.promotional {
 		row.Category, row.Priority = "推广", "低"
 	}
 	// An explicit owner rule beats both the heuristic and the promotions guard.

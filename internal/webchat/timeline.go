@@ -43,20 +43,21 @@ func decodeTimelineCursor(value string) (timelineCursor, error) {
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil || json.Unmarshal(raw, &c) != nil || !validID.MatchString(c.ID) || c.At <= 0 ||
-		c.Revision < 0 || (c.Kind != "turn" && c.Kind != "workflow" && c.Kind != "action") {
+		c.Revision < 0 || (c.Kind != "turn" && c.Kind != "workflow" && c.Kind != "action" && c.Kind != "followup") {
 		return timelineCursor{}, errInvalid
 	}
 	return c, nil
 }
 
 type timelineItem struct {
-	Kind       string `json:"kind"`
-	Target     string `json:"target"`
-	At         int64  `json:"at"`
-	LegacyTime bool   `json:"legacy_time,omitempty"`
-	Turn       *turn  `json:"turn,omitempty"`
-	Title      string `json:"title,omitempty"`
-	State      string `json:"state,omitempty"`
+	Kind       string      `json:"kind"`
+	Target     string      `json:"target"`
+	At         int64       `json:"at"`
+	LegacyTime bool        `json:"legacy_time,omitempty"`
+	Turn       *turn       `json:"turn,omitempty"`
+	Title      string      `json:"title,omitempty"`
+	State      string      `json:"state,omitempty"`
+	Followup   *agentEvent `json:"followup,omitempty"`
 }
 
 type timelinePage struct {
@@ -74,13 +75,21 @@ const timelineRows = `
 		legacy_time, suggestions_dismissed AS dismissed, '' AS title, '' AS state
 	FROM webchat.turns WHERE owner_id=$1
 	UNION ALL
-	SELECT coalesce(finished_at,created_at),id,0,'workflow',NULL,false,false,kind,status
+	SELECT coalesce(finished_at,created_at),id,0,'workflow',CASE WHEN kind='personal_task' THEN payload END,false,false,kind,status
 	FROM webchat.workflows WHERE owner_id=$1
 	UNION ALL
 	SELECT created_at,id,0,'action',NULL,false,false,summary,status
 	FROM webchat.actions WHERE owner_id=$1`
 
-func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCursor, newer bool, anchor string, revision int64) (timelinePage, error) {
+const timelineFollowups = ` UNION ALL
+	SELECT created_at,id,0,'followup',payload,false,false,'',selected::text
+	FROM webchat.agent_events WHERE owner_id=$1 AND visible`
+
+func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCursor, newer bool, anchor string, revision int64, followups bool) (timelinePage, error) {
+	rowsSQL := timelineRows
+	if followups {
+		rowsSQL += timelineFollowups
+	}
 	out := timelinePage{Items: []timelineItem{}, Conversation: timelineConversation(owner)}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, "SELECT revision FROM webchat.conversations WHERE owner_id=$1 AND id=$2",
@@ -92,7 +101,7 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 		if anchor != "" {
 			var at time.Time
 			var kind string
-			query := "SELECT at,revision,kind FROM (" + timelineRows + ") AS events WHERE id=$2"
+			query := "SELECT at,revision,kind FROM (" + rowsSQL + ") AS events WHERE id=$2"
 			args := []any{owner, anchor}
 			if revision > 0 {
 				query += " AND revision=$3"
@@ -112,7 +121,7 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 		if newer {
 			comparison, direction = ">", "ASC"
 		}
-		query := "SELECT at,id,revision,kind,payload,legacy_time,dismissed,title,state FROM (" + timelineRows + ") AS events"
+		query := "SELECT at,id,revision,kind,payload,legacy_time,dismissed,title,state FROM (" + rowsSQL + ") AS events"
 		args := []any{owner}
 		if cursor != nil {
 			query += " WHERE (at,id,revision,kind) " + comparison + " ($2,$3,$4,$5)"
@@ -154,6 +163,23 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 				item.Turn = &value
 			} else if key.Kind == "workflow" {
 				item.Title = workflowLabel(item.Title)
+				if sealed != nil {
+					task, err := s.workflowOpen(workflowRef{owner, key.ID}, sealed)
+					if err != nil {
+						return err
+					}
+					if title := task.title(); title != "" {
+						item.Title = title
+					}
+				}
+			} else if key.Kind == "followup" {
+				entry, err := s.agentEventOpen(owner, key.ID, sealed)
+				if err != nil {
+					return err
+				}
+				entry.Selected, _ = strconv.Atoi(item.State)
+				item.Followup = &entry
+				item.State = ""
 			}
 			keys = append(keys, key)
 			out.Items = append(out.Items, item)
@@ -247,6 +273,6 @@ func (s *server) timelineAPI(w http.ResponseWriter, r *http.Request) {
 			cursor = &c
 		}
 	}
-	data, err := st.timeline(ctx, owner, cursor, after != "", anchor, revision)
+	data, err := st.timeline(ctx, owner, cursor, after != "", anchor, revision, q.Get("include") == "followups")
 	reply(w, status(err), data)
 }

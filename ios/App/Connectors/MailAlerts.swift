@@ -263,6 +263,10 @@ final class MailAlerts: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse) async {
+        if let push = PushLocation(payload: response.notification.request.content.userInfo) {
+            await MainActor.run { AgentPush.shared.destination = push }
+            return
+        }
         guard let destination = MailTarget(identifier: response.notification.request.identifier) else { return }
         await MainActor.run { self.pending = destination }
     }

@@ -91,14 +91,16 @@ final class ChatViewModel {
         return true
     }
 
-    func send(resuming: Bool = false, choice: SuggestionChoice? = nil, selection: String? = nil) {
-        guard !busy, !needsRefresh, let api, let session, (choice != nil && selection != nil || canSend) else { return }
+    func send(resuming: Bool = false, choice: SuggestionChoice? = nil, followup: FollowupChoice? = nil,
+              selection: String? = nil) {
+        let isChoice = choice != nil || followup != nil
+        guard !busy, !needsRefresh, let api, let session, (isChoice && selection != nil || canSend) else { return }
         if !resuming { resumeCount = 0 }
         connectionRequest = nil
         interruptedMessage = nil
         let message = selection ?? draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseRevision = revision
-        if choice == nil { draft = "" }
+        if !isChoice { draft = "" }
         uncertain = nil
         question = message
         partial = ""
@@ -117,7 +119,7 @@ final class ChatViewModel {
                 try Task.checkCancellation()
                 var healthResult: String?
                 var request: ChatStream.ConnectionRequest?
-                let receipt = try await api.chat(session, id: nil, message: message, timeline: true, choice: choice,
+                let receipt = try await api.chat(session, id: nil, message: message, timeline: true, choice: choice, followup: followup,
                     device: { [self] call in
                         if call.tool == "device_activity", let healthResult { return healthResult }
                         let result = await device.deviceTool(call.tool, question: message, approveHealth: approveHealth)
@@ -136,23 +138,26 @@ final class ChatViewModel {
                     // A sync already holding the committed item may include its suggestions.
                     if !items.contains(where: { $0.id == row.id }) { merge([row]) }
                 }
+                if let followup, let row = items.firstIndex(where: { $0.kind == "followup" && $0.target == followup.id }) {
+                    items[row].followup?.selected = followup.option
+                }
                 connectionRequest = request
                 if request?.resume == true { interruptedMessage = message }
             } catch {
-                if choice == nil { draft = message }
+                if !isChoice { draft = message }
                 if Task.isCancelled {
                     needsRefresh = true
-                    if choice == nil { uncertain = (message, baseRevision) }
+                    if !isChoice { uncertain = (message, baseRevision) }
                     problem = "已停止接收。刷新后可核对发送结果。"
                 } else if let failure = error as? AgentError {
                     expired = failure == .http(401)
                     needsRefresh = failure == .http(409) || failure == .interrupted ||
                         failure == .http(504) || failure == .invalidResponse
-                    if needsRefresh, choice == nil, failure != .http(409) { uncertain = (message, baseRevision) }
+                    if needsRefresh, !isChoice, failure != .http(409) { uncertain = (message, baseRevision) }
                     problem = failure.localizedDescription
                 } else {
                     needsRefresh = true
-                    if choice == nil { uncertain = (message, baseRevision) }
+                    if !isChoice { uncertain = (message, baseRevision) }
                     problem = "连接中断。刷新后可核对发送结果。"
                 }
             }
@@ -291,6 +296,19 @@ final class ChatViewModel {
                 if (error as? AgentError) == .http(409) { await sync() }
                 reportTimeline(error)
             }
+        }
+    }
+
+    func dismissFollowup(_ id: String) async {
+        guard let api, let session, !busy else { return }
+        do {
+            try await api.dismissFollowup(session, id: id)
+            if let row = items.firstIndex(where: { $0.kind == "followup" && $0.target == id }) {
+                items[row].followup?.selected = -1
+            }
+        } catch {
+            await sync()
+            if !Task.isCancelled { reportTimeline(error) }
         }
     }
 

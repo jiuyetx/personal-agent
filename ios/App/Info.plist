@@ -27,6 +27,8 @@
     <array><string>fetch</string></array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array><string>$(PRODUCT_BUNDLE_IDENTIFIER).mail-refresh</string></array>
+    <key>AgentPushEnvironment</key>
+    <string>$(APNS_ENVIRONMENT)</string>
     <key>AgentHost</key>
     <string>$(AGENT_HOST)</string>
     <key>CFBundleDisplayName</key>

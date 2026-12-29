@@ -68,6 +68,9 @@ struct HomeView: View {
         }
         .tint(Color.agentGreen)
         .onOpenURL(perform: route)
+        .onChange(of: AgentPush.shared.destination, initial: true) { _, destination in
+            if destination != nil { openPushLocation() }
+        }
         .onChange(of: shortcutRequested, initial: true) { _, requested in
             if requested {
                 shortcutRequested = false
@@ -93,6 +96,7 @@ struct HomeView: View {
             }
             if sheet?.id == "login" && current != nil { sheet = nil }
             openPendingConversation()
+            openPushLocation()
         }
         .onChange(of: model.generating) { _, generating in
             if !generating { reloadID += 1 }
@@ -102,6 +106,7 @@ struct HomeView: View {
             guard phase == .active, account.session != nil else { return }
             repeat {
                 openPendingConversation()
+                openPushLocation()
                 await model.sync()
                 await updateActivity()
                 do { try await Task.sleep(for: .seconds(15)) }
@@ -205,6 +210,18 @@ struct HomeView: View {
         Task { await current.locate(id) }
     }
 
+    private func openPushLocation() {
+        guard let location = AgentPush.shared.destination, !model.busy else { return }
+        if account.session == nil {
+            if !account.busy { showLogin() }
+            return
+        }
+        AgentPush.shared.destination = nil
+        sheet = nil
+        let current = model
+        Task { await current.locate(location.target, revision: location.revision) }
+    }
+
     private func openMatch(_ hit: ConversationMatch) {
         sheet = nil
         let current = model
@@ -216,7 +233,8 @@ struct HomeView: View {
         do {
             let feed = try await api.feed(session)
             guard !Task.isCancelled, account.session?.tag == session.tag else { return }
-            activity = feed.filter { !$0.read && ["suggestion", "schedule_issue"].contains($0.kind) }
+            let deliveredIssues = Set(model.items.compactMap { $0.followup?.targetKind == "schedule" ? $0.followup?.target : nil })
+            activity = feed.filter { !$0.read && $0.kind == "schedule_issue" && !deliveredIssues.contains($0.target) }
             if widgetEnabled {
                 let pending = feed.filter { $0.kind == "approval" }.count
                 let deliveries = feed.filter {
@@ -263,6 +281,7 @@ struct SettingsView: View {
                 Section("通知与隐私") {
                     if account.session != nil {
                         Button("记忆与隐私", systemImage: "brain", action: openMemory)
+                        NavigationLink("主动跟进与通知") { FollowupSettingsView() }
                     }
                     Toggle("在小组件中显示数量", isOn: $widgetEnabled)
                         .onChange(of: widgetEnabled) {
@@ -288,5 +307,92 @@ struct SettingsView: View {
                 Button("退出登录", role: .destructive) { Task { await account.logout() } }
             }
         }
+    }
+}
+
+struct FollowupSettingsView: View {
+    @Environment(Account.self) private var account
+    @AppStorage(AgentPush.preference) private var pushOptIn = ""
+    @State private var settings: FollowupSettings?
+    @State private var links: [GoogleLink] = []
+    @State private var pushAvailable = false
+    @State private var busy = false
+    @State private var problem: String?
+
+    var body: some View {
+        Form {
+            Section("主动跟进") {
+                if let settings {
+                    accountPicker("重要邮件", kind: "gmail", selected: settings.gmail)
+                    accountPicker("面试准备与日程冲突", kind: "calendar", selected: settings.calendar)
+                    Text("选中账号后，Agent 会在后台读取对应账号的未读重要邮件或近期日程，并把值得处理的事项发到对话。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if busy { ProgressView() }
+            }
+            Section("通知") {
+                Button(pushOptIn == account.session?.tag ? "关闭 Agent 推送" : "开启 Agent 推送") {
+                    let willEnable = pushOptIn != account.session?.tag
+                    Task { await change { try await AgentPush.shared.setEnabled(willEnable, account: account) } }
+                }
+                .disabled(busy || !pushAvailable)
+                .accessibilityIdentifier("toggleAgentPush")
+                if !pushAvailable && !busy {
+                    Text("服务端尚未启用 APNs。任务交付仍会出现在对话中。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if let error = AgentPush.shared.error { Text(error).font(.footnote).foregroundStyle(.secondary) }
+                if let settings, settings.quietStart >= 0, settings.quietEnd >= 0 {
+                    Text("免打扰（北京时间） " + format(settings.quietStart) + "–" + format(settings.quietEnd))
+                }
+                Text("可在对话里说「22:00 到 08:00 免打扰」或「关闭免打扰」。锁屏通知只显示有新进展。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if let problem {
+                Section { Text(problem).font(.footnote).foregroundStyle(.secondary) }
+            }
+        }
+        .navigationTitle("主动跟进与通知")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await change(load) }
+        .refreshable { await change(load) }
+    }
+
+    private func accountPicker(_ label: String, kind: String, selected: String) -> some View {
+        let matching = links.filter { $0.kind.rawValue == kind }
+        return Picker(label, selection: Binding(get: { selected }, set: { id in
+            guard let api = account.api, let session = account.session else { return }
+            Task { await change { settings = try await api.followupSource(session, kind: kind, account: id) } }
+        })) {
+            Text("关闭").tag("")
+            ForEach(matching) { link in Text(link.email).tag(link.id) }
+            if !selected.isEmpty && !matching.contains(where: { $0.id == selected }) {
+                Text("需重新授权").tag(selected)
+            }
+        }
+        .disabled(busy)
+    }
+
+    private func format(_ minutes: Int) -> String {
+        String(format: "%02d:%02d", minutes / 60, minutes % 60)
+    }
+
+    private func load() async throws {
+        guard let api = account.api, let session = account.session else { return }
+        async let saved = api.followups(session)
+        async let connected: [GoogleLink] = api.connector(.accounts, session: session)
+        async let push = api.pushStatus(session)
+        settings = try await saved
+        links = (try? await connected) ?? []
+        pushAvailable = (try? await push.available) ?? false
+    }
+
+    private func change(_ work: () async throws -> Void) async {
+        guard !busy else { return }
+        problem = nil
+        busy = true
+        defer { busy = false }
+        do { try await work() }
+        catch AgentError.http(401) { if !Task.isCancelled { account.expire() } }
+        catch { if !Task.isCancelled { problem = error.localizedDescription } }
     }
 }

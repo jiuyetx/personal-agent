@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"personal-agent/internal/budget"
@@ -91,7 +92,14 @@ func oneShotPayload(model string, messages []message, stream bool) ([]byte, erro
 
 func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q, conv string, emit func(string) error, events func(string, any) error, device bool) (string, error) {
 	ctx = observe.New(ctx, "web", t.ID, t.Start)
-	defer func() { t.Calls = observe.Snapshot(ctx, 200).Calls }()
+	defer func() {
+		calls := observe.Snapshot(ctx, 200).Calls
+		if current, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && current.autonomy {
+			t.Calls = append(t.Calls, calls...)
+		} else {
+			t.Calls = calls
+		}
+	}()
 	reason := observe.Decide("", q, len(h) > 0)
 	messages := promptMessages(h, q, memories, false)
 	emitted := false
@@ -116,7 +124,9 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 	knowledgeQuery := s.tools && mayNeedKnowledge(q) && len(s.knowledgeTools(owner)) > 0
 	_, scheduled := ctx.Value(scheduledExecutionKey{}).(scheduledExecution)
 	delegation := s.tools && s.store != nil && (scheduled || mayDelegate(q) || memoryChangeRequested(q) || memoryRecallRequested(q))
-	fast := !connectorQuery && !knowledgeQuery && !delegation && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
+	current, _ := ctx.Value(timelineWriteKey{}).(*timelineWrite)
+	upcoming := current != nil && current.autonomy && upcomingPersonal.MatchString(strings.ToLower(q))
+	fast := !upcoming && !connectorQuery && !knowledgeQuery && !delegation && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
 	if fast {
 		answer, e := attempt("fast", s.fast, false)
 		if e == nil || emitted || ctx.Err() != nil || !errors.Is(e, errModel) {
@@ -128,7 +138,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 	// endpoint rejects the tool protocol (old relay, unsupported model), fall
 	// back to the one-shot path.
 	w, inTimeline := ctx.Value(timelineWriteKey{}).(*timelineWrite)
-	if s.tools && s.store != nil && (!inTimeline || w.choice == nil) {
+	if s.tools && s.store != nil && (!inTimeline || w.choice == nil && w.followupEvent == "") {
 		answer, e := s.inferTools(ctx, t, owner, h, memories, q, conv, reason, events, device)
 		if e == nil {
 			if emit != nil {
@@ -173,9 +183,19 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn
 	}
 	if scope, ok := ctx.Value(scheduledExecutionKey{}).(scheduledExecution); ok {
 		tools = s.backgroundTools(tools, scope, owner)
+	} else if timeline, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && timeline.autonomy && timeline.choice == nil {
+		if st, ok := s.store.(*store); ok {
+			tools = append(tools, s.personalTaskTools(st, owner, conv, q, timeline)...)
+		}
 	}
 	tools = slices.DeleteFunc(tools, func(tool chat.Tool) bool {
 		switch tool.Name {
+		case "schedule_create":
+			_, timeline := ctx.Value(timelineWriteKey{}).(*timelineWrite)
+			return timeline && !containsAny(strings.ToLower(q), "提醒我", "定时", "每天", "每周", "工作日", "到时提醒", "remind me", "schedule")
+		case "goal_create":
+			_, timeline := ctx.Value(timelineWriteKey{}).(*timelineWrite)
+			return timeline && !containsAny(strings.ToLower(q), "设个目标", "建个目标", "创建目标", "创建一个目标", "跟踪目标", "长期目标", "track a goal", "create a goal")
 		case "memory_add", "memory_update", "memory_forget":
 			return !memoryChangeRequested(q)
 		default:

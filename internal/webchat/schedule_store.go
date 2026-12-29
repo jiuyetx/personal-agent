@@ -181,10 +181,14 @@ func (s *store) scheduledAdvance(ctx context.Context, owner int64, id string, fi
 			SET status=$3, next_run_at=$4, last_run_at=$5, last_error_at=now(), runs=runs+1, claimed_until=NULL
 			WHERE owner_id=$1 AND id=$2 AND status='active' AND next_run_at=$5`,
 			owner, id, status, next.UTC(), fireAt.UTC())
-		if err == nil && tag.RowsAffected() == 0 {
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
 			return errConflict
 		}
-		return err
+		return s.recordAgentEvent(ctx, tx, owner, eventID("schedule-issue", fmt.Sprintf("%s/%d", id, fireAt.UnixMicro())), true, terminal == "failed",
+			agentEvent{Title: "定时任务未能交付", Detail: "可以查看任务状态和下次运行时间。", Target: id, TargetKind: "schedule"})
 	})
 }
 
@@ -229,7 +233,11 @@ func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv stri
 		_, err = tx.Exec(ctx, `UPDATE webchat.scheduled
 			SET status=$3, next_run_at=$4, last_run_at=$5, last_delivery_at=now(), runs=runs+1, claimed_until=NULL
 			WHERE owner_id=$1 AND id=$2`, owner, id, status, next.UTC(), fireAt.UTC())
-		return err
+		if err != nil {
+			return err
+		}
+		return s.recordAgentEvent(ctx, tx, owner, eventID("scheduled", fmt.Sprintf("%s/%d", id, fireAt.UnixMicro())), false, true,
+			agentEvent{Target: conv, TargetKind: "turn", Revision: t.Revision})
 	})
 }
 

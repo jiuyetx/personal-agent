@@ -81,6 +81,11 @@ type timelineWrite struct {
 	prompt string
 	// A connector request already provides the next action.
 	connectionRequired bool
+	taskCreated        bool
+	followupEvent      string
+	followupChoice     int
+	originalQuestion   string
+	autonomy           bool
 }
 
 func wantsOptions(question string) bool {
@@ -99,7 +104,7 @@ func wantsOptions(question string) bool {
 
 func (w *timelineWrite) options(ctx context.Context, question, answer string) []chatSuggestion {
 	explicit := w.source == nil && wantsOptions(question)
-	if w.connectionRequired || !explicit && utf8.RuneCountInString(answer) < 32 && w.source == nil {
+	if w.followupEvent != "" || w.connectionRequired || !explicit && utf8.RuneCountInString(answer) < 32 && w.source == nil {
 		return nil
 	}
 	var fallback []chatSuggestion
@@ -249,6 +254,9 @@ func (s *store) appendTimelineTurn(ctx context.Context, id string, w *timelineWr
 	return s.scoped(ctx, w.owner, func(tx pgx.Tx) error {
 		if err := s.appendTurnTx(ctx, tx, w.owner, id, value); err != nil {
 			return err
+		}
+		if w.followupEvent != "" {
+			return selectFollowup(ctx, tx, w.owner, w.followupEvent, w.followupChoice)
 		}
 		if value.Choice != nil {
 			var dismissed bool

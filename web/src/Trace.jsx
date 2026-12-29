@@ -10,7 +10,7 @@ import {
 } from './traceActivity'
 import './Trace.css'
 import TraceMap, { Usage } from './TraceMap'
-import { callStatus, callTokens, count, elapsed, stages, usageFor, usageLabel } from './traceUsage'
+import { callStatus, callTokens, count, elapsed, modelHopLabels, modelHopStatus, stages, usageFor, usageLabel } from './traceUsage'
 
 const validID = /^[0-9a-f]{32}$/
 const formatTime = new Intl.DateTimeFormat('zh-CN', {
@@ -108,6 +108,15 @@ function ModelCalls({ calls }) {
         {call.ttft_us > 0 && ' · 首字 ' + elapsed(call.ttft_us)}</div>
       {call.failure !== 'budget' && <div>输入 {count(call.input_tokens)} / 输出 {count(call.output_tokens)} · 合计 {count(callTokens(call))} Token
         {call.estimated && '（估算）'} · {priced(call) ? '约 ¥' + call.cost_cny.toFixed(6) : '未计价'}</div>}
+      {call.model_path && <ul className="tr-model-path">
+        {Object.entries(modelHopLabels).map(([key, name]) => {
+          const hop = call.model_path[key]
+          if (!hop) return null
+          return <li key={key} className={hop.code === 'ok' ? 'tr-ok' : 'tr-failed'}>
+            <span>{name} · {modelHopStatus(hop)}</span><span>{elapsed(hop.duration_us)}</span>
+          </li>
+        })}
+      </ul>}
     </div>)}
   </section>
 }

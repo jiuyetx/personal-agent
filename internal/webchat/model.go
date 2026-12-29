@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"personal-agent/internal/chat"
+	"personal-agent/internal/modeltrace"
 	"personal-agent/internal/observe"
 )
 
@@ -91,27 +93,84 @@ func memoryPrompt(memories []memoryEntry) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-func (m ollama) post(ctx context.Context, body []byte) (*http.Response, error) {
+type modelResponse struct {
+	*http.Response
+	path    modeltrace.Path
+	start   time.Time
+	readErr error
+	atEOF   bool
+}
+
+func (r *modelResponse) Read(p []byte) (int, error) {
+	n, err := r.Body.Read(p)
+	if err == io.EOF {
+		r.atEOF = true
+	} else if err != nil {
+		r.readErr = err
+	}
+	return n, err
+}
+
+// The trailer is available after EOF. The current relay ends the HTTP reply
+// immediately after the terminal frame. Older relays have no trailer contract.
+func (r *modelResponse) record(ctx context.Context, readTrailer bool) {
+	if r.path.Relay == nil {
+		return
+	}
+	if r.path.Relay.Code == "ok" {
+		if readTrailer && !r.atEOF {
+			_, _ = io.Copy(io.Discard, io.LimitReader(r, 4096))
+		}
+		if result, ok := modeltrace.Decode(r.Trailer.Get(modeltrace.OllamaTrailer), modeltrace.OllamaTrailer); ok {
+			if result.Code == "relay_write" {
+				link := modeltrace.Since(r.start, result.Code, r.StatusCode)
+				r.path.Link = &link
+			} else {
+				r.path.Ollama = &result
+			}
+		} else if r.readErr != nil || ctx.Err() != nil || readTrailer {
+			code := "result_missing"
+			if err := errors.Join(r.readErr, ctx.Err()); err != nil {
+				code = modeltrace.TransportCode(err)
+			}
+			result := modeltrace.Since(r.start, code, r.StatusCode)
+			r.path.Link = &result
+		}
+	}
+	observe.ModelPath(ctx, r.path)
+}
+
+func (m ollama) post(ctx context.Context, body []byte) (*modelResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", m.endpoint+"/api/chat", bytes.NewReader(body))
 	if err != nil {
 		return nil, errModel
 	}
 	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
 	resp, err := m.client.Do(req)
 	if err != nil {
+		link := modeltrace.Since(start, modeltrace.TransportCode(err), 0)
+		observe.ModelPath(ctx, modeltrace.Path{Link: &link})
 		return nil, errModel
+	}
+	r := &modelResponse{Response: resp, start: start}
+	if relay, ok := modeltrace.Decode(resp.Header.Get(modeltrace.RelayHeader), modeltrace.RelayHeader); ok {
+		link := modeltrace.Since(start, "ok", resp.StatusCode)
+		r.path = modeltrace.Path{Link: &link, Relay: &relay}
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
+		r.record(ctx, true)
 		if resp.StatusCode == 429 {
 			observe.Failure(ctx, "busy")
 			return nil, errBusy
-		} else if resp.StatusCode == 404 {
+		}
+		if resp.StatusCode == 404 {
 			observe.Failure(ctx, "not_ready")
 		}
 		return nil, errModel
 	}
-	return resp, nil
+	return r, nil
 }
 
 func (m ollama) complete(ctx context.Context, body []byte, emit func(string) error) (string, error) {
@@ -121,10 +180,15 @@ func (m ollama) complete(ctx context.Context, body []byte, emit func(string) err
 	}
 	defer resp.Body.Close()
 	if emit != nil {
-		return streamModel(ctx, resp.Body, emit)
+		// A failed emit can end the request before EOF. Never drain a stream
+		// that the caller stopped consuming.
+		answer, err := streamModel(ctx, resp, emit)
+		resp.record(ctx, err == nil || resp.atEOF)
+		return answer, err
 	}
 	var result modelChunk
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	raw, err := io.ReadAll(io.LimitReader(resp, 128<<10))
+	resp.record(ctx, resp.atEOF)
 	if err != nil || json.Unmarshal(raw, &result) != nil || !result.Done || result.Error != "" || result.Message.Role != "assistant" ||
 		strings.TrimSpace(result.Message.Content) == "" || len(result.Message.Content) > 32<<10 {
 		return "", errModel
@@ -185,7 +249,8 @@ func (m ollama) completeTools(ctx context.Context, body []byte) (chat.ToolReply,
 	}
 	defer resp.Body.Close()
 	var result modelChunk
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	raw, err := io.ReadAll(io.LimitReader(resp, 512<<10))
+	resp.record(ctx, resp.atEOF)
 	if err != nil || json.Unmarshal(raw, &result) != nil || !result.Done || result.Error != "" || result.Message.Role != "assistant" {
 		return chat.ToolReply{}, errModel
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"personal-agent/internal/chat"
+	"personal-agent/internal/modeltrace"
 )
 
 const sampleModel = "qwen3.6:35b"
@@ -210,7 +211,7 @@ func TestCurrentWebchatPromptContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got input
-			if got.valid([]byte(body(tc.messages, tc.tools)), sampleModel) != tc.valid {
+			if (got.rejection([]byte(body(tc.messages, tc.tools)), sampleModel) == "") != tc.valid {
 				t.Fatalf("valid = %v, want %v", !tc.valid, tc.valid)
 			}
 		})
@@ -330,13 +331,33 @@ func TestRelayLocalOllama(t *testing.T) {
 	if os.Getenv("WEBCHAT_TEST_QWEN") != "1" {
 		t.Skip("set WEBCHAT_TEST_QWEN=1 to exercise local Ollama")
 	}
-	p := newRelay(sampleModel)
-	for _, stream := range []bool{true, false} {
+	for _, tc := range []struct {
+		model, code string
+		status      int
+		stream      bool
+	}{
+		{sampleModel, "ok", 200, true},
+		{sampleModel, "ok", 200, false},
+		{"pa-trace-missing:local-test", "not_found", 404, false},
+	} {
 		start := time.Now()
-		w := invoke(p, "POST", "/api/chat", sample(stream))
-		if w.Code != 200 || w.Flushed != stream || !strings.Contains(w.Body.String(), `"done":true`) {
-			t.Fatal("incomplete response", w.Code)
+		api := httptest.NewServer(newRelay(tc.model))
+		resp, err := api.Client().Post(api.URL+"/api/chat", "application/json",
+			strings.NewReader(strings.ReplaceAll(sample(tc.stream), sampleModel, tc.model)))
+		if err != nil {
+			api.Close()
+			t.Fatal(err)
 		}
-		t.Logf("stream=%t, %d frames, %s", stream, strings.Count(w.Body.String(), "\n"), time.Since(start).Round(time.Millisecond))
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		api.Close()
+		relay, _ := modeltrace.Decode(resp.Header.Get(modeltrace.RelayHeader), modeltrace.RelayHeader)
+		ollama, _ := modeltrace.Decode(resp.Trailer.Get(modeltrace.OllamaTrailer), modeltrace.OllamaTrailer)
+		if err != nil || resp.StatusCode != tc.status || relay.Code != "ok" ||
+			ollama.Code != tc.code || ollama.Status != tc.status ||
+			(tc.status == 200) != strings.Contains(string(body), `"done":true`) {
+			t.Fatalf("unexpected response: status=%d relay=%+v ollama=%+v error=%v", resp.StatusCode, relay, ollama, err)
+		}
+		t.Logf("stream=%t, Ollama %s HTTP %d, %s", tc.stream, ollama.Code, ollama.Status, time.Since(start).Round(time.Millisecond))
 	}
 }

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"mime"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"personal-agent/internal/chat"
+	"personal-agent/internal/modeltrace"
 )
 
 const (
@@ -237,42 +239,47 @@ func toolMessage(raw json.RawMessage, m *message, size *int) bool {
 	return false
 }
 
-func (in *input) valid(raw []byte, model string, fast ...string) bool {
+func (in *input) rejection(raw []byte, model string, fast ...string) string {
 	var options json.RawMessage
 	var messages []json.RawMessage
 	var toolsRaw []json.RawMessage
 	optional := map[string]any{"tools": &toolsRaw}
-	if !objectOpt(raw, map[string]any{"model": &in.Model, "messages": &messages, "stream": &in.Stream, "think": &in.Think, "options": &options}, optional) ||
-		(in.Model != model && (len(fast) != 1 || fast[0] == "" || in.Model != fast[0])) || in.Think || !object(options, map[string]any{"num_predict": &in.Options.NumPredict}) || in.Options.NumPredict != 2048 {
-		return false
+	if !objectOpt(raw, map[string]any{"model": &in.Model, "messages": &messages, "stream": &in.Stream, "think": &in.Think, "options": &options}, optional) {
+		return "schema"
+	}
+	if in.Model != model && (len(fast) != 1 || fast[0] == "" || in.Model != fast[0]) {
+		return "model_denied"
+	}
+	if in.Think || !object(options, map[string]any{"num_predict": &in.Options.NumPredict}) || in.Options.NumPredict != 2048 {
+		return "options"
 	}
 	// scanObject deletes optional entries it consumes.
 	_, toolsPending := optional["tools"]
 	offered := !toolsPending
 	if offered && !validToolSpecs(toolsRaw, &in.Tools) {
-		return false
+		return "tool_schema"
 	}
 	if len(messages) < 2 || len(messages) > 65 {
-		return false
+		return "messages"
 	}
 	var system message
 	if !object(messages[0], map[string]any{"role": &system.Role, "content": &system.Content}) || system.Role != "system" {
-		return false
+		return "system_prompt"
 	}
 	agentPrompt := chat.IsWebchatAgentPrompt(system.Content)
 	toolMode := offered || agentPrompt
 	switch {
 	case agentPrompt:
 		if in.Stream {
-			return false
+			return "options"
 		}
 	case offered:
 		if system.Content != systemPrompt && system.Content != chat.ToolSystemPrompt {
-			return false
+			return "system_prompt"
 		}
 	default:
 		if system.Content != systemPrompt {
-			return false
+			return "system_prompt"
 		}
 	}
 	in.Messages = append(in.Messages, system)
@@ -280,14 +287,14 @@ func (in *input) valid(raw []byte, model string, fast ...string) bool {
 	var memory message
 	if object(messages[start], map[string]any{"role": &memory.Role, "content": &memory.Content}) && memory.Role == "system" {
 		if !chat.IsWebchatMemoryContext(memory.Content) {
-			return false
+			return "system_prompt"
 		}
 		in.Messages = append(in.Messages, memory)
 		start++
 	}
 	n := len(messages) - start
 	if n < 1 || !toolMode && (n > 41 || n%2 == 0) {
-		return false
+		return "messages"
 	}
 	history := 0
 	exchange := false
@@ -296,29 +303,29 @@ func (in *input) valid(raw []byte, model string, fast ...string) bool {
 		var m message
 		if toolMode {
 			if !toolMessage(rawMessage, &m, &history) || i == 0 && m.Role != "user" {
-				return false
+				return "messages"
 			}
 			// The API serializes each call and its result as an adjacent pair.
 			if pendingTool != "" {
 				if m.Role != "tool" || m.ToolName != pendingTool {
-					return false
+					return "messages"
 				}
 				pendingTool = ""
 				exchange = true
 			} else if m.Role == "tool" {
-				return false
+				return "messages"
 			} else if len(m.ToolCalls) != 0 {
 				if len(m.ToolCalls) != 1 {
-					return false
+					return "messages"
 				}
 				pendingTool = m.ToolCalls[0].Function.Name
 			}
 		} else {
 			if !object(rawMessage, map[string]any{"role": &m.Role, "content": &m.Content}) || strings.TrimSpace(m.Content) == "" {
-				return false
+				return "messages"
 			}
 			if i%2 == 0 && (m.Role != "user" || len(m.Content) > 8192) || i%2 != 0 && m.Role != "assistant" {
-				return false
+				return "messages"
 			}
 			if i < n-1 {
 				history += len(m.Content)
@@ -327,76 +334,100 @@ func (in *input) valid(raw []byte, model string, fast ...string) bool {
 		in.Messages = append(in.Messages, m)
 	}
 	if pendingTool != "" || toolMode && !offered && !exchange {
-		return false
+		return "messages"
 	}
 	budget := 32 << 10
 	if toolMode {
 		budget = 192 << 10
 	}
-	return history <= budget
+	if history > budget {
+		return "history_limit"
+	}
+	return ""
 }
 
 func (p *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	received := time.Now()
 	w.Header().Set("Cache-Control", "no-store")
+	reject := func(status int, reason string) {
+		w.Header().Set(modeltrace.RelayHeader, modeltrace.Since(received, reason, status).Encode())
+		w.WriteHeader(status)
+	}
 	if r.Method != http.MethodPost || r.URL.Path != "/api/chat" || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
-		w.WriteHeader(http.StatusNotFound)
+		reject(http.StatusNotFound, "route")
 		return
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" || r.Header.Get("Origin") != "" || r.Header.Get("Content-Encoding") != "" {
-		w.WriteHeader(http.StatusBadRequest)
+		reject(http.StatusBadRequest, "media")
 		return
 	}
 	select {
 	case p.slots <- struct{}{}:
 		defer func() { <-p.slots }()
 	default:
-		w.WriteHeader(http.StatusTooManyRequests)
+		reject(http.StatusTooManyRequests, "busy")
 		return
 	}
-	// Worst case for a JSON-escaped 32 KiB history and 8 KiB question, plus
-	// bounded tool schemas and exchanges.
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 384<<10))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		reason := "body_read"
+		if errors.As(err, &tooLarge) {
+			reason = "body_limit"
+		}
+		reject(http.StatusBadRequest, reason)
+		return
+	}
 	var in input
-	if err != nil || !in.valid(raw, p.model, p.fast) {
-		w.WriteHeader(http.StatusBadRequest)
+	if reason := in.rejection(raw, p.model, p.fast); reason != "" {
+		reject(http.StatusBadRequest, reason)
 		return
 	}
 
-	// Rebuild both headers and payload. No raw request, credential or browser
-	// data except validated messages is ever forwarded.
+	// Rebuild the payload and headers. Provider headers and errors stay local.
 	body, err := json.Marshal(in)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		reject(http.StatusInternalServerError, "internal")
 		return
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upstream, bytes.NewReader(body))
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		reject(http.StatusInternalServerError, "internal")
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	w.Header().Set(modeltrace.RelayHeader, modeltrace.Since(received, "ok", 0).Encode())
+	w.Header().Add("Trailer", modeltrace.OllamaTrailer)
+	start := time.Now()
+	code, status := "", 0
+	defer func() {
+		w.Header().Set(modeltrace.OllamaTrailer, modeltrace.Since(start, code, status).Encode())
+	}()
 	resp, err := p.client.Do(req)
 	if err != nil {
+		code = modeltrace.TransportCode(err)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusNotFound {
-		// Preserve only the status signal needed for admission and routing.
-		w.WriteHeader(resp.StatusCode)
+	status = resp.StatusCode
+	if status != http.StatusOK {
+		code = ollamaHTTPError(status, resp.Body)
+		if status == http.StatusTooManyRequests || status == http.StatusNotFound {
+			// Preserve the status signals used by admission and routing.
+			w.WriteHeader(status)
+		} else {
+			w.WriteHeader(http.StatusBadGateway)
+		}
 		return
 	}
-	if resp.StatusCode != http.StatusOK {
-		w.WriteHeader(http.StatusBadGateway)
-		return
-	}
-	forward(w, resp.Body, in.Stream)
+	code = forward(w, resp.Body, in.Stream)
 }
 
 // Re-encode only what webchat consumes. Never forward upstream errors, thought
 // fields, tools or headers. A mid-stream failure leaves no completion marker.
-func forward(w http.ResponseWriter, body io.Reader, stream bool) {
+func forward(w http.ResponseWriter, body io.Reader, stream bool) string {
 	limit := int64(128 << 10)
 	if stream {
 		w.Header().Set("Content-Type", "application/x-ndjson")
@@ -404,7 +435,8 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) {
 	} else {
 		w.Header().Set("Content-Type", "application/json")
 	}
-	dec := json.NewDecoder(io.LimitReader(body, limit))
+	bounded := &io.LimitedReader{R: body, N: limit + 1}
+	dec := json.NewDecoder(bounded)
 	enc := json.NewEncoder(w)
 	sent, total := false, 0
 	for {
@@ -416,8 +448,9 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) {
 			Error      string          `json:"error,omitempty"`
 		}
 		err := dec.Decode(&chunk)
+		code := ollamaFrameError(err, chunk.Error, bounded.N == 0)
 		var m message
-		if err == nil {
+		if code == "" {
 			// Upstream may attach fields we do not model (thinking, malformed
 			// tool_calls). Decode strictly first; on failure keep only the
 			// role and content so nothing unvalidated is forwarded.
@@ -427,7 +460,7 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) {
 					Content string `json:"content"`
 				}
 				if json.Unmarshal(chunk.Message, &plain) != nil {
-					err = io.ErrUnexpectedEOF
+					code = "invalid_response"
 				} else {
 					m = message{Role: plain.Role, Content: plain.Content}
 				}
@@ -447,27 +480,83 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) {
 			Completion int     `json:"eval_count,omitempty"`
 			Message    message `json:"message"`
 			Done       bool    `json:"done"`
-			Error      string  `json:"error,omitempty"`
-		}{Prompt: chunk.Prompt, Completion: chunk.Completion, Message: m, Done: chunk.Done, Error: chunk.Error}
-		if err != nil || chunk.Error != "" || m.Role != "assistant" || total > 32<<10 || (!stream && !chunk.Done) {
+		}{Prompt: chunk.Prompt, Completion: chunk.Completion, Message: m, Done: chunk.Done}
+		if code == "" {
+			switch {
+			case total > 32<<10:
+				code = "response_limit"
+			case m.Role != "assistant", !stream && !chunk.Done:
+				code = "invalid_response"
+			}
+		}
+		if code != "" {
 			if !sent {
 				w.WriteHeader(http.StatusBadGateway)
 			}
-			return
+			return code
 		}
 		if !out.Done || out.Prompt <= 0 || out.Completion <= 0 || out.Prompt > 10000000 || out.Completion > 10000000 {
 			out.Prompt = 0
 			out.Completion = 0
 		}
 		if enc.Encode(out) != nil {
-			return
+			return "relay_write"
 		}
 		sent = true
 		if !stream || out.Done {
-			return
+			return "ok"
 		}
 		if http.NewResponseController(w).Flush() != nil {
-			return
+			return "relay_write"
 		}
+	}
+}
+
+// Ollama may report an error in an NDJSON frame even though HTTP succeeded.
+func ollamaFrameError(err error, reportedError string, overLimit bool) string {
+	var syntax *json.SyntaxError
+	var invalid *json.UnmarshalTypeError
+	switch {
+	case overLimit:
+		return "response_limit"
+	case err == io.EOF || err == io.ErrUnexpectedEOF:
+		return "incomplete_stream"
+	case errors.As(err, &syntax), errors.As(err, &invalid):
+		return "invalid_response"
+	case err != nil:
+		return modeltrace.TransportCode(err)
+	case reportedError != "":
+		return ollamaReportedCode(reportedError, "inference_error")
+	default:
+		return ""
+	}
+}
+
+// Some Ollama versions report a more specific cause in a JSON error field.
+// Discard the original text, including any names, paths or runner logs.
+func ollamaHTTPError(status int, body io.Reader) string {
+	fallback := modeltrace.OllamaStatusCode(status)
+	if status != http.StatusBadRequest && status != http.StatusInternalServerError {
+		return fallback
+	}
+	var frame struct {
+		Error string `json:"error"`
+	}
+	if json.NewDecoder(io.LimitReader(body, 4096)).Decode(&frame) != nil {
+		return fallback
+	}
+	return ollamaReportedCode(frame.Error, fallback)
+}
+
+func ollamaReportedCode(message, fallback string) string {
+	switch {
+	case strings.HasPrefix(message, "model requires more system memory"):
+		return "memory_limit"
+	case strings.HasPrefix(message, "model runner has unexpectedly stopped"):
+		return "runner_stopped"
+	case strings.HasSuffix(message, " does not support tools"):
+		return "tools_unsupported"
+	default:
+		return fallback
 	}
 }

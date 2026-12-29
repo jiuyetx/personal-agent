@@ -5,7 +5,7 @@ import {
   ListChecks, Mail, MessagesSquare, Monitor, Play, Route, Server, ShieldCheck,
   SlidersHorizontal, Smartphone, Workflow, Wrench, X,
 } from 'lucide-react'
-import { callStatus, callTokens, count, elapsed, stages, usageLabel } from './traceUsage'
+import { callStatus, callTokens, count, elapsed, modelHopStatus, stages, usageLabel } from './traceUsage'
 import { decisionEffect, decisionLabel, eventLabel, eventFailed, timeline, taskStatus } from './traceActivity'
 import './TraceMap.css'
 
@@ -24,10 +24,10 @@ const nodes = {
   tools: [Wrench, '工具循环', '多轮调用', '模型可多轮请求工具并读取结果。进入工具循环并不能证明调用了某个具体工具。', ['tools.loop']],
   executor: [Play, '会话任务', '生成 · 核验 · 补偿', '导出对话或提取待办时，任务执行器生成并核验结果。核验失败时可清理草稿。', ['task.render','task.verify','task.compensate']],
 
-  router: [Route, '模型路由', '选择 · 预算 · 回退', '模型推理阶段包含路由、模型调用和可能的工具循环或回退。下游各环节没有独立计时，无法仅凭这条记录定位故障。', ['ollama.chat']],
-  tunnel: [Cable, 'SSH 隧道', '反向转发', 'Webchat 通过专用 SSH 反向隧道连接 Mac 上的模型中继。'],
+  router: [Route, '模型路由', '选择 · 预算 · 回退', '模型推理阶段包含路由、模型调用和可能的工具循环或回退。每次尝试的分段结果见模型调用明细。', ['ollama.chat']],
+  tunnel: [Cable, '中继连接', 'SSH 反向转发', '从 Webchat 发送请求到收到中继响应，耗时可能包含等待 Ollama 的时间。连接失败时只能定位到 Webchat 至中继的路径。'],
   relay: [Cpu, 'Mac 模型中继', 'webchat-model', '中继校验模型名称和请求格式，再转发给本机 Ollama。中继拒绝请求时，模型可能尚未收到请求。'],
-  ollama: [Bot, 'Ollama', '本机推理', '在 Mac 上运行配置的快速模型和主模型。展开模型路由可查看本次尝试与回退。'],
+  ollama: [Bot, 'Ollama', '本机推理', '从中继向 Ollama 发起请求到转发完成。HTTP 状态和流结束状态来自各次模型调用。'],
 
   device: [Smartphone, 'iOS 设备工具', 'SSE 请求与回传', '服务端通过 SSE 请求系统日历、提醒事项或健康数据，App 经授权后回传结果。健康数据需逐次确认。这里只记录往返状态，不记录工具名称或返回内容。', ['device.roundtrip']],
   email: [Mail, 'Gmail', '按邮箱授权', '网页和 iOS 对话可按授权搜索、读取邮件。Agent 提议发信或修改标签时，需要管理权限和用户确认。'],
@@ -68,7 +68,17 @@ export default function TraceMap({ trace, usage }) {
   const events = trace.task_events ?? []
   const calls = trace.model_calls ?? []
   const entries = key => spans.filter(s => nodes[key][4]?.includes(s.stage))
+  const pathKeys = { tunnel: 'link', relay: 'relay', ollama: 'ollama' }
+  const hops = key => calls.flatMap((call, index) => {
+    const hop = call.model_path?.[pathKeys[key]]
+    return hop ? [{ hop, index }] : []
+  })
   function state(key) {
+    if (pathKeys[key]) {
+      const observed = hops(key)
+      if (observed.some(({ hop }) => hop.code !== 'ok')) return 'fail'
+      return observed.length ? 'hit' : 'idle'
+    }
     const parts = entries(key)
     if (key === 'executor' && (parts.length || events.length)) {
       return trace.task_status === 'failed' || events.some(e => e.kind === 'compensation_failed') ||
@@ -87,6 +97,11 @@ export default function TraceMap({ trace, usage }) {
     if (key === 'trace') return spans.length + ' 阶段'
     if (key === 'api' && trace.status) return elapsed(trace.duration_us)
     if (key === 'cost') return usage.total == null ? '未记录' : count(usage.total) + ' Token'
+    if (pathKeys[key]) {
+      const observed = hops(key)
+      if (observed.length === 1) return elapsed(observed[0].hop.duration_us)
+      if (observed.length > 1) return observed.length + ' 次'
+    }
     if (key === 'router' && !parts.length && calls.length) return usage.calls.length ? usage.calls.length + ' 次调用' : '预算拦截'
     if (parts.length) return elapsed(parts.reduce((sum,s) => sum+s.duration_us,0))
     return ''
@@ -125,6 +140,10 @@ export default function TraceMap({ trace, usage }) {
       {key === 'router' && calls.map((c,i) => <div key={'c'+i} className={c.ok ? '' : 'tr-failed'}>
         <span>{c.tier === 'fast' ? '快速模型' : '主模型'}{c.fallback && ' · 回退'} · {callStatus(c)}</span>
         {c.failure !== 'budget' && <span>{c.estimated && '约 '}{count(callTokens(c))} Token</span>}
+      </div>)}
+      {pathKeys[key] && hops(key).map(({ hop, index }) => <div key={index} className={hop.code === 'ok' ? '' : 'tr-failed'}>
+        <span>第 {index + 1} 次 · {modelHopStatus(hop)}</span>
+        <span>{elapsed(hop.duration_us)}</span>
       </div>)}
       {key === 'cost' && <p>{usageLabel(usage)} · {usage.total == null ? '—' : '输入 '+count(usage.input)+' + 输出 '+count(usage.output)+' = '+count(usage.total)+' Token'}</p>}
     </div>

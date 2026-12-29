@@ -165,7 +165,11 @@ func (s *store) saveDigest(ctx context.Context, j digestJob, p digestProgress, r
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
-		return s.appendTurnTx(ctx, tx, j.owner, id, report)
+		if err := s.appendTurnTx(ctx, tx, j.owner, id, report); err != nil {
+			return err
+		}
+		return s.recordAgentEvent(ctx, tx, j.owner, eventID("digest", id), false, true,
+			agentEvent{Target: id, TargetKind: "turn", Revision: report.Revision})
 	})
 }
 

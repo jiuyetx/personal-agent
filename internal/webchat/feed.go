@@ -255,6 +255,8 @@ func (s *store) feedItems(ctx context.Context, owner int64, now time.Time) ([]fe
 
 func workflowLabel(kind string) string {
 	switch kind {
+	case "personal_task":
+		return "个人任务"
 	case "inbox_agenda":
 		return "邮件与日历简报"
 	case "goal_review":

@@ -47,7 +47,7 @@ type workflowView struct {
 
 func workflowViewOf(v workflowState) workflowView {
 	out := workflowView{
-		workflowListRow: workflowListRow{ID: v.Input.ID, Kind: v.Run.Kind, Status: v.Run.Status, Created: v.Run.Created},
+		workflowListRow: workflowListRow{ID: v.Input.ID, Kind: v.Run.Kind, Title: v.title(), Status: v.Run.Status, Created: v.Run.Created},
 		Events:          v.Run.Events, Usage: v.Usage, Useful: v.Useful, Deadline: v.Run.Deadline,
 	}
 	if v.Run.Status == workflow.Failed {
@@ -109,6 +109,10 @@ func (s *server) workflowsAPI(w http.ResponseWriter, r *http.Request) {
 	case id == "":
 		var in workflowInput
 		if !readV2Body(w, r, &in) {
+			return
+		}
+		if in.Task != nil || in.Kind == "personal_task" {
+			reply(w, 400, nil)
 			return
 		}
 		in.Query = strings.TrimSpace(in.Query)

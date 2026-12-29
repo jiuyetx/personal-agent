@@ -1,3 +1,4 @@
 // Use the hostname only. The app always builds an HTTPS origin.
 AGENT_HOST =
+APNS_ENVIRONMENT = development
 #include? "Local.xcconfig"

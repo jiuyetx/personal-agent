@@ -70,7 +70,7 @@ struct WorkflowDetailView: View {
                                 VStack(alignment: .leading) {
                                     LabeledContent(step.title, value: stepStatus(step))
                                     if let code = step.code, code != "ok", code != "success" {
-                                        Text(stepFailure(code)).font(.caption).foregroundStyle(.secondary)
+                                        Text(stepFailure(code, step: step.name)).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                             }
@@ -127,11 +127,11 @@ struct WorkflowDetailView: View {
         return "等待中"
     }
 
-    private func stepFailure(_ code: String) -> String {
+    private func stepFailure(_ code: String, step: String) -> String {
         switch code {
         case "denied": "访问权限不足，请检查连接。"
         case "timeout": "此步骤超时。"
-        case "unavailable", "transient": "来源暂时不可用。"
+        case "unavailable", "transient": step == "deliver" ? "后台模型暂时无法交付，可以重试。" : "来源暂时不可用。"
         case "budget": "本期模型用量已达上限。"
         default: "此步骤未能完成（\(code)）。"
         }

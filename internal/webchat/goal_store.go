@@ -120,6 +120,9 @@ func (s *store) goalCreate(ctx context.Context, owner int64, id, title string, t
 		if n >= 50 {
 			return errors.New("goal limit reached")
 		}
+		if err := ensureFollowups(ctx, tx, owner); err != nil {
+			return err
+		}
 		return tx.QueryRow(ctx, `INSERT INTO webchat.goals(owner_id,id,title,status,target_date,payload)
 			VALUES($1,$2,$3,'active',$4,$5) RETURNING `+goalFields,
 			owner, id, title, target, payload).

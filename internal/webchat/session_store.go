@@ -3,6 +3,7 @@ package webchat
 import (
 	"context"
 	"errors"
+	"strconv"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -23,7 +24,18 @@ func deleteSession(ctx context.Context, tx pgx.Tx, digest string) error {
 	if err := scopeSession(ctx, tx, digest); err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, "DELETE FROM webchat.sessions WHERE token_digest=$1", digest)
+	var owner int64
+	err := tx.QueryRow(ctx, "DELETE FROM webchat.sessions WHERE token_digest=$1 RETURNING owner_id", digest).Scan(&owner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, "SELECT set_config('webchat.owner_id',$1,true)", strconv.FormatInt(owner, 10)); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "DELETE FROM webchat.push_devices WHERE owner_id=$1 AND session_digest=$2", owner, digest)
 	return err
 }
 

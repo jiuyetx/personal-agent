@@ -179,6 +179,10 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             } else {
                 body = #"{"conversation_id":"\#(id)","revision":2,"items":[\#(item)],"before":"old","after":"new","more":true}"#
             }
+        case "/v1/followups":
+            body = #"{"gmail":"\#(id)","calendar":"","quiet_start":1320,"quiet_end":480}"#
+        case "/v1/push":
+            body = #"{"available":true}"#
         case "/v1/feed":
             body = request.httpMethod == "POST" ? "{}" : #"[{"id":"action:\#(id)","kind":"approval","title":"需要确认","target":"\#(id)","at":1785578400,"read":false}]"#
         case "/v1/actions/" + id:
@@ -613,6 +617,7 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
     let data = try #require(request.httpBody)
     let payload = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
     #expect(payload["conversation_id"] == nil && payload["timeline"] as? Bool == true)
+    #expect(payload["autonomy"] as? Bool == true)
     let choice = try #require(payload["choice"] as? [String: Any])
     #expect(choice["revision"] as? Int == 2 && choice["options"] as? [Int] == [1, 2])
     try await api.dismissSuggestions(fixture, revision: 2)
@@ -635,5 +640,31 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
     #expect(cached.items.first?.id == latest.id && cached.needsRefresh)
     let other = CloudSession(cookie: String(repeating: "z", count: 43), tag: trace)
     #expect(ChatViewModel(api: api, session: other).items.isEmpty)
+}
+#endif
+
+
+@Test func proactiveSettingsAndChoiceUseBoundSession() async throws {
+    let api = client("followups")
+    let preferences = try await api.followups(fixture)
+    #expect(preferences.gmail == id && preferences.calendar.isEmpty && preferences.quietEnd == 480)
+    let push = try await api.pushStatus(fixture)
+    #expect(push.available)
+    try await api.dismissFollowup(fixture, id: id)
+    try await api.removeSessionPushDevices(fixture)
+    let request = try api.chatRequest(fixture, id: nil, message: "帮我拟回复", timeline: true, followup: .init(id: id, option: 1))
+    let data = try #require(request.httpBody)
+    let payload = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let choice = try #require(payload["followup"] as? [String: Any])
+    #expect(choice["id"] as? String == id && choice["option"] as? Int == 1)
+}
+
+#if os(iOS)
+@Test func pushRoutesOnlyToAnAllowedTimelineLocation() {
+    #expect(PushLocation(payload: ["pa_kind": "turn", "pa_target": id, "pa_revision": 2])?.revision == 2)
+    #expect(PushLocation(payload: ["pa_kind": "followup", "pa_target": id])?.target == id)
+    #expect(PushLocation(payload: ["pa_kind": "turn", "pa_target": id]) == nil)
+    #expect(PushLocation(payload: ["pa_kind": "action", "pa_target": id]) == nil)
+    #expect(PushLocation(payload: ["pa_kind": "followup", "pa_target": "../other"]) == nil)
 }
 #endif

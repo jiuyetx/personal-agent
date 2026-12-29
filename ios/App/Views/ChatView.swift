@@ -241,11 +241,57 @@ struct ChatView: View {
                     }
                 }
             }
+        } else if let followup = item.followup {
+            followupCard(item, followup)
         } else if item.kind == "workflow" {
             card(item.title ?? "后台报告", status: statusText(item.state), icon: "doc.text") { workflow(item.target) }
         } else if item.kind == "action" {
             card(item.title ?? "查看操作", status: statusText(item.state), icon: "checkmark.shield") { review(item.target) }
         }
+    }
+
+    private func followupCard(_ item: TimelineItem, _ update: TimelineFollowup) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(update.title ?? "Agent 的新进展", systemImage: "bubble.left")
+                .font(.subheadline.weight(.semibold))
+            if let detail = update.detail {
+                Text(detail).font(.subheadline).textSelection(.enabled)
+            }
+            if update.targetKind == "schedule" {
+                Button("查看定时任务", action: openTasks).buttonStyle(.bordered)
+            } else if update.targetKind == "workflow", let id = update.target {
+                Button("查看任务详情") { workflow(id) }.buttonStyle(.bordered)
+            }
+            if let options = update.options, !options.isEmpty {
+                if (update.selected ?? 0) == 0 && Date.now.timeIntervalSince(item.date) < 7 * 86400 {
+                    ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                        Button(option.label) {
+                            focused = false
+                            Task {
+                                if model.awayFromLatest { await model.sync(reset: true) }
+                                if !model.awayFromLatest {
+                                    model.send(followup: .init(id: item.target, option: index + 1), selection: option.label)
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("followup-option-\(index + 1)")
+                    }
+                    Button("暂时不用") { Task { await model.dismissFollowup(item.target) } }
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else if let selected = update.selected, selected > 0, options.indices.contains(selected - 1) {
+                    Text("已选择 · " + options[selected - 1].label)
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if update.selected == -1 {
+                    Text("已跳过").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .disabled(model.busy || model.needsRefresh)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.background, in: .rect(cornerRadius: 14))
     }
 
     private func statusText(_ state: String?) -> String {

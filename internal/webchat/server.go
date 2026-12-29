@@ -630,7 +630,7 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	// The shared chat.Service pipeline loads memories, calls the model
 	// (one-shot or the agent tool loop) and commits the turn. Its stages map
 	// back onto the same trace labels as before.
-	answer, committed, err := s.chatService(t, owner, q.ID, &snap, emit, events, device).Reply(ctx, q.Message, nil)
+	answer, committed, err := s.chatService(t, owner, q.ID, &snap, q.Message, emit, events, device).Reply(ctx, q.Message, nil)
 	if err != nil {
 		return nil, err
 	}

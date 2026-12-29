@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ChatView: View {
     @Environment(Account.self) private var account
@@ -234,6 +235,18 @@ struct ChatView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contextMenu {
+                if !turn.answer.isEmpty {
+                    Button("复制回复", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = turn.answer
+                    }
+                    Button("引用回复", systemImage: "text.quote") { quote(turn.answer) }
+                }
+                if !turn.question.isEmpty {
+                    Button("引用问题", systemImage: "questionmark.bubble") {
+                        model.draft = turn.question
+                        focused = true
+                    }
+                }
                 if let saveArtifact, !turn.answer.isEmpty {
                     Button("保存回复到资料库", systemImage: "tray.and.arrow.down") {
                         let title = turn.question.split(whereSeparator: \.isNewline).first.map(String.init) ?? "对话回复"
@@ -425,6 +438,12 @@ struct ChatView: View {
         .background(.background, in: .rect(cornerRadius: 12))
     }
 
+    private func quote(_ answer: String) {
+        let excerpt = answer.count > 200 ? String(answer.prefix(200)) + "…" : answer
+        model.draft = "「" + excerpt + "」\n"
+        focused = true
+    }
+
     private func exchange(_ question: String, _ answer: String, automatic: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 13) {
             if !automatic {
@@ -455,6 +474,9 @@ struct ChatView: View {
                     if model.needsRefresh || model.timelineProblem != nil {
                         Button("刷新") { Task { await model.sync() } }.fixedSize()
                     } else {
+                        if model.canSend {
+                            Button("重试") { model.send() }.fixedSize()
+                        }
                         Button("关闭", systemImage: "xmark.circle") { model.problem = nil }.labelStyle(.iconOnly)
                     }
                 }

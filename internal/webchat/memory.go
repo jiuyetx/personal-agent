@@ -316,7 +316,7 @@ func personalMemories(entries []memoryEntry, question string, limit int) []memor
 
 func memoryChangeRequested(question string) bool {
 	q := strings.TrimSpace(strings.ToLower(question))
-	for _, prefix := range []string{"记住", "请记住", "帮我记住", "请帮我记住", "记一下", "以后请", "以后不用提醒", "以后别提醒", "以后不再提醒", "忘记", "请忘记", "帮我忘记", "删除这条记忆", "更新记忆", "请更新记忆", "更正记忆", "remember ", "please remember ", "forget ", "please forget ", "update my memory", "correct my memory"} {
+	for _, prefix := range []string{"记住", "请记住", "帮我记住", "请帮我记住", "记一下", "以后请", "以后不用提醒", "以后别提醒", "以后不再提醒", "忘记", "请忘记", "帮我忘记", "忘掉", "帮我忘掉", "别再提", "以后别再提", "不要再提", "删除这条记忆", "清除这条记忆", "更新记忆", "请更新记忆", "更正记忆", "remember ", "please remember ", "forget ", "please forget ", "delete this memory", "update my memory", "correct my memory"} {
 		if strings.HasPrefix(q, prefix) {
 			return true
 		}
@@ -326,7 +326,7 @@ func memoryChangeRequested(question string) bool {
 
 func memoryRecallRequested(question string) bool {
 	q := strings.TrimSpace(strings.ToLower(question))
-	for _, phrase := range []string{"上次", "之前聊", "回顾记忆", "你记得", "where we left", "last time", "what do you remember"} {
+	for _, phrase := range []string{"上次", "之前聊", "回顾记忆", "你记得", "继续上次", "接着上次", "刚才说", "刚才聊", "昨天说", "之前说的", "上次说到", "我们之前", "where we left", "last time", "what do you remember", "continue where"} {
 		if strings.Contains(q, phrase) {
 			return true
 		}

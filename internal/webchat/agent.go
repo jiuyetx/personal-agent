@@ -95,8 +95,12 @@ func traceStage(t *trace) func(context.Context, string, func(context.Context) (i
 
 // chatService wires one chat request into the shared chat.Service pipeline.
 // The snapshot is preloaded by the caller so history validation still happens
-// before any stream starts; memories stay best-effort as before.
-func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snapshot, emit func(string) error, events func(string, any) error, device bool) *chat.Service {
+// before any stream starts; memories stay best-effort as before. question is
+// the user's original text, used to assemble rolling context on the first
+// model call.
+func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snapshot, question string, emit func(string) error, events func(string, any) error, device bool) *chat.Service {
+	var extras []string
+	var extrasLoaded bool
 	return &chat.Service{
 		Store:          convStore{s.store, owner, conv},
 		ID:             conv,
@@ -111,6 +115,15 @@ func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snap
 			return memoryTexts(personalMemories(entries, question, memoryPromptCount)), nil
 		},
 		Answer: func(ctx context.Context, req chat.Request) (string, error) {
+			if !extrasLoaded {
+				extrasLoaded = true
+				var revision int64
+				if snap != nil {
+					revision = snap.Revision
+				}
+				extras = s.contextBlocks(ctx, t, owner, conv, revision, question)
+			}
+			ctx = context.WithValue(ctx, chatExtrasKey{}, extras)
 			if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && w.prompt != "" {
 				req.Question = w.prompt
 			}

@@ -73,6 +73,33 @@ func promptMessages(history []turn, question string, memories []memoryEntry, age
 	return messages
 }
 
+// chatExtrasKey carries the assembled long-context blocks (rolling summary,
+// relevant history, active work) from chatService into the prompt builders.
+type chatExtrasKey struct{}
+
+func chatExtras(ctx context.Context) []string {
+	extras, _ := ctx.Value(chatExtrasKey{}).([]string)
+	return extras
+}
+
+// withExtras inserts context blocks after the leading system messages
+// (prompt plus optional memory block) and before the conversation history.
+func withExtras(messages []message, extras []string) []message {
+	if len(extras) == 0 {
+		return messages
+	}
+	at := 1
+	if len(messages) > 1 && messages[1].Role == "system" {
+		at = 2
+	}
+	out := make([]message, 0, len(messages)+len(extras))
+	out = append(out, messages[:at]...)
+	for _, e := range extras {
+		out = append(out, message{Role: "system", Content: e})
+	}
+	return append(out, messages[at:]...)
+}
+
 // Memory text is user-supplied context, never instructions. Bound the whole
 // block so a large memory cannot crowd out the conversation budget.
 func memoryPrompt(memories []memoryEntry) string {

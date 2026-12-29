@@ -332,7 +332,7 @@ func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64,
 	default:
 		return err
 	}
-	service := s.chatService(t, owner, conv, &snap, nil, nil, false)
+	service := s.chatService(t, owner, conv, &snap, prompt, nil, nil, false)
 	service.Store = scheduledConversation{
 		convStore: convStore{s.store, owner, conv}, store: st, task: task, next: next, terminal: terminal,
 	}

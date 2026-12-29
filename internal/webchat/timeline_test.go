@@ -230,6 +230,8 @@ func checkTimelineLive(t *testing.T, db *store) {
 	if len(page.Items) != 1 || len(page.Items[0].Turn.Suggestions) < 2 {
 		t.Fatalf("expected live suggestion choices: %+v", page)
 	}
+	t.Logf("Live suggestion count %d; used fallback: %v", len(page.Items[0].Turn.Suggestions),
+		page.Items[0].Turn.Suggestions[0].Title == "列出可执行的下一步")
 	selected := `{"message":"先做第一个","timeline":true,"choice":{"revision":1,"options":[1]}}`
 	if response := request(h, "POST", "/v1/chat", selected, token); response.Code != 200 {
 		t.Fatalf("%d %s", response.Code, response.Body)

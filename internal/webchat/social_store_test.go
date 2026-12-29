@@ -91,7 +91,7 @@ func checkSocialIdentityIsolation(t *testing.T, parallel, db *store, admin *pgx.
 		}
 	}
 	conversation := randomID()
-	if err := db.appendTurn(ctx, google, conversation, turn{1, "question", "answer"}); err != nil {
+	if err := db.appendTurn(ctx, google, conversation, turn{Revision: 1, Question: "question", Answer: "answer"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, otherOwner := range []int64{other, apple, 1} {

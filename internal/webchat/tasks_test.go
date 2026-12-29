@@ -38,7 +38,7 @@ func TestWebTaskPolicyAndExecution(t *testing.T) {
 		}
 	}
 	tr := &trace{Start: time.Now()}
-	v := []turn{{1, "secret", "- first\n2. second\n正文\n- [x] done\n~~~yaml\n- code\n~~~\n- [ ] third"}}
+	v := []turn{{Revision: 1, Question: "secret", Answer: "- first\n2. second\n正文\n- [x] done\n~~~yaml\n- code\n~~~\n- [ ] third"}}
 	if out, ok := executeTask(t.Context(), tr, 1, task{Tool: checklistTool, Attempts: 1}, v); !ok || out != "- [ ] first\n- [ ] second\n- [ ] third\n" {
 		t.Fatal(out)
 	}
@@ -46,7 +46,7 @@ func TestWebTaskPolicyAndExecution(t *testing.T) {
 		t.Fatal("missing execution metadata")
 	}
 	tr = &trace{Start: time.Now()}
-	if out, ok := executeTask(t.Context(), tr, 1, task{Tool: exportTool, Attempts: 2}, []turn{{1, "secret", strings.Repeat("x", 256<<10)}}); ok || out != "" {
+	if out, ok := executeTask(t.Context(), tr, 1, task{Tool: exportTool, Attempts: 2}, []turn{{Revision: 1, Question: "secret", Answer: strings.Repeat("x", 256<<10)}}); ok || out != "" {
 		t.Fatal("oversized result published")
 	}
 	raw, _ := json.Marshal(tr)
@@ -81,7 +81,7 @@ func testTaskIsolation(t *testing.T, db *store, admin *pgx.Conn) {
 	h := s.routes()
 	a, b := signIn(s, 3001), signIn(s, 3002)
 	id := randomID()
-	if err := db.appendTurn(ctx, 3001, id, turn{1, "sensitive-question", "private-answer"}); err != nil {
+	if err := db.appendTurn(ctx, 3001, id, turn{Revision: 1, Question: "sensitive-question", Answer: "private-answer"}); err != nil {
 		t.Fatal(err)
 	}
 	const base = "/v1/tasks"
@@ -207,7 +207,7 @@ func testTaskIsolation(t *testing.T, db *store, admin *pgx.Conn) {
 	}
 	call(a, "POST", base+"/"+x.ID, approve, 409)
 	x = create(newBody)
-	if err := db.appendTurn(ctx, 3001, id, turn{2, "changed", "changed"}); err != nil {
+	if err := db.appendTurn(ctx, 3001, id, turn{Revision: 2, Question: "changed", Answer: "changed"}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(call(a, "POST", base+"/"+x.ID, approve, 200), `"status":"stale"`) {

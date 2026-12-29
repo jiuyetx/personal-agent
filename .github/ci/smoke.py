@@ -25,7 +25,7 @@ def main():
     checks.extend(("/" + file.relative_to(dist).as_posix(), 200, file.read_bytes())
                   for file in sorted(dist.rglob("*")) if file.is_file() and file != dist / "index.html")
     checks.extend((path, 401, None) for path in (
-        "/v1/session", "/v1/conversations", "/v1/traces",
+        "/v1/session", "/v1/conversations", "/v1/timeline", "/v1/traces",
         "/v1/workflows", "/v1/knowledge", "/v1/workflow-metrics",
     ))
     for delay in (0, 3, 6, 12, 24, 45):

@@ -97,6 +97,9 @@ func TestIsolatedPostgres(t *testing.T) {
 	t.Run("DelegatedChat", func(t *testing.T) { checkDelegatedChat(t, db) })
 	t.Run("Personalization", func(t *testing.T) { checkPersonalization(t, db) })
 	t.Run("AgentFeed", func(t *testing.T) { checkAgentFeed(t, db) })
+	t.Run("Timeline", func(t *testing.T) { checkTimeline(t, db, adminDB) })
+	t.Run("TimelineChoices", func(t *testing.T) { checkTimelineChoices(t, db) })
+	t.Run("TimelineLive", func(t *testing.T) { checkTimelineLive(t, db) })
 	t.Run("ScheduleAPI", func(t *testing.T) { checkScheduleAPI(t, db) })
 	t.Run("ConnectorIsolation", func(t *testing.T) { checkConnectorIsolation(t, db) })
 	t.Run("WebTaskIsolation", func(t *testing.T) {
@@ -110,7 +113,7 @@ func TestIsolatedPostgres(t *testing.T) {
 	})
 	id := randomID()
 	for _, owner := range []int64{1001, 1002} {
-		if err := db.appendTurn(ctx, owner, id, turn{1, fmt.Sprint(owner), "private-answer"}); err != nil {
+		if err := db.appendTurn(ctx, owner, id, turn{Revision: 1, Question: fmt.Sprint(owner), Answer: "private-answer"}); err != nil {
 			t.Fatal(err)
 		}
 		if err := db.scoped(ctx, owner, func(tx pgx.Tx) error {
@@ -141,10 +144,10 @@ func TestIsolatedPostgres(t *testing.T) {
 	if err := db.db.QueryRow(ctx, "SELECT count(*) FROM webchat.conversations").Scan(&visible); err != nil || visible != 0 {
 		t.Fatalf("scope leaked from pool: %d %v", visible, err)
 	}
-	if err := db.appendTurn(ctx, 1001, id, turn{2, "new", "reply"}); err != nil {
+	if err := db.appendTurn(ctx, 1001, id, turn{Revision: 2, Question: "new", Answer: "reply"}); err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(db.appendTurn(ctx, 1001, id, turn{2, "stale", "answer"}), errConflict) {
+	if !errors.Is(db.appendTurn(ctx, 1001, id, turn{Revision: 2, Question: "stale", Answer: "answer"}), errConflict) {
 		t.Fatal("stale write")
 	}
 	for _, owner := range []int64{1001, 1002} {

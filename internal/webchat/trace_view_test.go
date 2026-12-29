@@ -13,7 +13,7 @@ func TestTraceViewerShowsTaskFailureAfterCompensation(t *testing.T) {
 	if tr.decide(t.Context(), 42, checklistTool, policy.Ask, true) != policy.Allow {
 		t.Fatal("expected approved operation")
 	}
-	if _, ok := executeTask(t.Context(), &tr, 42, task{Tool: checklistTool, Attempts: 2}, []turn{{1, "private-text", "no list"}}); ok {
+	if _, ok := executeTask(t.Context(), &tr, 42, task{Tool: checklistTool, Attempts: 2}, []turn{{Revision: 1, Question: "private-text", Answer: "no list"}}); ok {
 		t.Fatal("expected empty checklist to fail validation")
 	}
 	tr.Duration = time.Since(tr.Start).Microseconds()

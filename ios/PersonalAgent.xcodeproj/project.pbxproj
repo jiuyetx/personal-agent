@@ -29,7 +29,7 @@
 		9778F05F6DA531DECAD7956C /* Keychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB7EA288BD426971EB5347D3 /* Keychain.swift */; };
 		9BD1705EED9047E467F052B1 /* DeviceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1E11C0A86F2F1C676222EC5 /* DeviceModel.swift */; };
 		A1B2C3D4E5F60718293A4B01 /* TasksView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B02 /* TasksView.swift */; };
-		A1B2C3D4E5F60718293A4B03 /* TodayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B04 /* TodayView.swift */; };
+		A1B2C3D4E5F60718293A4B03 /* WorkflowDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B04 /* WorkflowDetailView.swift */; };
 		A1B2C3D4E5F60718293A4B05 /* ActionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B06 /* ActionsView.swift */; };
 		A1B2C3D4E5F60718293A4B07 /* GoalsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B08 /* GoalsView.swift */; };
 		A1B2C3D4E5F60718293A4B09 /* MailRulesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B10 /* MailRulesView.swift */; };
@@ -112,7 +112,7 @@
 		948F5773ACE71871EE949021 /* ChatStream.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ChatStream.swift; sourceTree = "<group>"; };
 		9704A65595E389FA44B6AA5D /* CloudView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = CloudView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B02 /* TasksView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TasksView.swift; sourceTree = "<group>"; };
-		A1B2C3D4E5F60718293A4B04 /* TodayView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TodayView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B04 /* WorkflowDetailView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkflowDetailView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B06 /* ActionsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ActionsView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B08 /* GoalsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GoalsView.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B10 /* MailRulesView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MailRulesView.swift; sourceTree = "<group>"; };
@@ -277,7 +277,7 @@
 				9036C93EF49F72CC1E701271 /* MarkdownView.swift */,
 				9704A65595E389FA44B6AA5D /* CloudView.swift */,
 				A1B2C3D4E5F60718293A4B02 /* TasksView.swift */,
-				A1B2C3D4E5F60718293A4B04 /* TodayView.swift */,
+				A1B2C3D4E5F60718293A4B04 /* WorkflowDetailView.swift */,
 				A1B2C3D4E5F60718293A4B06 /* ActionsView.swift */,
 				A1B2C3D4E5F60718293A4B08 /* GoalsView.swift */,
 				A1B2C3D4E5F60718293A4B10 /* MailRulesView.swift */,
@@ -503,7 +503,7 @@
 				696E899C61638D0788BBEA88 /* MarkdownView.swift in Sources */,
 				B72816AD8ECA6448D838AFDE /* CloudView.swift in Sources */,
 				A1B2C3D4E5F60718293A4B01 /* TasksView.swift in Sources */,
-				A1B2C3D4E5F60718293A4B03 /* TodayView.swift in Sources */,
+				A1B2C3D4E5F60718293A4B03 /* WorkflowDetailView.swift in Sources */,
 				A1B2C3D4E5F60718293A4B05 /* ActionsView.swift in Sources */,
 				A1B2C3D4E5F60718293A4B07 /* GoalsView.swift in Sources */,
 				A1B2C3D4E5F60718293A4B09 /* MailRulesView.swift in Sources */,

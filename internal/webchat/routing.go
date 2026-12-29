@@ -127,7 +127,8 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 	// calls, which is the wrong trade for the cheap fast tier. If the
 	// endpoint rejects the tool protocol (old relay, unsupported model), fall
 	// back to the one-shot path.
-	if s.tools && s.store != nil {
+	w, inTimeline := ctx.Value(timelineWriteKey{}).(*timelineWrite)
+	if s.tools && s.store != nil && (!inTimeline || w.choice == nil) {
 		answer, e := s.inferTools(ctx, t, owner, h, memories, q, conv, reason, events, device)
 		if e == nil {
 			if emit != nil {

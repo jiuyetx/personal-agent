@@ -27,9 +27,13 @@ type conversation struct {
 }
 
 type turn struct {
-	Revision int64  `json:"revision"`
-	Question string `json:"question"`
-	Answer   string `json:"answer"`
+	Revision             int64             `json:"revision"`
+	Question             string            `json:"question"`
+	Answer               string            `json:"answer"`
+	Automatic            bool              `json:"automatic,omitempty"`
+	Suggestions          []chatSuggestion  `json:"suggestions,omitempty"`
+	SuggestionsDismissed bool              `json:"suggestions_dismissed,omitempty"`
+	Choice               *suggestionChoice `json:"choice,omitempty"`
 }
 
 type storage interface {

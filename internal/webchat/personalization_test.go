@@ -20,7 +20,7 @@ func checkPersonalization(t *testing.T, db *store) {
 	h := s.routes()
 	token, other := signIn(s, owner), signIn(s, owner+1)
 	conv := randomID()
-	if err := db.appendTurn(t.Context(), owner, conv, turn{1, "上次进展", "等审批"}); err != nil {
+	if err := db.appendTurn(t.Context(), owner, conv, turn{Revision: 1, Question: "上次进展", Answer: "等审批"}); err != nil {
 		t.Fatal(err)
 	}
 	add := request(h, "POST", "/v1/memories", fmt.Sprintf(`{"kind":"episode","content":"等审批","conversation_id":%q}`, conv), token)

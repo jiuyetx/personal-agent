@@ -5,19 +5,30 @@ struct ChatView: View {
     @Environment(\.colorScheme) private var scheme
     let model: ChatViewModel
     let signIn: () -> Void
-    let history: () -> Void
-    let actions: [PendingAction]
+    let search: () -> Void
+    let library: () -> Void
+    let activity: [FeedItem]
+    let openTasks: () -> Void
     let review: (String) -> Void
+    let workflow: (String) -> Void
     let connect: (ChatStream.ConnectionRequest) -> Void
     let saveArtifact: ((LibraryDraft) -> Void)?
     @State private var atBottom = true
+    @State private var unreadID: String?
+    @State private var settled = false
+    @State private var selected: Set<Int> = []
+    @State private var multiSelect = false
+    @State private var dismissalPending = false
     @FocusState private var focused: Bool
     @Environment(\.scenePhase) private var phase
     @State private var voice = VoiceDraft()
     @State private var voicePrefix = ""
     @State private var showVoiceError = false
 
-    private var empty: Bool { model.turns.isEmpty && !model.busy }
+    private var empty: Bool {
+        model.items.isEmpty && activity.isEmpty && !model.busy &&
+            (model.session == nil || model.hasLoaded)
+    }
 
     var body: some View {
         Group {
@@ -117,67 +128,273 @@ struct ChatView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 22) {
-                    if model.loading { ProgressView() }
-                    if let id = model.conversationID, let first = model.turns.first, first.revision > 1 {
-                        Button("加载更早的对话") {
-                            Task {
-                                await model.open(id, earlier: true)
-                                proxy.scrollTo(first.id, anchor: .top)
-                            }
-                        }.disabled(model.busy)
-                    }
-                    ForEach(model.turns) { turn in
-                        exchange(turn.question, turn.answer).id(turn.id)
-                            .contextMenu {
-                                if let saveArtifact, !turn.answer.isEmpty {
-                                    Button("保存回复到资料库", systemImage: "tray.and.arrow.down") {
-                                        let title = turn.question.split(whereSeparator: \.isNewline).first.map(String.init) ?? "对话回复"
-                                        saveArtifact(LibraryDraft(title: String(title.prefix(100)), text: turn.answer))
-                                    }
-                                }
+                LazyVStack(spacing: 18) {
+                    if model.hasEarlier {
+                        Button("加载更早的消息") { Task { await model.earlier() } }
+                            .font(.footnote)
+                            .disabled(model.paging)
+                            .onAppear {
+                                if settled && !model.awayFromLatest { Task { await model.earlier() } }
                             }
                     }
-                    if model.generating { exchange(model.question, model.partial) }
-                    ForEach(actions) { action in
-                        Button { review(action.id) } label: {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Label("查看待确认操作", systemImage: "checkmark.shield").font(.headline)
-                                Text(action.summary).font(.subheadline).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                        }.buttonStyle(.bordered)
+                    if model.loading || model.paging || !model.hasLoaded && model.items.isEmpty {
+                        ProgressView()
                     }
-                    if let request = model.connectionRequest, !model.generating {
-                        Button(request.kind == "gmail" ? "连接 Gmail 并继续" : "连接 Google 日历并继续",
-                               systemImage: "link") { connect(request) }
-                            .buttonStyle(.bordered)
-                            .accessibilityIdentifier("connectForTask")
+                    ForEach(model.items) { item in
+                        VStack(spacing: 12) {
+                            if model.dayHeaders.contains(item.id) { dateHeading(item) }
+                            if unreadID == item.id {
+                                Text("新消息").font(.caption).foregroundStyle(Color.agentGreen)
+                                    .accessibilityAddTraits(.isHeader)
+                            }
+                            row(item)
+                        }
+                        .id(item.id)
+                    }
+                    if model.generating && !model.awayFromLatest { exchange(model.question, model.partial) }
+                    if model.awayFromLatest {
+                        Button("加载更新的消息") { Task { await model.newer() } }
+                            .font(.footnote)
+                            .disabled(model.paging)
+                    } else {
+                        ForEach(Array(activity.prefix(4))) { item in
+                            activityCard(item)
+                        }
+                        if let request = model.connectionRequest, !model.generating {
+                            Button(request.kind == "gmail" ? "连接 Gmail 并继续" : "连接 Google 日历并继续",
+                                   systemImage: "link") { connect(request) }
+                                .buttonStyle(.bordered)
+                                .accessibilityIdentifier("connectForTask")
+                        }
                     }
                     Color.clear.frame(height: 1).id("end")
-                        .onAppear { atBottom = true }
+                        .onAppear { atBottom = true; unreadID = nil }
                         .onDisappear { atBottom = false }
                 }
-                .padding(.horizontal, 18).padding(.top, 16)
+                .padding(.horizontal, 18).padding(.vertical, 16)
                 .frame(maxWidth: 760).frame(maxWidth: .infinity)
             }
+            .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: model.generating) { proxy.scrollTo("end", anchor: .bottom) }
-            .onChange(of: model.partial) { if atBottom { proxy.scrollTo("end", anchor: .bottom) } }
-            .onChange(of: model.conversationID) { proxy.scrollTo("end", anchor: .bottom) }
+            .refreshable { await model.sync() }
+            .onAppear {
+                if !model.awayFromLatest { proxy.scrollTo("end", anchor: .bottom) }
+                settled = true
+            }
+            .onChange(of: model.generating) { _, generating in
+                if generating && !model.awayFromLatest { proxy.scrollTo("end", anchor: .bottom) }
+            }
+            .onChange(of: model.partial) {
+                if atBottom && !model.awayFromLatest { proxy.scrollTo("end", anchor: .bottom) }
+            }
+            .onChange(of: model.items.last?.id) { old, new in
+                guard !model.awayFromLatest, let new else { return }
+                if atBottom || old == nil { proxy.scrollTo("end", anchor: .bottom) }
+                else if unreadID == nil { unreadID = new }
+            }
+            .onChange(of: model.focusVersion) {
+                guard let id = model.focusID else { return }
+                proxy.scrollTo(id, anchor: id == "end" || model.awayFromLatest ? .bottom : .top)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if model.awayFromLatest || !atBottom {
+                    Button(unreadID != nil ? "新消息" : "回到最新", systemImage: "arrow.down") {
+                        if model.awayFromLatest { Task { await model.sync(reset: true) } }
+                        else { proxy.scrollTo("end", anchor: .bottom) }
+                    }
+                    .buttonStyle(.bordered)
+                    .background(.regularMaterial, in: .capsule)
+                    .padding(12)
+                }
+            }
         }
     }
 
-    private func exchange(_ question: String, _ answer: String) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text(question)
-                .textSelection(.enabled)
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .background(Color.agentGreen.opacity(0.12), in: .rect(cornerRadius: 18))
-                .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 34)
+    private func dateHeading(_ item: TimelineItem) -> some View {
+        HStack(spacing: 6) {
+            Text(item.date, format: .dateTime.year().month().day())
+            if item.legacyTime == true { Text("历史对话") }
+        }
+        .font(.caption).foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder private func row(_ item: TimelineItem) -> some View {
+        if let turn = item.turn {
+            VStack(alignment: .leading, spacing: 10) {
+                exchange(turn.question, turn.answer, automatic: turn.automatic == true)
+                if let options = turn.suggestions, !options.isEmpty {
+                    choices(turn, options: options, target: item.target, date: item.date)
+                }
+                if item.legacyTime != true {
+                    Text(item.date, format: .dateTime.hour().minute())
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contextMenu {
+                if let saveArtifact, !turn.answer.isEmpty {
+                    Button("保存回复到资料库", systemImage: "tray.and.arrow.down") {
+                        let title = turn.question.split(whereSeparator: \.isNewline).first.map(String.init) ?? "对话回复"
+                        saveArtifact(LibraryDraft(title: String(title.prefix(100)), text: turn.answer))
+                    }
+                }
+            }
+        } else if item.kind == "workflow" {
+            card(item.title ?? "后台报告", status: statusText(item.state), icon: "doc.text") { workflow(item.target) }
+        } else if item.kind == "action" {
+            card(item.title ?? "查看操作", status: statusText(item.state), icon: "checkmark.shield") { review(item.target) }
+        }
+    }
+
+    private func statusText(_ state: String?) -> String {
+        switch state {
+        case "pending": "需要你确认"
+        case "executing", "active": "进行中"
+        case "executed", "completed": "已完成"
+        case "uncertain": "请核对执行结果"
+        case "failed": "执行失败"
+        case "paused": "已暂停"
+        case "cancelled": "已取消"
+        case "expired": "已过期"
+        default: "查看详情"
+        }
+    }
+
+    private func activityCard(_ item: FeedItem) -> some View {
+        card(item.detail ?? item.title, status: item.reason ?? item.title,
+             icon: item.kind == "suggestion" ? "lightbulb" : "clock.badge.exclamationmark") {
+            if item.kind == "suggestion" {
+                if model.draft.isEmpty {
+                    model.draft = "帮我检查目标「" + (item.detail ?? "") + "」的进展，给我下一步建议。"
+                }
+                focused = true
+            } else { openTasks() }
+        }
+    }
+
+    private func card(_ title: String, status: String, icon: String, open: @escaping () -> Void) -> some View {
+        Button(action: open) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: icon).foregroundStyle(Color.agentGreen).padding(.top, 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary).padding(.top, 3)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.background, in: .rect(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func choices(_ turn: TimelineItem.Message, options: [ChatSuggestion], target: String, date: Date) -> some View {
+        let active = target == model.conversationID && turn.revision == model.revision &&
+            turn.suggestionsDismissed != true && !model.awayFromLatest && Date.now.timeIntervalSince(date) < 7 * 86400
+        return VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                if active {
+                    Button {
+                        if multiSelect {
+                            if !selected.insert(index + 1).inserted { selected.remove(index + 1) }
+                        } else {
+                            submit(options, selected: [index + 1], revision: turn.revision)
+                        }
+                    } label: {
+                        HStack(spacing: 9) {
+                            if multiSelect {
+                                Image(systemName: selected.contains(index + 1) ? "checkmark.circle.fill" : "circle")
+                            }
+                            optionLabel(option, index: index)
+                        }
+                    }
+                    .disabled(model.busy || model.needsRefresh || dismissalPending)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("suggestion-\(index + 1)")
+                } else {
+                    optionLabel(option, index: index)
+                }
+            }
+            if active {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 16) { choiceControls(turn, options: options) }
+                    VStack(alignment: .leading) { choiceControls(turn, options: options) }
+                }
+                .font(.subheadline)
+                .disabled(model.busy || model.needsRefresh || dismissalPending)
+            } else {
+                Text(turn.suggestionsDismissed == true ? "已跳过" : "历史建议")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.leading, 34)
+        .onChange(of: model.revision) { clearSelection() }
+    }
+
+    @ViewBuilder private func choiceControls(_ turn: TimelineItem.Message, options: [ChatSuggestion]) -> some View {
+        if multiSelect {
+            Button("执行所选") { submit(options, selected: selected.sorted(), revision: turn.revision) }
+                .disabled(selected.isEmpty)
+            Button("取消多选", action: clearSelection)
+        } else {
+            Button("多选") { multiSelect = true }
+            Button("换一批") {
+                model.send(choice: .init(revision: turn.revision, refresh: true), selection: "换一批建议")
+            }
+            Button("暂时不用") {
+                dismissalPending = true
+                Task {
+                    await model.dismiss(turn.revision)
+                    dismissalPending = false
+                }
+            }
+        }
+    }
+
+    private func clearSelection() {
+        multiSelect = false
+        selected = []
+    }
+
+    private func submit(_ options: [ChatSuggestion], selected: [Int], revision: Int) {
+        let titles = selected.map { options[$0 - 1].title }.joined(separator: "、")
+        focused = false
+        model.send(choice: .init(revision: revision, options: selected), selection: titles)
+        clearSelection()
+    }
+
+    private func optionLabel(_ option: ChatSuggestion, index: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(index + 1). \(option.title)").font(.subheadline.weight(.medium))
+            if index == 0, let reason = option.reason, !reason.isEmpty {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(11)
+        .background(.background, in: .rect(cornerRadius: 12))
+    }
+
+    private func exchange(_ question: String, _ answer: String, automatic: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 13) {
+            if !automatic {
+                Text(question)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .background(Color.agentGreen.opacity(0.12), in: .rect(cornerRadius: 18))
+                    .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 34)
+            }
             HStack(alignment: .top, spacing: 10) {
                 Image("Brand").resizable().frame(width: 26, height: 26)
-                if answer.isEmpty { ProgressView().padding(.top, 3) }
-                else { Text(MarkdownRenderer.render(answer)).lineSpacing(5).textSelection(.enabled) }
+                VStack(alignment: .leading, spacing: 6) {
+                    if automatic { Text(question).font(.headline) }
+                    if answer.isEmpty { ProgressView().padding(.top, 3) }
+                    else { Text(MarkdownRenderer.render(answer)).lineSpacing(5).textSelection(.enabled) }
+                }
             }
         }
     }
@@ -185,20 +402,26 @@ struct ChatView: View {
     private var composer: some View {
         @Bindable var model = model
         return VStack(spacing: 10) {
-            if let problem = model.problem {
+            if let problem = model.problem ?? model.timelineProblem {
                 HStack {
                     Text(problem).font(.footnote)
                     Spacer()
-                    if model.needsRefresh, let id = model.conversationID {
-                        Button("刷新") { Task { await model.open(id) } }.fixedSize()
-                    } else if model.needsRefresh {
-                        Button("查看历史", action: history).fixedSize()
+                    if model.needsRefresh || model.timelineProblem != nil {
+                        Button("刷新") { Task { await model.sync() } }.fixedSize()
                     } else {
                         Button("关闭", systemImage: "xmark.circle") { model.problem = nil }.labelStyle(.iconOnly)
                     }
                 }
             }
             HStack(alignment: .bottom, spacing: 5) {
+                Menu {
+                    Button("资料与附件", systemImage: "paperclip", action: library)
+                    Button("搜索对话", systemImage: "magnifyingglass", action: search)
+                } label: {
+                    Label("更多对话操作", systemImage: "plus")
+                        .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                }
+                .accessibilityIdentifier("chatExtras")
                 TextField("交给 Agent…", text: $model.draft, axis: .vertical)
                     .lineLimit(1...6).padding(.vertical, 12)
                     .focused($focused).disabled(model.busy || voice.recording || voice.starting)
@@ -223,7 +446,14 @@ struct ChatView: View {
                     Button("发送", systemImage: "arrow.up.circle.fill") {
                         focused = false
                         if model.session == nil { signIn() }
-                        else if model.session?.tag == account.session?.tag { model.send() }
+                        else if model.session?.tag == account.session?.tag {
+                            if model.awayFromLatest {
+                                Task {
+                                    await model.sync(reset: true)
+                                    if !model.awayFromLatest { model.send() }
+                                }
+                            } else { model.send() }
+                        }
                     }
                     .font(.system(size: 35)).labelStyle(.iconOnly).frame(width: 46, height: 46)
                     .disabled(!model.canSend || account.busy || voice.recording || voice.starting).accessibilityIdentifier("sendMessage")

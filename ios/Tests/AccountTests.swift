@@ -16,7 +16,7 @@ import Testing
     #expect(!vm.canSend)
     for _ in 0..<100 where vm.busy { try await Task.sleep(for: .milliseconds(10)) }
     #expect(vm.draft == longText)
-    #expect(vm.turns.isEmpty)
+    #expect(vm.items.isEmpty)
     #expect(!vm.busy)
     #expect(vm.problem == AgentError.oversized.localizedDescription)
 }
@@ -60,7 +60,7 @@ import Testing
     model.draft = "请先保留这句话"
     model.send()
     #expect(model.draft == "请先保留这句话")
-    #expect(model.turns.isEmpty && !model.busy)
+    #expect(model.items.isEmpty && !model.busy)
 }
 
 @MainActor private func simulatedLogin(_ url: URL) throws -> URL {

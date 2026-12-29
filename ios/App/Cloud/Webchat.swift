@@ -42,6 +42,61 @@ struct Turn: Codable, Identifiable, Sendable, Equatable {
     var id: Int { revision }
 }
 
+struct ChatSuggestion: Codable, Equatable, Sendable, Identifiable {
+    let kind: String
+    let title: String
+    let reason: String?
+    var id: String { kind }
+}
+
+struct SuggestionChoice: Codable, Equatable, Sendable {
+    let revision: Int
+    var options: [Int]? = nil
+    var refresh: Bool? = nil
+}
+
+struct TimelineItem: Codable, Equatable, Sendable, Identifiable {
+    struct Message: Codable, Equatable, Sendable {
+        let revision: Int
+        let question, answer: String
+        var automatic: Bool? = nil
+        var suggestions: [ChatSuggestion]? = nil
+        var suggestionsDismissed: Bool? = nil
+        var choice: SuggestionChoice? = nil
+    }
+
+    let kind, target: String
+    let at: Int64
+    var legacyTime: Bool? = nil
+    var turn: Message? = nil
+    var title: String? = nil
+    var state: String? = nil
+    var id: String { Self.key(kind, target, turn?.revision ?? 0) }
+    var date: Date { Date(timeIntervalSince1970: Double(at) / 1_000_000) }
+
+    static func key(_ kind: String, _ target: String, _ revision: Int = 0) -> String {
+        "\(kind)-\(target)-\(revision)"
+    }
+
+    static func chronological(_ a: Self, _ b: Self) -> Bool {
+        (a.at, a.target, a.turn?.revision ?? 0, a.kind) < (b.at, b.target, b.turn?.revision ?? 0, b.kind)
+    }
+}
+
+struct TimelineSearchPage: Decodable, Sendable {
+    let hits: [ConversationMatch]
+    let before: String?
+}
+
+struct TimelinePage: Codable, Equatable, Sendable {
+    let conversationId: String
+    let items: [TimelineItem]
+    let before, after: String?
+    let more: Bool
+    let revision: Int
+    let focusRevision: Int?
+}
+
 struct CloudSession: Sendable {
     let cookie: String
     let tag: String
@@ -529,6 +584,36 @@ struct Webchat: Sendable {
         return try await post("v1/scheduled/" + id, session, ["action": action])
     }
 
+    func timeline(_ session: CloudSession, before: String? = nil, after: String? = nil,
+                  anchor: String? = nil, revision: Int? = nil) async throws -> TimelinePage {
+        var req = try request("v1/timeline", cookie: session.cookie, tag: session.tag)
+        let params = ["before": before, "after": after, "anchor": anchor, "revision": revision.map(String.init)]
+        req.url?.append(queryItems: params.compactMap { entry in
+            entry.value.map { URLQueryItem(name: entry.key, value: $0) }
+        })
+        let page: TimelinePage = try await read(req)
+        guard Self.isID(page.conversationId), page.revision >= 0, page.items.count <= 30,
+              page.items.allSatisfy({ item in
+                  Self.isID(item.target) && item.at > 0 &&
+                  (item.kind == "turn" ? (item.turn?.revision ?? 0) > 0 :
+                      ["workflow", "action"].contains(item.kind) && item.turn == nil)
+              }), zip(page.items, page.items.dropFirst()).allSatisfy(TimelineItem.chronological) else {
+            throw AgentError.invalidResponse
+        }
+        return page
+    }
+
+    func searchTimeline(_ session: CloudSession, query: String, before: String? = nil) async throws -> TimelineSearchPage {
+        var req = try queryRequest("v1/timeline", session: session, name: "q", value: query, limit: 512)
+        if let before { req.url?.append(queryItems: [URLQueryItem(name: "before", value: before)]) }
+        return try await read(req)
+    }
+
+    func dismissSuggestions(_ session: CloudSession, revision: Int) async throws {
+        struct Acknowledgement: Decodable {}
+        let _: Acknowledgement = try await postJSON("v1/timeline", session, ["revision": revision])
+    }
+
     func today(_ session: CloudSession) async throws -> TodayInfo {
         try await read(request("v1/today", cookie: session.cookie, tag: session.tag))
     }
@@ -704,7 +789,8 @@ struct Webchat: Sendable {
         try check(response, type: nil)
     }
 
-    func chatRequest(_ session: CloudSession, id: String?, message: String) throws -> URLRequest {
+    func chatRequest(_ session: CloudSession, id: String?, message: String, timeline: Bool = false,
+                     choice: SuggestionChoice? = nil) throws -> URLRequest {
         if let id, !Self.isID(id) { throw AgentError.invalidResponse }
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw AgentError.http(400) }
         guard message.utf8.count <= 8192 else { throw AgentError.oversized }
@@ -713,9 +799,15 @@ struct Webchat: Sendable {
         // Opt in to client-executed device tools (HealthKit/EventKit).
         req.setValue("ios", forHTTPHeaderField: "X-Webchat-Device")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var payload = ["message": message]
-        payload["conversation_id"] = id
-        let data = try JSONEncoder().encode(payload)
+        struct Payload: Encodable {
+            let conversationId: String?
+            let message: String
+            let timeline: Bool?
+            let choice: SuggestionChoice?
+        }
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let data = try encoder.encode(Payload(conversationId: id, message: message, timeline: timeline ? true : nil, choice: choice))
         guard data.count <= 32 * 1024 else { throw AgentError.oversized }
         req.httpBody = data
         return req
@@ -732,11 +824,12 @@ struct Webchat: Sendable {
         try check(response)
     }
 
-    func chat(_ session: CloudSession, id: String?, message: String,
+    func chat(_ session: CloudSession, id: String?, message: String, timeline: Bool = false,
+              choice: SuggestionChoice? = nil,
               device: (@MainActor @Sendable (ChatStream.DeviceCall) async -> String)? = nil,
               connection: (@MainActor @Sendable (ChatStream.ConnectionRequest) -> Void)? = nil,
               delta: @MainActor @Sendable (String) -> Void) async throws -> Receipt {
-        let req = try chatRequest(session, id: id, message: message)
+        let req = try chatRequest(session, id: id, message: message, timeline: timeline, choice: choice)
         let (bytes, response) = try await network.bytes(for: req)
         defer { bytes.task.cancel() }
         try check(response, type: "text/event-stream")
@@ -756,5 +849,51 @@ struct Webchat: Sendable {
             }
         }
         throw AgentError.interrupted
+    }
+}
+
+struct TimelineCache {
+    private struct Snapshot: Codable {
+        let fingerprint, tag: String
+        let page: TimelinePage
+        let saved: Date
+    }
+
+    let endpoint: Endpoint
+
+    private var url: URL {
+        URL.cachesDirectory.appending(path: "personal-agent-timeline-" + Self.fingerprint(endpoint.origin.absoluteString))
+    }
+
+    private static func fingerprint(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func load(_ cookie: String) -> Snapshot? {
+        guard let bytes = try? Data(contentsOf: url),
+              let cache = try? JSONDecoder().decode(Snapshot.self, from: bytes),
+              cache.fingerprint == Self.fingerprint(cookie),
+              Date.now.timeIntervalSince(cache.saved) < 12 * 3600 else { return nil }
+        return cache
+    }
+
+    func session(for cookie: String) -> CloudSession? {
+        load(cookie).map { CloudSession(cookie: cookie, tag: $0.tag) }
+    }
+
+    func page(for session: CloudSession) -> TimelinePage? {
+        guard let cache = load(session.cookie), cache.tag == session.tag else { return nil }
+        return cache.page
+    }
+
+    func save(_ page: TimelinePage, session: CloudSession) {
+        let cache = Snapshot(fingerprint: Self.fingerprint(session.cookie), tag: session.tag, page: page, saved: .now)
+        if let data = try? JSONEncoder().encode(cache) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        }
+    }
+
+    func clear() {
+        try? FileManager.default.removeItem(at: url)
     }
 }

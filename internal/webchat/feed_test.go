@@ -40,7 +40,7 @@ func checkAgentFeed(t *testing.T, db *store) {
 	// Commit and advance as one transaction; a recovered duplicate is stale.
 	at := row.NextRunAt
 	deliver := func(revision int64) error {
-		return db.scheduledDeliver(ctx, owner, task.ID, conv, turn{revision, "更新报告", "已完成"}, at, at, "done")
+		return db.scheduledDeliver(ctx, owner, task.ID, conv, turn{Revision: revision, Question: "更新报告", Answer: "已完成"}, at, at, "done")
 	}
 	if err := deliver(1); err != nil {
 		t.Fatal(err)

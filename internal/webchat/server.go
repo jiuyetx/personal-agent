@@ -159,6 +159,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /auth/github", s.auth.login)
 	mux.HandleFunc("GET "+callback, s.auth.finish)
 	mux.HandleFunc("POST /v1/chat", s.chat)
+	mux.HandleFunc("GET /v1/timeline", s.timelineAPI)
+	mux.HandleFunc("POST /v1/timeline", s.timelineAPI)
 	mux.HandleFunc("POST /v1/device/tool-result", s.deviceResult)
 	mux.HandleFunc("POST /auth/logout", s.manage)
 	mux.HandleFunc("GET /v1/conversations", s.manage)
@@ -300,8 +302,10 @@ func (s *server) manage(w http.ResponseWriter, r *http.Request) {
 }
 
 type question struct {
-	ID      string `json:"conversation_id"`
-	Message string `json:"message"`
+	ID       string            `json:"conversation_id"`
+	Message  string            `json:"message"`
+	Timeline bool              `json:"timeline,omitempty"`
+	Choice   *suggestionChoice `json:"choice,omitempty"`
 }
 
 func (s *server) admit(owner int64) error {
@@ -355,6 +359,9 @@ func readQuestion(w http.ResponseWriter, r *http.Request, q *question) error {
 	if dec.Decode(q) != nil || dec.Decode(new(any)) != io.EOF {
 		return errInvalid
 	}
+	if q.Timeline && q.ID != "" || q.Choice != nil && (!q.Timeline || q.Choice.Revision <= 0) {
+		return errInvalid
+	}
 	if strings.TrimSpace(q.Message) == "" || len(q.Message) > 8192 || q.ID != "" && !validID.MatchString(q.ID) {
 		return errInvalid
 	}
@@ -398,12 +405,24 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	// Load history before any stream starts so a missing conversation still
 	// answers with the plain HTTP error contract.
 	var snap chat.Snapshot
+	var timeline *timelineWrite
+	if q.Timeline {
+		if _, ok := s.store.(*store); !ok {
+			return nil, errModel
+		}
+		q.ID = timelineConversation(owner)
+		timeline = &timelineWrite{server: s, trace: t, owner: owner}
+		ctx = context.WithValue(ctx, timelineWriteKey{}, timeline)
+	}
 	if err := t.step("history", func() error {
 		if q.ID == "" {
 			q.ID = randomID()
 			return nil
 		}
 		history, err := s.store.history(ctx, owner, q.ID, 0)
+		if timeline != nil && errors.Is(err, errMissing) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -413,8 +432,39 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		return nil, err
 	}
 	revision := snap.Revision + 1
+	if timeline != nil {
+		choice := q.Choice
+		if choice != nil && choice.Revision != snap.Revision {
+			return nil, errConflict
+		}
+		var source turn
+		if snap.Revision > 0 {
+			st := s.store.(*store)
+			var err error
+			source, err = st.suggestionSource(ctx, owner, snap.Revision)
+			if err != nil && (!errors.Is(err, errMissing) || choice != nil) {
+				if errors.Is(err, errMissing) {
+					return nil, errConflict
+				}
+				return nil, err
+			}
+		}
+		if choice == nil && len(source.Suggestions) > 0 {
+			if selected := typedSelection(q.Message, len(source.Suggestions)); len(selected) > 0 {
+				choice = &suggestionChoice{Revision: snap.Revision, Options: selected}
+			}
+		}
+		if choice != nil {
+			if err := timeline.selectOptions(source, choice); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	text, remember := rememberText(q.Message)
+	if timeline != nil && timeline.choice != nil {
+		remember = false
+	}
 	if remember && utf8.RuneCountInString(text) > memoryContentRunes {
 		return nil, errInvalid
 	}
@@ -430,6 +480,14 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		defer stop()
 		emit = stream.delta
 		events = stream.event
+		if timeline != nil {
+			events = func(name string, value any) error {
+				if name == "connection_required" {
+					timeline.connectionRequired = true
+				}
+				return stream.event(name, value)
+			}
+		}
 	}
 	if remember {
 		if err := t.step("memory.remember", func() error {
@@ -451,7 +509,7 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return s.store.appendTurn(ctx, owner, q.ID, turn{revision, q.Message, rememberAnswer})
+			return s.store.appendTurn(ctx, owner, q.ID, turn{Revision: revision, Question: q.Message, Answer: rememberAnswer})
 		}); err != nil {
 			return nil, err
 		}
@@ -459,6 +517,21 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	}
 	// Only the iOS app opts into client-executed device tools; other clients
 	// never receive device_request events they could not answer.
+	if timeline != nil && timeline.choice != nil && timeline.choice.Refresh {
+		const answer = "再看看这几个方向。"
+		err := t.step("commit", func() error {
+			return s.store.(*store).appendTimelineTurn(ctx, q.ID, timeline, turn{Revision: revision, Question: q.Message, Answer: answer})
+		})
+		if err != nil {
+			return nil, err
+		}
+		if emit != nil {
+			if err := emit(answer); err != nil {
+				return nil, err
+			}
+		}
+		return &chatResult{ID: q.ID, Revision: revision, Answer: answer, TraceID: t.ID}, nil
+	}
 	device := r.Header.Get("X-Webchat-Device") == "ios"
 	// The shared chat.Service pipeline loads memories, calls the model
 	// (one-shot or the agent tool loop) and commits the turn. Its stages map

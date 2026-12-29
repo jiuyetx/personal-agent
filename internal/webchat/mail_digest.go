@@ -287,7 +287,7 @@ func digestLine(item digestItem) string {
 
 func (s *server) digestReport(ctx context.Context, j digestJob, email string, p digestProgress, carried []carryItem) turn {
 	end := j.cutoff.In(beijing)
-	report := turn{Revision: 1, Question: fmt.Sprintf("邮件日报 · %s · %s", end.Format(time.DateOnly), email)}
+	report := turn{Revision: 1, Automatic: true, Question: fmt.Sprintf("邮件日报 · %s · %s", end.Format(time.DateOnly), email)}
 	var b strings.Builder
 	fmt.Fprintf(&b, "北京时间 %s 至 %s\n\n", end.Add(-24*time.Hour).Format("01-02 15:04"), end.Format("01-02 15:04"))
 	if len(carried) > 0 {

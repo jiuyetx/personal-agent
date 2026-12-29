@@ -191,6 +191,7 @@ func (s *store) scheduledAdvance(ctx context.Context, owner int64, id string, fi
 // scheduledDeliver atomically appends the reminder turn and advances the
 // task, so a delivered result and its schedule bookkeeping commit together.
 func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv string, t turn, fireAt, next time.Time, terminal string) error {
+	t.Automatic = true
 	plain, err := json.Marshal(t)
 	if err != nil {
 		return err

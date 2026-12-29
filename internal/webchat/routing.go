@@ -101,7 +101,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 		}
 	}()
 	reason := observe.Decide("", q, len(h) > 0)
-	messages := promptMessages(h, q, memories, false)
+	messages := withExtras(promptMessages(h, q, memories, false), chatExtras(ctx))
 	emitted := false
 	if emit != nil {
 		send := emit
@@ -163,7 +163,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 // Every round is a separate bounded upstream call; the agent feeds tool
 // results back until the model produces a final answer.
 func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q, conv, reason string, events func(string, any) error, device bool) (string, error) {
-	base := promptMessages(h, q, nil, true)
+	base := withExtras(promptMessages(h, q, nil, true), chatExtras(ctx))
 	if block := memoryPrompt(memories); block != "" {
 		base = slices.Insert(base, 1, message{Role: "system", Content: block})
 	}

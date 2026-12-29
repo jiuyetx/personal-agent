@@ -432,7 +432,7 @@ func (s *server) mailFollowups(ctx context.Context, owner int64, p followupSetti
 	page := out.(mailPage)
 	var result []pendingFollowup
 	for _, m := range page.Items {
-		if !m.Unread || !m.Inbox || m.Received < start.UnixMilli() || m.Category == "推广" {
+		if !m.Unread || !m.Inbox || !m.important || m.promotional || m.Received < start.UnixMilli() || m.Category == "推广" {
 			continue
 		}
 		data := agentEvent{Title: "收到一封重要邮件", Detail: fmt.Sprintf("%s · %s\n%s", clipRunes(m.From, 90), clipRunes(m.Subject, 110), clipRunes(m.Preview, 220)), Options: []followupOption{

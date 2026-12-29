@@ -288,3 +288,49 @@ func checkLiveAutonomy(t *testing.T, db *store) {
 		t.Fatalf("live delivery status %s, artifacts %d, steps %+v, err %v", v.Run.Status, len(v.Artifacts["deliver"]), v.Run.Steps, err)
 	}
 }
+
+func TestImportantMailFollowupReadsMetadataAndRejectsPromotion(t *testing.T) {
+	s := googleFixture(t, 8879, "gmail")
+	now := time.Now()
+	s.googleApps.client.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet {
+			t.Error("follow-ups must only use read requests")
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/messages"):
+			query := r.URL.Query().Get("q")
+			if !strings.Contains(query, "in:inbox is:unread is:important after:") {
+				t.Error("unbounded Gmail follow-up query")
+			}
+			return workflowTestResponse(r, 200, `{"messages":[{"id":"keep"},{"id":"promo"},{"id":"stale"}]}`), nil
+		case strings.Contains(r.URL.Path, "/messages/"):
+			if r.URL.Query().Get("format") != "metadata" {
+				t.Error("expected a metadata request")
+			}
+			id := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
+			labels := `"INBOX","UNREAD"`
+			if id != "stale" {
+				labels += `,"IMPORTANT"`
+			}
+			if id == "promo" {
+				labels += `,"CATEGORY_PROMOTIONS"`
+			}
+			body := fmt.Sprintf(`{"id":%q,"threadId":"t1","snippet":"First-round interview on Friday.","internalDate":%q,"labelIds":[%s],"payload":{"headers":[{"name":"Subject","value":"Interview invitation"}]}}`,
+				id, fmt.Sprint(now.Add(-time.Minute).UnixMilli()), labels)
+			return workflowTestResponse(r, 200, body), nil
+		default:
+			t.Error("unexpected Gmail request")
+			return workflowTestResponse(r, 404, "{}"), nil
+		}
+	})
+	cfg := followupSettings{Gmail: fmt.Sprintf("%032x", 1), Changed: now.Add(-time.Hour)}
+	first := s.mailFollowups(t.Context(), 8879, cfg, now)
+	next := s.mailFollowups(t.Context(), 8879, cfg, now.Add(time.Minute))
+	if len(first) != 1 || len(next) != 1 || first[0].id != next[0].id || !first[0].push ||
+		!strings.Contains(first[0].message.Detail, "Interview invitation") || len(first[0].message.Options) != 2 {
+		t.Fatal("unexpected follow-up records", first, next)
+	}
+	if got := s.mailFollowups(t.Context(), 8880, cfg, now); len(got) != 1 || got[0].push || len(got[0].message.Options) != 0 {
+		t.Fatal("another account could read follow-up mail", got)
+	}
+}

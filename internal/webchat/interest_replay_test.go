@@ -50,7 +50,11 @@ func TestInterestReplay(t *testing.T) {
 		}
 		items := interestSelect(snap, start, end, false)
 		if localModel.model.model != "" {
-			items = localModel.interestSummarize(context.Background(), 1, items)
+			var modelErr error
+			items, modelErr = localModel.interestSummarize(context.Background(), 1, items)
+			if modelErr != nil {
+				snap.reasons["模型暂不可用，采用规则结果"]++
+			}
 		}
 		var verified []interestItem
 		for _, item := range items {
@@ -58,13 +62,22 @@ func TestInterestReplay(t *testing.T) {
 				verified = append(verified, item)
 			}
 		}
-		fmt.Printf("\n文章 %s - %s\n%s\n", start.Format(time.RFC3339), end.Format(time.RFC3339), interestFormat(verified))
+		fmt.Printf("\n文章 %s - %s\n%s\n", start.Format(time.RFC3339), end.Format(time.RFC3339), interestFormat(interestLimit(verified, false)))
 	}
+	first := interestSelect(snap, now.Add(-24*time.Hour), now, false)
+	first = append(first, interestSelect(snap, time.Time{}, now, true)...)
+	var combined []interestItem
+	for _, item := range first {
+		if item.evidence && interestPublicLink(context.Background(), item.record.link) {
+			combined = append(combined, item)
+		}
+	}
+	fmt.Printf("\n首次合并预览\n%s\n", interestFormat(interestLimit(combined, true)))
 	var jobs []interestItem
 	for _, item := range interestSelect(snap, time.Time{}, now, true) {
 		if item.evidence && interestPublicLink(context.Background(), item.record.link) {
 			jobs = append(jobs, item)
 		}
 	}
-	fmt.Printf("\n当前岗位\n%s\n失败来源数 %d，过滤计数 %v\n", interestFormat(jobs), snap.failed, snap.reasons)
+	fmt.Printf("\n当前岗位\n%s\n失败来源数 %d，过滤计数 %v\n", interestFormat(interestLimit(jobs, false)), snap.failed, snap.reasons)
 }

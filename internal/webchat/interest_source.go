@@ -265,7 +265,7 @@ func (r *interestReader) articles(ctx context.Context, out *interestSnapshot, so
 func (r *interestReader) jobs(out *interestSnapshot, at time.Time) bool {
 	data, err := r.read(true, "", 1<<20)
 	var rows [][]string
-	if err != nil || json.Unmarshal(data, &rows) != nil || len(rows) == 0 || len(rows) > 2000 {
+	if err != nil || json.Unmarshal(data, &rows) != nil || rows == nil || len(rows) > 2000 {
 		return false
 	}
 	var jobs []interestRecord

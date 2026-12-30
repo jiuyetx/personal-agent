@@ -57,7 +57,7 @@ func interestSelect(snap interestSnapshot, from, end time.Time, jobs bool) []int
 		return strings.Compare(a.record.id, b.record.id)
 	})
 	seen := map[string]bool{}
-	count := map[string]int{}
+
 	var selected []interestItem
 	for _, item := range candidates {
 		duplicate := false
@@ -67,15 +67,14 @@ func interestSelect(snap interestSnapshot, from, end time.Time, jobs bool) []int
 				break
 			}
 		}
-		if duplicate || count[item.topic] >= 3 {
+		if duplicate {
 			continue
 		}
 		for _, key := range item.keys {
 			seen[key] = true
 		}
-		count[item.topic]++
 		selected = append(selected, item)
-		if len(selected) >= 5 {
+		if len(selected) >= 32 {
 			break
 		}
 	}
@@ -88,14 +87,21 @@ func interestFormat(items []interestItem) string {
 	}
 	var b strings.Builder
 	for _, x := range items {
-		if unsafeInterest(x.title + " " + x.summary + " " + x.record.link) {
+		if !x.evidence || unsafeInterest(x.title+" "+x.summary+" "+x.evidenceText+" "+x.record.link) {
 			continue
 		}
 		fmt.Fprintf(&b, "【%s】%s\n%s。\n", x.topic, x.title, x.summary)
 		if x.evidenceText != "" {
 			fmt.Fprintf(&b, "依据：%s\n", x.evidenceText)
 		}
-		fmt.Fprintf(&b, "发现时间（%s） %s\n\n", x.record.at.In(beijing).Format("2006-01-02"), x.record.link)
+		label := "文章发布时间（导出）"
+		if x.record.source == jobsSource {
+			label = "岗位更新时间（快照）"
+		}
+		fmt.Fprintf(&b, "%s（%s） %s\n\n", label, x.record.at.In(beijing).Format("2006-01-02"), x.record.link)
+	}
+	if b.Len() == 0 {
+		return "本期没有达到条件的内容。"
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -106,10 +112,11 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 		return nil, err
 	}
 	var body struct {
-		Days int  `json:"days"`
-		Jobs bool `json:"jobs"`
+		Days        int  `json:"days"`
+		Jobs        bool `json:"jobs"`
+		IncludeJobs bool `json:"include_jobs"`
 	}
-	if !decodeBody(r, &body) || body.Days < 0 || body.Days > 7 || body.Jobs && !g.Jobs {
+	if !decodeBody(r, &body) || body.Days < 0 || body.Days > 7 || (body.Jobs || body.IncludeJobs) && !g.Jobs || body.Jobs && body.IncludeJobs {
 		return nil, errInvalid
 	}
 	now := time.Now()
@@ -122,26 +129,85 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 	}
 	if body.Jobs {
 		g.Sources = nil
-	} else {
+	} else if !body.IncludeJobs {
 		g.Jobs = false
 	}
 	snap := s.interest.snapshot(ctx, g, now, from)
 	items := interestSelect(snap, from, end, body.Jobs)
+	if body.IncludeJobs {
+		items = append(items, interestSelect(snap, from, end, true)...)
+	}
 	if g.Model {
-		items = s.interestSummarize(ctx, owner, items)
+		var modelErr error
+		items, modelErr = s.interestSummarize(ctx, owner, items)
+		if modelErr != nil {
+			snap.reasons["模型暂不可用，采用规则结果"]++
+		}
 	}
 	verified := items[:0]
+	topics := map[string]int{}
+	jobs := 0
 	for _, item := range items {
 		if !item.evidence {
 			snap.reasons["缺乏可核实的中文摘要"]++
-		} else if interestPublicLink(ctx, item.record.link) {
+			continue
+		}
+		if topics[item.topic] >= 3 || body.IncludeJobs && item.record.source == jobsSource && jobs >= 2 {
+			continue
+		}
+		if interestPublicLink(ctx, item.record.link) {
 			verified = append(verified, item)
+			topics[item.topic]++
+			if item.record.source == jobsSource {
+				jobs++
+			}
+			if len(verified) == 5 {
+				break
+			}
 		} else {
 			snap.reasons["链接未验证"]++
 		}
 	}
-	items = verified
+	items = interestLimit(verified, body.IncludeJobs)
 	text := interestFormat(items)
+	if len(snap.checked) == 0 && snap.failed > 0 {
+		text = "数据源暂时无法读取，请稍后重试。"
+	}
 	// Source identities are hashes, and no filesystem paths reach the caller.
 	return interestPreview{text, snap.checked, snap.failed, snap.reasons}, nil
+}
+
+// Limit only after checking evidence and links, so rejected candidates do not
+// occupy a place. On first preview reserve at most two places for existing jobs.
+func interestLimit(items []interestItem, mixed bool) []interestItem {
+	counts := map[string]int{}
+	seen := map[string]bool{}
+	var out []interestItem
+	for _, x := range items {
+		if counts[x.topic] >= 3 || mixed && x.record.source == jobsSource && counts["initial_jobs"] >= 2 {
+			continue
+		}
+		duplicate := false
+		for _, k := range x.keys {
+			if seen[k] {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		for _, k := range x.keys {
+			seen[k] = true
+		}
+		counts[x.topic]++
+		if x.record.source == jobsSource {
+			counts["initial_jobs"]++
+		}
+		out = append(out, x)
+		if len(out) == 5 {
+			break
+		}
+	}
+	return out
 }

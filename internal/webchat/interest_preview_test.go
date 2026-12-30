@@ -3,6 +3,7 @@ package webchat
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +62,7 @@ func TestInterestSourceAndMissingJobs(t *testing.T) {
 	detail, _ := json.Marshal([]string{"https://github.com/test/project", "Agent 发布并介绍工具调用的工程实现和示例"})
 	reader := &interestReader{read: func(j bool, id string, _ int64) ([]byte, error) {
 		if j {
-			return []byte(`[]`), nil
+			return nil, errInterest
 		}
 		if id == "" {
 			return list, nil
@@ -105,5 +106,99 @@ func TestInterestStatusAndPublicIP(t *testing.T) {
 	}
 	if _, err := parseInterestStatus("Result=failed\nExecMainStatus=1\nExecMainExitTimestamp=Wed 2026-12-30 15:32:43 UTC\n"); err == nil {
 		t.Fatal("accepted failed exporter")
+	}
+}
+
+func TestInterestEnglishClaimsAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, beijing)
+	original := "The agent resumes a long-running task from checkpoints."
+	r := interestRecord{"source", "4", "Agent checkpoint recovery", original, "https://github.com/example/agent", now}
+	item, reason := classifyInterest(r, now)
+	if reason != "" || !item.evidence || !strings.Contains(item.summary, "检查点") {
+		t.Fatalf("claim missing: %+v %s", item, reason)
+	}
+	for _, text := range []string{"The agent cannot resume a task from checkpoints.", "We might allow the agent to resume from checkpoints.", "It is not true that the agent resumes from checkpoints."} {
+		if _, _, ok := ruleInterestClaim(text); ok {
+			t.Fatalf("uncertain claim accepted: %s", text)
+		}
+	}
+	if _, ok := checkedInterestClaim("resume_checkpoint", "the agent resumes from checkpoints", "It is not true that the agent resumes from checkpoints."); ok {
+		t.Fatal("partial sentence accepted")
+	}
+	if _, ok := checkedInterestClaim("agent_benchmark", original, original); ok {
+		t.Fatal("unsupported claim accepted")
+	}
+	s := &server{model: ollama{client: client(time.Second), model: "test", endpoint: "http://127.0.0.1:1"}}
+	pending := interestItem{record: r, topic: "AI 工程", angle: 0}
+	retained, err := s.interestSummarize(context.Background(), 1, []interestItem{item, pending})
+	if err == nil || !retained[0].evidence || retained[1].evidence {
+		t.Fatal("model failure must retain checked items and leave others unverified")
+	}
+}
+
+func TestInterestLimitAppliesAfterVerification(t *testing.T) {
+	var input []interestItem
+	for i := 0; i < 5; i++ {
+		input = append(input, interestItem{topic: "AI 工程", keys: []string{string(rune('a' + i))}, record: interestRecord{source: "source"}})
+	}
+	for i := 0; i < 3; i++ {
+		input = append(input, interestItem{topic: "求职", keys: []string{string(rune('k' + i))}, record: interestRecord{source: jobsSource}})
+	}
+	out := interestLimit(input, true)
+	if len(out) != 5 {
+		t.Fatalf("got %d", len(out))
+	}
+	count := 0
+	for _, x := range out {
+		if x.record.source == jobsSource {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("jobs %d", count)
+	}
+}
+
+func TestInterestEmptyJobSnapshotIsSuccessful(t *testing.T) {
+	now := time.Now()
+	r := &interestReader{read: func(bool, string, int64) ([]byte, error) { return []byte(`[]`), nil }, check: func(context.Context, bool) (time.Time, error) { return now, nil }}
+	snap := r.snapshot(context.Background(), interestGrant{Jobs: true}, now, now.Add(-24*time.Hour))
+	if snap.failed != 0 || len(snap.records) != 0 || snap.checked[jobsSource].IsZero() {
+		t.Fatalf("%+v", snap)
+	}
+}
+
+func TestInterestNoPrivateLinkAddresses(t *testing.T) {
+	for _, s := range []string{"127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "2001:db8::1", "64:ff9b::a00:1"} {
+		ip := netip.MustParseAddr(s)
+		if interestPublicIP(ip) {
+			t.Fatalf("accepted %s", s)
+		}
+	}
+	if !interestPublicIP(netip.MustParseAddr("1.1.1.1")) {
+		t.Fatal("public address rejected")
+	}
+}
+
+func TestInterestOldRepostsAndJobRemoval(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, beijing)
+	old := interestRecord{"source", "7", "Agent release", "The agent resumes a long-running task from checkpoints.", "https://example.com/2024/01/01/post", now}
+	if _, reason := classifyInterest(old, now); reason != "旧文链接" {
+		t.Fatalf("old repost reason %q", reason)
+	}
+	r := &interestReader{read: func(bool, string, int64) ([]byte, error) {
+		return []byte(`[["123","热招岗位","腾讯 · 深圳 · AI 应用","2026-12-29","AI工程师","https://careers.tencent.com/jobdesc.html?postId=123"]]`), nil
+	}, check: func(context.Context, bool) (time.Time, error) { return now, nil }}
+	snap := r.snapshot(context.Background(), interestGrant{Jobs: true}, now, now.Add(-24*time.Hour))
+	if len(snap.records) != 1 {
+		t.Fatalf("expected job %+v", snap)
+	}
+	r.read = func(bool, string, int64) ([]byte, error) { return []byte(`[]`), nil }
+	snap = r.snapshot(context.Background(), interestGrant{Jobs: true}, now, now.Add(-24*time.Hour))
+	if snap.failed != 0 || len(snap.records) != 0 {
+		t.Fatal("removed job still present")
+	}
+	if interestPublicLink(context.Background(), "http://127.0.0.1/private") {
+		t.Fatal("unsafe link accepted")
 	}
 }

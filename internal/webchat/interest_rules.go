@@ -83,7 +83,7 @@ var angles = []interestAngle{
 	{regexp.MustCompile(`(?i)context (window|management|compaction|engineering)|compaction|上下文|压缩记忆`), "上下文管理", "用同一段长对话对比压缩前后遗漏的约束"},
 	{regexp.MustCompile(`(?i)orchestrat|tool[- ]?(calls?|use|calling)|function calling|工具调用|工具编排|多智能体|多代理|MCP (server|client)`), "工具编排", "模拟工具超时，核对重试是否产生重复操作"},
 	{regexp.MustCompile(`(?i)benchmark|evaluat|evals?\b|实测|评测|基准测试|对照实验|跑分`), "实测与评测", "先看测试集和对照版本，再用同一批任务复测"},
-	{regexp.MustCompile(`(?i)releas(e|ed|ing)|launch(ed)?|introducing|changelog|新增|正式发布|上线|发布说明|开源了`), "版本发布", "查看兼容性说明，在测试环境回放一次已有任务"},
+	{regexp.MustCompile(`(?i)releas(e|ed|ing)|launch(ed)?|introducing|changelog|正式发布|发布说明|开源了`), "版本发布", "查看兼容性说明，在测试环境回放一次已有任务"},
 	{regexp.MustCompile(`(?i)github\.com/|repository|open.source|开源项目|代码仓库`), "代码仓库", "先核对许可证和使用示例，再用一条合成任务验证"},
 }
 
@@ -145,7 +145,7 @@ func classifyInterest(r interestRecord, now time.Time) (interestItem, string) {
 		x.evidence = true
 		x.topic = "求职"
 		x.title = "腾讯深圳 · " + x.title
-		x.summary = "在招快照列入" + strings.TrimPrefix(r.body, "腾讯 · 深圳 · ") + "，投递前核对职责、年限和开放状态"
+		x.summary = "招聘快照列入" + strings.TrimPrefix(r.body, "腾讯 · 深圳 · ") + "，投递前核对职责、年限和开放状态"
 		x.priority = 90
 		if !strings.Contains(r.body, "技术管理") {
 			x.priority += 5
@@ -183,7 +183,7 @@ func classifyInterest(r interestRecord, now time.Time) (interestItem, string) {
 		x.summary = "个人复盘提到" + subject + "。练习题：怎样在实际项目中验证" + subject + "方案的效果？"
 		x.priority = 65
 	default:
-		if !tech.MatchString(all) || len([]rune(strings.TrimSpace(r.body))) < 12 {
+		if !tech.MatchString(r.title+"\n"+clipRunes(r.body, 600)) || len([]rune(strings.TrimSpace(r.body))) < 12 {
 			return x, "缺乏技术证据"
 		}
 		focus := r.title + "\n" + clipRunes(r.body, 600)
@@ -221,10 +221,15 @@ func classifyInterest(r interestRecord, now time.Time) (interestItem, string) {
 			x.keys = append(x.keys, interestKey("release", normalizeInterest(version)))
 		}
 		x.summary = "原文涉及" + a.label + "。可在 Personal Agent 中" + a.action
+		if claim, evidence, ok := ruleInterestClaim(r.body); ok {
+			x.summary = claim.chinese + "。" + claim.action
+			x.evidence = true
+			x.evidenceText = interestPlain(evidence, 160)
+		}
 		for _, line := range sentenceBreak.Split(r.body, -1) {
 			line = interestPlain(line, 55)
-			if interestChineseEvidence(line) && a.match.MatchString(line) && len([]rune(line)) >= 15 && len([]rune(line)) <= 40 && !strings.Contains(x.title, line) {
-				x.summary = line + "。可验证：" + a.action
+			if interestChineseEvidence(line) && tech.MatchString(line) && a.match.MatchString(line) && !strings.ContainsAny(line, "。！？") && !strings.Contains(line, "用户") && !strings.Contains(line, "点击") && len([]rune(line)) >= 15 && len([]rune(line)) <= 40 && !strings.Contains(x.title, line) {
+				x.summary = line
 				x.evidence = true
 				x.evidenceText = line
 				break

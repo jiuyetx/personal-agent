@@ -208,7 +208,80 @@ a { color: inherit }
 .pa-chat .pa-replies button:disabled { border-style: dashed; color: var(--muted); opacity: 0.8; cursor: default }
 .pa-chat .pa-replies button[aria-pressed=true] { opacity: 1; color: inherit; border: 1.5px solid currentColor }
 .pa-replies svg { flex: none; padding: 3px; background: #202a2b; border-radius: 50%; color: white }
-.pa-actions { display: flex; gap: 4px; color: var(--muted); flex-wrap: wrap; margin: 6px 0 0 -6px }
+.pa-day {
+  align-self: center;
+  margin: 6px 0 -14px;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: #eceeE8;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pa-reply-tools { display: flex; gap: 14px; margin-top: 8px }
+.pa-reply-tools button { color: var(--muted); font-size: 12px; padding: 2px 4px; gap: 4px }
+.pa-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  width: 100%;
+  max-width: 560px;
+  padding: 13px 15px;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  background: #fff;
+  text-align: left;
+  line-height: 1.5;
+}
+.pa-card header { display: flex; align-items: center; gap: 8px; margin-bottom: 4px }
+.pa-card-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: #e4efe9;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 700;
+}
+.pa-card strong { font-size: 14px }
+.pa-card header time { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 400 }
+.pa-card-detail { font-size: 14px; overflow-wrap: anywhere }
+.pa-card-note { margin: 8px 0 0; color: var(--muted); font-size: 12px }
+.pa-card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 10px;
+  padding: 2px 0;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 550;
+}
+.pa-tap { cursor: pointer }
+.pa-tap:hover { border-color: #9db8ac; background: #fbfdfc }
+.pa-card-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px }
+.pa-card-body small { color: var(--muted); font-size: 12px }
+.pa-card-chevron { flex: none; color: var(--muted); margin-top: 4px }
+.pa-action { width: min(520px, 94vw); padding: 22px }
+.pa-action-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px }
+.pa-action-head h2 { font-size: 17px; line-height: 1.5; overflow-wrap: anywhere }
+.pa-action-status { font-size: 13px; color: var(--muted); margin: 8px 0 12px }
+.pa-action-fields { margin: 0 0 12px; display: grid; gap: 8px }
+.pa-action-fields div { display: grid; grid-template-columns: 64px 1fr; gap: 10px; font-size: 14px }
+.pa-action-fields dt { color: var(--muted) }
+.pa-action-fields dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap }
+.pa-action-receipt { font-size: 14px; margin-bottom: 12px }
+.pa-action-receipt p { display: flex; align-items: center; gap: 6px; margin: 4px 0 }
+.pa-conflicts { margin: 0 0 12px; padding-left: 20px; color: #a64030; font-size: 13px }
+.pa-action-buttons { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap }
+.pa-action-buttons button { padding: 8px 15px }
+.pa-action-buttons .pa-primary { background: var(--accent); color: #fff }
+.pa-action-buttons .pa-primary:enabled:hover { background: #0f5949 }
+.pa-actions { display: flex; gap: 4px; color: var(--muted); flex-wrap: wrap; margin: 6px 0 0 -6px; align-items: center }
+.pa-actions time { font-size: 12px; margin-left: 4px }
 .pa-actions :is(button,a) { font-size: 12px; padding: 4px 6px; gap: 5px }
 .pa-chat .pa-error { color: #a64030; font-size: 14px; margin: 8px 0 }
 .pa-thinking { display: inline-flex; gap: 7px; align-items: center; font-size: 14px; color: var(--muted) }

@@ -1,8 +1,9 @@
 export class RequestError extends Error {
-  constructor(status, trace = '') {
+  constructor(status, trace = '', data = null) {
     super('Request failed')
     this.status = status
     this.trace = trace
+    this.data = data
   }
 }
 
@@ -12,7 +13,11 @@ export async function request(path, session, init = {}) {
   const response = await fetch(path, {
     ...init, headers, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
   })
-  if (!response.ok) throw new RequestError(response.status, response.headers.get('X-Trace-Id'))
+  if (!response.ok) {
+    let data = null
+    try { data = await response.clone().json() } catch { /* non-JSON error body */ }
+    throw new RequestError(response.status, response.headers.get('X-Trace-Id'), data)
+  }
   return response
 }
 

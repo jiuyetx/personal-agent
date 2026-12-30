@@ -101,6 +101,7 @@ struct HomeView: View {
         .onChange(of: model.generating) { _, generating in
             if !generating { reloadID += 1 }
         }
+        .onChange(of: AgentPush.shared.deliveryVersion) { reloadID += 1 }
         .onChange(of: widgetEnabled) { reloadID += 1 }
         .task(id: Refresh(active: phase == .active, tag: account.session?.tag, revision: reloadID)) {
             guard phase == .active, account.session != nil else { return }
@@ -174,7 +175,11 @@ struct HomeView: View {
             returnToChat()
         } else if let id = url.path.split(separator: "/").first.map(String.init), Webchat.isID(id) {
             if url.host == "conversation" {
-                pendingConversation = id
+                if let location = PushLocation(deliveryURL: url) {
+                    AgentPush.shared.destination = location
+                } else {
+                    pendingConversation = id
+                }
                 if account.session == nil { showLogin() }
             } else if url.host == "action" {
                 if account.session == nil {
@@ -316,6 +321,7 @@ struct FollowupSettingsView: View {
     @State private var settings: FollowupSettings?
     @State private var links: [GoogleLink] = []
     @State private var pushAvailable = false
+    @State private var barkAvailable = false
     @State private var busy = false
     @State private var problem: String?
 
@@ -337,7 +343,7 @@ struct FollowupSettingsView: View {
                 .disabled(busy || !pushAvailable)
                 .accessibilityIdentifier("toggleAgentPush")
                 if !pushAvailable && !busy {
-                    Text("服务端尚未启用 APNs。任务交付仍会出现在对话中。")
+                    Text(barkAvailable ? "工作完成后，服务端会通过 Bark 提醒你。打开对话可查看成果。" : "服务端尚未启用 APNs。任务交付仍会出现在对话中。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if let error = AgentPush.shared.error { Text(error).font(.footnote).foregroundStyle(.secondary) }
@@ -383,7 +389,9 @@ struct FollowupSettingsView: View {
         async let push = api.pushStatus(session)
         settings = try await saved
         links = (try? await connected) ?? []
-        pushAvailable = (try? await push.available) ?? false
+        let status = try? await push
+        pushAvailable = status?.available == true
+        barkAvailable = status?.bark == true
     }
 
     private func change(_ work: () async throws -> Void) async {

@@ -53,22 +53,6 @@ func snapshotOf(h []turn) chat.Snapshot {
 	return snap
 }
 
-func wireTurns(h []chat.Turn) []turn {
-	out := make([]turn, 0, len(h))
-	for _, t := range h {
-		out = append(out, turn{Question: t.Question, Answer: t.Answer})
-	}
-	return out
-}
-
-func wireMemories(m []string) []memoryEntry {
-	out := make([]memoryEntry, 0, len(m))
-	for _, c := range m {
-		out = append(out, memoryEntry{Content: c})
-	}
-	return out
-}
-
 func memoryTexts(entries []memoryEntry) []string {
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -95,16 +79,12 @@ func traceStage(t *trace) func(context.Context, string, func(context.Context) (i
 
 // chatService wires one chat request into the shared chat.Service pipeline.
 // The snapshot is preloaded by the caller so history validation still happens
-// before any stream starts; memories stay best-effort as before. question is
-// the user's original text, used to assemble rolling context on the first
-// model call.
-func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snapshot, question string, emit func(string) error, events func(string, any) error, device bool) *chat.Service {
-	var extras []string
-	var extrasLoaded bool
+// before any stream starts; memories stay best-effort as before.
+func (s *server) chatService(t *trace, owner int64, conv string, snap chat.Snapshot, emit func(string) error, events func(string, any) error, device bool) *chat.Service {
 	return &chat.Service{
 		Store:          convStore{s.store, owner, conv},
 		ID:             conv,
-		Snapshot:       snap,
+		Snapshot:       &snap,
 		MemoryOptional: true,
 		Stage:          traceStage(t),
 		Memories: func(ctx context.Context, question string) ([]string, error) {
@@ -115,19 +95,12 @@ func (s *server) chatService(t *trace, owner int64, conv string, snap *chat.Snap
 			return memoryTexts(personalMemories(entries, question, memoryPromptCount)), nil
 		},
 		Answer: func(ctx context.Context, req chat.Request) (string, error) {
-			if !extrasLoaded {
-				extrasLoaded = true
-				var revision int64
-				if snap != nil {
-					revision = snap.Revision
-				}
-				extras = s.contextBlocks(ctx, t, owner, conv, revision, question)
-			}
+			extras := s.contextBlocks(ctx, t, owner, conv, snap.Revision, req.Question)
 			ctx = context.WithValue(ctx, chatExtrasKey{}, extras)
 			if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && w.prompt != "" {
 				req.Question = w.prompt
 			}
-			answer, err := s.infer(ctx, t, owner, wireTurns(req.History), wireMemories(req.Memories), req.Question, conv, emit, events, device)
+			answer, err := s.infer(ctx, t, owner, req.History, req.Memories, req.Question, conv, emit, events, device)
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}

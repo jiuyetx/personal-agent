@@ -1,6 +1,7 @@
 package webchat
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,6 +47,27 @@ func checkTimeline(t *testing.T, db *store, admin *pgx.Conn) {
 	}
 	if err := ApplyMigrations(ctx, admin); err != nil {
 		t.Fatal(err)
+	}
+	// Summary and interactive history read different windows of the same
+	// encrypted turns. Verify the cutoffs inside the migrated conversation.
+	for _, tc := range []struct{ after, through, first, count int64 }{
+		{0, 60, 21, 40}, {48, 57, 49, 9}, {57, 57, 0, 0}, {10002, 10003, 10003, 1},
+	} {
+		got, err := db.contextBatch(ctx, owner, oldID, tc.after, tc.through)
+		if err != nil || int64(len(got)) != tc.count {
+			t.Fatalf("summary range %+v: got %d turns, %v", tc, len(got), err)
+		}
+		for i, turn := range got {
+			if turn.Revision != tc.first+int64(i) || turn.Answer != "answer" {
+				t.Fatalf("summary range %+v at %d: %+v", tc, i, turn)
+			}
+		}
+	}
+	if got, err := db.contextBatch(ctx, owner+1, oldID, 0, 60); err != nil || len(got) != 0 {
+		t.Fatalf("summary crossed owners: %d, %v", len(got), err)
+	}
+	if got, err := db.history(ctx, owner, oldID, 51); err != nil || len(got) != 20 || got[0].Revision != 31 || got[19].Revision != 50 {
+		t.Fatalf("history before 51: %+v, %v", got, err)
 	}
 	id := timelineConversation(owner)
 	if err := db.appendTurn(ctx, owner, id, turn{Revision: 1, Question: "new question", Answer: "new answer"}); err != nil {
@@ -206,6 +228,9 @@ func checkTimelineChoices(t *testing.T, db *store) {
 		!page.Items[4].Turn.SuggestionsDismissed || selectableCalls != 3 {
 		t.Fatalf("selection records %+v, model calls %d", page.Items, selectableCalls)
 	}
+	if page.Items[2].Turn.Question != "整理项目介绍、解释常见考点" || page.Items[3].Turn.Question != "第二个" {
+		t.Fatal("tap should post the exact offered text and a typed choice should keep the user's wording")
+	}
 }
 
 func checkTimelineLive(t *testing.T, db *store) {
@@ -231,13 +256,63 @@ func checkTimelineLive(t *testing.T, db *store) {
 		t.Fatalf("expected live suggestion choices: %+v", page)
 	}
 	t.Logf("Live suggestion count %d; used fallback: %v", len(page.Items[0].Turn.Suggestions),
-		page.Items[0].Turn.Suggestions[0].Title == "列出可执行的下一步")
+		page.Items[0].Turn.Suggestions[0].Title == "按你推荐的方案，帮我列出具体步骤")
 	selected := `{"message":"先做第一个","timeline":true,"choice":{"revision":1,"options":[1]}}`
 	if response := request(h, "POST", "/v1/chat", selected, token); response.Code != 200 {
 		t.Fatalf("%d %s", response.Code, response.Body)
 	}
 	if response := request(h, "POST", "/v1/chat", selected, token); response.Code != 409 {
 		t.Fatal("selected twice", response.Code)
+	}
+
+	// Exercise the decision style with a separate account and synthetic data.
+	token = signIn(s, 9821)
+	question = `{"message":"短文从手机 App 的激励入口发可以拿奖励，网页版排版更方便。以后发短文用 App 还是网页？请用两句话给我建议。","timeline":true,"autonomy":true}`
+	res := request(h, "POST", "/v1/chat", question, token)
+	var advice chatResult
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &advice) != nil || len(advice.Suggestions) < 2 {
+		t.Fatalf("expected two distinct replies, got %d: %s", res.Code, res.Body)
+	}
+	t.Logf("Live proposed replies: %+v", advice.Suggestions)
+	if !coversAlternatives(advice.Suggestions, []string{"App", "网页"}) {
+		t.Fatal("lost one of the two proposed routes")
+	}
+	res = request(h, "POST", "/v1/chat", `{"message":"第二项","timeline":true,"autonomy":true,"choice":{"revision":1,"options":[2]}}`, token)
+	if res.Code != 200 {
+		t.Fatalf("live pick: %d %s", res.Code, res.Body)
+	}
+	history, err := db.history(t.Context(), 9821, advice.ID, 0)
+	if err != nil || len(history) != 2 || history[1].Question != advice.Suggestions[1].Title || history[1].Answer == "" {
+		t.Fatal("live pick did not persist the proposed reply", err)
+	}
+	t.Logf("Reply after the selection: %s", clipRunes(history[1].Answer, 150))
+}
+
+func TestDecisionAlternatives(t *testing.T) {
+	// An unavailable model must not turn a concrete choice into generic advice.
+	short, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	options := (&timelineWrite{}).options(short, "你觉得选 Java 还是 Go 更好？", "各有优点。")
+	if len(options) != 2 || !coversAlternatives(options, []string{"Java", "Go"}) {
+		t.Fatal("missing timeout choices", options)
+	}
+	if !taskCandidate("请在后台帮我整理几个方案") || taskCandidate("帮我分析几种方案，供我选择") {
+		t.Fatal("confused advice with delegation")
+	}
+	if coversAlternatives([]chatSuggestion{{Title: "比较 App 和网页"}, {Title: "再想一想"}}, []string{"App", "网页"}) {
+		t.Fatal("comparison alone cannot stand in for both routes")
+	}
+	for question, want := range map[string]string{
+		"以后发短文用 App 还是网页？请给我建议。": "[App 网页]",
+		"这次选 Java 还是 Go 更好？":     "[Java Go]",
+		"你觉得我选线上还是线下，哪个更合适？":     "[线上 线下]",
+		"我还是想继续。":                "[]",
+		"选小组还是个人还是放弃？":           "[]",
+		"用 App 还是 app？":          "[]",
+	} {
+		if got := fmt.Sprint(explicitAlternatives(question)); got != want {
+			t.Errorf("%q: got %s, want %s", question, got, want)
+		}
 	}
 }
 
@@ -257,5 +332,77 @@ func TestSuggestionProtocol(t *testing.T) {
 	}
 	if got := typedSelection("前三个都做", 3); fmt.Sprint(got) != "[1 2 3]" {
 		t.Fatal(got)
+	}
+}
+
+func checkInlineChoices(t *testing.T, db *store) {
+	const owner = int64(18951)
+	const first = "我从 App 发，你帮我准备文案"
+	const second = "先按原来的方式，帮我整理网页版文案"
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Messages []message
+			Tools    []ollamaTool
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil || len(in.Messages) == 0 {
+			t.Error("bad request")
+			return
+		}
+		last := in.Messages[len(in.Messages)-1].Content
+		text := "我建议用 App。"
+		switch {
+		case strings.Contains(last, "你为私人助理"):
+			if strings.Contains(last, `"choices_requested":true`) {
+				text = fmt.Sprintf(`[{"kind":"decision","title":%q},{"kind":"decision","title":%q}]`, first, second)
+			} else {
+				text = "[]"
+			}
+		case strings.Contains(last, "完成用户选择"):
+			if len(in.Tools) > 0 || !strings.Contains(last, second) || strings.Contains(last, "替换内容") {
+				t.Error("choice lost source or gained tools")
+			}
+			text = "好的，下面是网页文案。"
+		case strings.Contains(last, "判断当前用户"):
+			t.Error("an advice request reached the task planner")
+		default:
+			for _, tool := range in.Tools {
+				switch tool.Function.Name {
+				case "personal_task_create", "workflow_start", "gmail_send", "schedule_create":
+					t.Error("write enabled for advice")
+				}
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"done": true, "message": map[string]string{"role": "assistant", "content": text}})
+	}))
+	defer mock.Close()
+	s := testServer(t, db, mock.URL)
+	s.tools = true
+	h, cookie := s.routes(), signIn(s, owner)
+	for _, timeline := range []bool{true, false} {
+		var result chatResult
+		res := request(h, "POST", "/v1/chat", fmt.Sprintf(`{"message":"帮我分析应该用 App 还是网页，给我建议","autonomy":true,"timeline":%t}`, timeline), cookie)
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &result) != nil || len(result.Suggestions) != 2 || result.Suggestions[1].Title != second {
+			t.Fatalf("missing inline choice: %d %s", res.Code, res.Body)
+		}
+		if timeline != (result.ID == timelineConversation(owner)) {
+			t.Fatal("wrong source conversation")
+		}
+		conv := ""
+		if !timeline {
+			conv = result.ID
+		}
+		pick := fmt.Sprintf(`{"message":"替换内容","conversation_id":%q,"autonomy":true,"timeline":%t,"choice":{"revision":1,"options":[2]}}`, conv, timeline)
+		got := request(h, "POST", "/v1/chat", pick, cookie)
+		var selected chatResult
+		if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &selected) != nil || selected.Choice == nil || fmt.Sprint(selected.Choice.Options) != "[2]" {
+			t.Fatal(got.Code, got.Body)
+		}
+		if duplicate := request(h, "POST", "/v1/chat", pick, cookie); duplicate.Code != 409 {
+			t.Fatal("duplicate selection", duplicate.Code)
+		}
+		history, err := db.history(t.Context(), owner, result.ID, 0)
+		if err != nil || len(history) != 2 || history[1].Question != second || history[1].Choice.Revision != 1 {
+			t.Fatalf("missing selected text %+v %v", history, err)
+		}
 	}
 }

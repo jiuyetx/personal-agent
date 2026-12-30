@@ -64,6 +64,16 @@ struct PushLocation: Equatable, Sendable {
     let target: String
     let revision: Int?
 
+    init?(deliveryURL url: URL) {
+        guard url.scheme == "personalagent", url.host == "conversation",
+              let id = url.path.split(separator: "/").first.map(String.init), url.path == "/" + id, Webchat.isID(id),
+              let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "revision" })?.value,
+              let value = Int(raw), value > 0 else { return nil }
+        target = id
+        revision = value
+    }
+
     init?(payload: [AnyHashable: Any]) {
         guard let id = payload["pa_target"] as? String, Webchat.isID(id),
               let kind = payload["pa_kind"] as? String,
@@ -82,6 +92,7 @@ final class AgentPush {
     private(set) var token: String?
     private(set) var error: String?
     var destination: PushLocation?
+    var deliveryVersion = 0
     private var registeredTag: String?
     private var registeredToken: String?
     private var registeredAt: Date?

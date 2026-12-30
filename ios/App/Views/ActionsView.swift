@@ -1,53 +1,5 @@
 import SwiftUI
 
-struct ActionsView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(Account.self) private var account
-    @State private var actions: [PendingAction]?
-    @State private var problem: String?
-    let api: Webchat
-    let session: CloudSession
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if let problem {
-                    Text(problem).foregroundStyle(.secondary)
-                    Button("重试") { Task { await reload() } }
-                } else if let actions {
-                    if actions.isEmpty { Text("暂无外部操作记录").foregroundStyle(.secondary) }
-                    ForEach(actions) { action in
-                        NavigationLink {
-                            ActionReviewContent(api: api, session: session, id: action.id)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(action.summary)
-                                Text(action.statusTitle).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                } else {
-                    ProgressView()
-                }
-            }
-            .navigationTitle("外部操作记录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { dismiss() } }
-            .task { await reload() }
-            .refreshable { await reload() }
-        }
-    }
-
-    private func reload() async {
-        problem = nil
-        do { actions = try await api.actions(session) }
-        catch AgentError.http(401) {
-            if !Task.isCancelled, account.session?.tag == session.tag { account.expire() }
-        }
-        catch { if !Task.isCancelled { problem = "暂时无法载入记录。" } }
-    }
-}
-
 struct ActionReviewView: View {
     @Environment(\.dismiss) private var dismiss
     let api: Webchat

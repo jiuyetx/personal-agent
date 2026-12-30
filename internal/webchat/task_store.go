@@ -85,13 +85,7 @@ func (s *store) taskDetail(ctx context.Context, owner int64, id string) (task, e
 }
 
 func (s *store) deleteTask(ctx context.Context, owner int64, id string) error {
-	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, "DELETE FROM webchat.tasks WHERE owner_id=$1 AND id=$2", owner, id)
-		if err == nil && tag.RowsAffected() != 1 {
-			return errMissing
-		}
-		return err
-	})
+	return s.deleteOwned(ctx, owner, id, "DELETE FROM webchat.tasks WHERE owner_id=$1 AND id=$2")
 }
 
 func (s *store) setGrant(ctx context.Context, owner int64, tool string, enabled bool) error {
@@ -225,7 +219,10 @@ func (s *store) act(ctx context.Context, t *trace, owner int64, id string, q tas
 		}
 		x.TraceID = t.ID
 		_, err = tx.Exec(ctx, `UPDATE webchat.tasks SET status=$3,attempts=$4,trace_id=$5,result=$6 WHERE owner_id=$1 AND id=$2`, owner, id, x.Status, x.Attempts, t.ID, sealed)
-		return err
+		if err != nil || (x.Status != "completed" && x.Status != "failed") {
+			return err
+		}
+		return s.workReceipt(ctx, tx, owner, fmt.Sprintf("%s/%d", id, x.Attempts), taskOutcome(x))
 	})
 	if err == nil {
 		t.TaskStatus = x.Status

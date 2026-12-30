@@ -2,11 +2,8 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"mime"
 	"net/http"
 	"sort"
 	"strings"
@@ -105,11 +102,10 @@ func (s *store) saveMemory(ctx context.Context, owner int64, id string, q memory
 	content, conversation := q.Content, q.Conversation
 
 	id = randomID()
-	plain, err := json.Marshal(memoryPayload{Kind: kind, Content: content, Conversation: conversation})
+	data, err := s.sealJSON(memoryBinding(owner, id), memoryPayload{Kind: kind, Content: content, Conversation: conversation})
 	if err != nil {
 		return memoryEntry{}, err
 	}
-	data := s.aead.Seal(nil, nil, plain, memoryBinding(owner, id))
 	var entry memoryEntry
 	entry.ID, entry.Content, entry.Conversation, entry.Kind = id, content, conversation, kind
 	err = s.scoped(ctx, owner, func(tx pgx.Tx) error {
@@ -148,67 +144,39 @@ func (s *store) editMemory(ctx context.Context, owner int64, id, content, kind s
 		if err != nil {
 			return err
 		}
-		plain, err := s.aead.Open(nil, nil, old, memoryBinding(owner, id))
-		if err != nil {
-			return err
-		}
+		aad := memoryBinding(owner, id)
 		var payload memoryPayload
-		if err = json.Unmarshal(plain, &payload); err != nil {
+		if err := s.openJSON(aad, old, &payload); err != nil {
 			return err
 		}
 		m.Conversation = payload.Conversation
-		plain, err = json.Marshal(memoryPayload{Kind: kind, Content: content, Conversation: m.Conversation})
+		payload.Kind, payload.Content = kind, content
+		sealed, err := s.sealJSON(aad, payload)
 		if err != nil {
 			return err
 		}
-		sealed := s.aead.Seal(nil, nil, plain, memoryBinding(owner, id))
 		return tx.QueryRow(ctx, `UPDATE webchat.memories SET payload=$3,updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING updated_at`, owner, id, sealed).Scan(&m.Updated)
 	})
 	return m, err
 }
 
 func (s *store) memories(ctx context.Context, owner int64) ([]memoryEntry, error) {
-	result := []memoryEntry{}
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id,payload,created_at,updated_at FROM webchat.memories
-            WHERE owner_id=$1 ORDER BY updated_at DESC, id LIMIT $2`, owner, memoryStoreLimit)
-		if err != nil {
-			return err
+	return ownerRows(ctx, s, owner, `SELECT id,payload,created_at,updated_at FROM webchat.memories
+            WHERE owner_id=$1 ORDER BY updated_at DESC, id LIMIT $2`, func(row pgx.CollectableRow) (memoryEntry, error) {
+		var m memoryEntry
+		var data []byte
+		if err := row.Scan(&m.ID, &data, &m.Created, &m.Updated); err != nil {
+			return m, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var m memoryEntry
-			var payload []byte
-			if err := rows.Scan(&m.ID, &payload, &m.Created, &m.Updated); err != nil {
-				return err
-			}
-			plain, err := s.aead.Open(nil, nil, payload, memoryBinding(owner, m.ID))
-			if err != nil {
-				return err
-			}
-			var p memoryPayload
-			if err := json.Unmarshal(plain, &p); err != nil {
-				return err
-			}
-			m.Content, m.Conversation, m.Kind = p.Content, p.Conversation, memoryKind(p.Kind)
-			result = append(result, m)
-		}
-		return rows.Err()
-	})
-	return result, err
+		var p memoryPayload
+		err := s.openJSON(memoryBinding(owner, m.ID), data, &p)
+		m.Content, m.Conversation, m.Kind = p.Content, p.Conversation, memoryKind(p.Kind)
+		return m, err
+	}, memoryStoreLimit)
 }
 
 func (s *store) removeMemory(ctx context.Context, owner int64, id string) error {
-	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `DELETE FROM webchat.memories WHERE owner_id=$1 AND id=$2`, owner, id)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return errMissing
-		}
-		return nil
-	})
+	return s.deleteOwned(ctx, owner, id, "DELETE FROM webchat.memories WHERE owner_id=$1 AND id=$2")
 }
 
 // memoryTerms splits the question into matchable terms. Unsegmented CJK text
@@ -248,6 +216,17 @@ func memoryTerms(question string) []string {
 	return terms
 }
 
+func termScore(terms []string, text string) int {
+	text = strings.ToLower(text)
+	score := 0
+	for _, term := range terms {
+		if strings.Contains(text, term) {
+			score++
+		}
+	}
+	return score
+}
+
 // rankMemories scores entries by shared terms with the question and returns
 // the most relevant few, newest first on ties. No match means no injection.
 func rankMemories(entries []memoryEntry, question string, limit int) []memoryEntry {
@@ -261,13 +240,7 @@ func rankMemories(entries []memoryEntry, question string, limit int) []memoryEnt
 	}
 	var hits []scored
 	for _, e := range entries {
-		content := strings.ToLower(e.Content)
-		score := 0
-		for _, term := range terms {
-			if strings.Contains(content, term) {
-				score++
-			}
-		}
+		score := termScore(terms, e.Content)
 		if score > 0 {
 			hits = append(hits, scored{e, score})
 		}
@@ -278,12 +251,9 @@ func rankMemories(entries []memoryEntry, question string, limit int) []memoryEnt
 		}
 		return hits[i].entry.Created.After(hits[j].entry.Created)
 	})
-	result := []memoryEntry{}
-	for i, h := range hits {
-		if i >= limit {
-			break
-		}
-		result = append(result, h.entry)
+	result := make([]memoryEntry, min(len(hits), limit))
+	for i := range result {
+		result[i] = hits[i].entry
 	}
 	return result
 }
@@ -334,19 +304,6 @@ func memoryRecallRequested(question string) bool {
 	return false
 }
 
-func readMemoryBody(w http.ResponseWriter, r *http.Request, v any) error {
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" {
-		return errInvalid
-	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
-	dec.DisallowUnknownFields()
-	if dec.Decode(v) != nil || dec.Decode(new(any)) != io.EOF {
-		return errInvalid
-	}
-	return nil
-}
-
 func checkMemory(q memoryRequest) error {
 	q.Content = strings.TrimSpace(q.Content)
 	if !memoryContentOK(q.Content) || memoryKind(q.Kind) == "" || q.Conversation != "" && !validID.MatchString(q.Conversation) {
@@ -355,12 +312,8 @@ func checkMemory(q memoryRequest) error {
 	return nil
 }
 
-func (s *server) memories(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
+func (s *server) memories(w http.ResponseWriter, r *http.Request, owner int64) {
+	var err error
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	id := r.PathValue("id")
@@ -368,7 +321,7 @@ func (s *server) memories(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == "POST":
 		var q memoryRequest
-		if err = readMemoryBody(w, r, &q); err != nil {
+		if err = readJSON(w, r, 16<<10, &q); err != nil {
 			break
 		}
 		if err = checkMemory(q); err != nil {

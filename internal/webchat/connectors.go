@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -74,13 +73,9 @@ func newGooglePlugin(c Config, db grantStore) *googlePlugin {
 	}
 }
 
-func (s *server) connectorAPI(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil || r.Header.Get("X-Webchat-Session") == "" {
-		if err == nil {
-			err = errUnauthenticated
-		}
-		reply(w, status(err), nil)
+func (s *server) connectorAPI(w http.ResponseWriter, r *http.Request, owner int64) {
+	if r.Header.Get("X-Webchat-Session") == "" {
+		reply(w, http.StatusUnauthorized, nil)
 		return
 	}
 	g := s.googleApps
@@ -91,10 +86,8 @@ func (s *server) connectorAPI(w http.ResponseWriter, r *http.Request) {
 	op := r.PathValue("op")
 	var input connectorRequest
 	if r.Method == "POST" {
-		media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
-		d.DisallowUnknownFields()
-		if media != "application/json" || d.Decode(&input) != nil || d.Decode(new(any)) != io.EOF {
+		r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+		if !decodeBody(r, &input) {
 			reply(w, 400, nil)
 			return
 		}
@@ -109,6 +102,7 @@ func (s *server) connectorAPI(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, g.client)
 	var out any
+	var err error
 	if op == "alerts" {
 		out, err = s.watchMail(ctx, r, owner, input)
 	} else {

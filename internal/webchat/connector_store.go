@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -34,42 +33,29 @@ func connectionAAD(owner int64, id string) []byte {
 }
 
 func (s *store) connectionList(ctx context.Context, owner int64, id string) ([]grantRecord, error) {
-	var result []grantRecord
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, "SELECT id,payload,revision FROM webchat.google_connections WHERE owner_id=$1 AND ($2='' OR id=$2) ORDER BY id", owner, id)
-		if err != nil {
-			return err
+	return ownerRows(ctx, s, owner, `SELECT id,payload,revision FROM webchat.google_connections
+		WHERE owner_id=$1 AND ($2='' OR id=$2) ORDER BY id`, func(row pgx.CollectableRow) (grantRecord, error) {
+		var rec grantRecord
+		var key string
+		if err := row.Scan(&key, &rec.previous, &rec.revision); err != nil {
+			return rec, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var key string
-			var payload []byte
-			var rec grantRecord
-			if err := rows.Scan(&key, &payload, &rec.revision); err != nil {
-				return err
-			}
-			raw, err := s.aead.Open(nil, nil, payload, connectionAAD(owner, key))
-			if err != nil || json.Unmarshal(raw, &rec) != nil || rec.Account.ID != key || rec.Token == nil || rec.Epoch == "" {
-				return errDenied
-			}
-			rec.previous = payload
-			result = append(result, rec)
+		if s.openJSON(connectionAAD(owner, key), rec.previous, &rec) != nil || rec.Account.ID != key || rec.Token == nil || rec.Epoch == "" {
+			return rec, errDenied
 		}
-		return rows.Err()
-	})
-	return result, err
+		return rec, nil
+	}, id)
 }
 
 // Only an explicit OAuth finish can insert. A stale refresh can neither
 // resurrect a removed account nor overwrite a newer authorization. Compare
 // the original ciphertext too since revisions restart after remove + relink.
 func (s *store) saveConnection(ctx context.Context, owner int64, g grantRecord) error {
-	raw, err := json.Marshal(g)
+	id := g.Account.ID
+	payload, err := s.sealJSON(connectionAAD(owner, id), g)
 	if err != nil {
 		return err
 	}
-	id := g.Account.ID
-	payload := s.aead.Seal(nil, nil, raw, connectionAAD(owner, id))
 	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		if g.revision == 0 {
 			_, e := tx.Exec(ctx, `INSERT INTO webchat.google_connections(owner_id,id,payload) VALUES($1,$2,$3)

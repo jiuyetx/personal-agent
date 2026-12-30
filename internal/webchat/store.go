@@ -60,6 +60,7 @@ var (
 )
 
 type store struct {
+	barkOwner int64
 	db        *pgxpool.Pool
 	aead      cipher.AEAD
 	socialKey []byte
@@ -123,6 +124,38 @@ func (s *store) scoped(ctx context.Context, owner int64, fn func(pgx.Tx) error) 
 	})
 }
 
+// ownerRows binds the authenticated owner both to the RLS transaction
+// and to $1. CollectRows closes the cursor before the transaction ends.
+func ownerRows[T any](ctx context.Context, s *store, owner int64, sql string, scan pgx.RowToFunc[T], args ...any) ([]T, error) {
+	var out []T
+	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, sql, append([]any{owner}, args...)...)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, scan)
+		return err
+	})
+	return out, err
+}
+
+// Callers supply the original per-record binding, including the owner.
+func (s *store) sealJSON(aad []byte, v any) ([]byte, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return s.aead.Seal(nil, nil, data, aad), nil
+}
+
+func (s *store) openJSON(aad, sealed []byte, dst any) error {
+	data, err := s.aead.Open(nil, nil, sealed, aad)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dst)
+}
+
 // Use the first question, never the latest reply. No plaintext title column or
 // extra model call is needed, including for conversations created before this UI.
 var titleLinks = regexp.MustCompile(`!?\[([^\]\n]*)\]\([^\n)]*\)`)
@@ -148,35 +181,23 @@ func conversationTitle(question string) string {
 }
 
 func (s *store) list(ctx context.Context, owner int64) ([]conversation, error) {
-	result := []conversation{}
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT c.id,c.revision,c.updated_at,t.payload
+	return ownerRows(ctx, s, owner, `SELECT c.id,c.revision,c.updated_at,t.payload
             FROM webchat.conversations c
             JOIN webchat.turns t ON t.owner_id=c.owner_id AND t.conversation_id=c.id AND t.revision=1
-            WHERE c.owner_id=$1 ORDER BY c.updated_at DESC LIMIT 100`, owner)
-		if err != nil {
-			return err
+            WHERE c.owner_id=$1 ORDER BY c.updated_at DESC LIMIT 100`, func(row pgx.CollectableRow) (conversation, error) {
+		c := conversation{Title: "未命名对话"}
+		var payload []byte
+		if err := row.Scan(&c.ID, &c.Revision, &c.Updated, &payload); err != nil {
+			return c, err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var c conversation
-			var payload []byte
-			if err := rows.Scan(&c.ID, &c.Revision, &c.Updated, &payload); err != nil {
-				return err
-			}
-			plain, err := s.aead.Open(nil, nil, payload, binding(owner, c.ID, 1))
-			var first struct {
-				Question string `json:"question"`
-			}
-			c.Title = "未命名对话"
-			if err == nil && json.Unmarshal(plain, &first) == nil {
-				c.Title = conversationTitle(first.Question)
-			}
-			result = append(result, c)
+		var first struct {
+			Question string `json:"question"`
 		}
-		return rows.Err()
+		if s.openJSON(binding(owner, c.ID, 1), payload, &first) == nil {
+			c.Title = conversationTitle(first.Question)
+		}
+		return c, nil
 	})
-	return result, err
 }
 
 func binding(owner int64, id string, rev int64) []byte {
@@ -194,39 +215,34 @@ func (s *store) history(ctx context.Context, owner int64, id string, before int6
 }
 
 func (s *store) historyTx(ctx context.Context, tx pgx.Tx, owner int64, id string, before int64) ([]turn, error) {
-	result := []turn{}
+	result, err := s.turnRange(ctx, tx, owner, id, 0, before, contextWindow)
+	if err == nil && len(result) == 0 {
+		return nil, errMissing
+	}
+	return result, err
+}
+
+// Read the latest turns between two exclusive bounds, oldest first.
+// A zero upper bound means the current end of the conversation.
+func (s *store) turnRange(ctx context.Context, tx pgx.Tx, owner int64, id string, after, before int64, limit int) ([]turn, error) {
 	rows, err := tx.Query(ctx, `SELECT revision,payload FROM (
-            SELECT revision,payload FROM webchat.turns WHERE owner_id=$1 AND conversation_id=$2
-            AND ($3::bigint=0 OR revision<$3) ORDER BY revision DESC LIMIT 20
-            ) recent ORDER BY revision`, owner, id, before)
+		SELECT revision,payload FROM webchat.turns WHERE owner_id=$1 AND conversation_id=$2
+		AND revision>$3 AND ($4::bigint=0 OR revision<$4) ORDER BY revision DESC LIMIT $5
+	) recent ORDER BY revision`, owner, id, after, before, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (turn, error) {
 		var rev int64
 		var data []byte
-		if err := rows.Scan(&rev, &data); err != nil {
-			return nil, err
-		}
-		plain, err := s.aead.Open(nil, nil, data, binding(owner, id, rev))
-		if err != nil {
-			return nil, err
-		}
 		var t turn
-		if err := json.Unmarshal(plain, &t); err != nil {
-			return nil, err
+		if err := row.Scan(&rev, &data); err != nil {
+			return t, err
 		}
+		err := s.openJSON(binding(owner, id, rev), data, &t)
 		t.Revision = rev
-		result = append(result, t)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(result) == 0 {
-		return nil, errMissing
-	}
-	return result, nil
+		return t, err
+	})
 }
 
 // No transaction is held during inference. A concurrent append or delete
@@ -238,11 +254,10 @@ func (s *store) appendTurn(ctx context.Context, owner int64, id string, t turn) 
 }
 
 func (s *store) appendTurnTx(ctx context.Context, tx pgx.Tx, owner int64, id string, t turn) error {
-	plain, err := json.Marshal(t)
+	data, err := s.sealJSON(binding(owner, id, t.Revision), t)
 	if err != nil {
 		return err
 	}
-	data := s.aead.Seal(nil, nil, plain, binding(owner, id, t.Revision))
 	if t.Revision == 1 {
 		if _, err := tx.Exec(ctx, `INSERT INTO webchat.conversations(owner_id,id,revision) VALUES($1,$2,1)`, owner, id); err != nil {
 			return err
@@ -261,15 +276,18 @@ func (s *store) appendTurnTx(ctx context.Context, tx pgx.Tx, owner int64, id str
 	return err
 }
 
-func (s *store) remove(ctx context.Context, owner int64, id string) error {
+// deleteOwned requires a single row to match both owner and ID. A
+// different account's record is indistinguishable from an absent one.
+func (s *store) deleteOwned(ctx context.Context, owner int64, id, query string) error {
 	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `DELETE FROM webchat.conversations WHERE owner_id=$1 AND id=$2`, owner, id)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
+		tag, err := tx.Exec(ctx, query, owner, id)
+		if err == nil && tag.RowsAffected() != 1 {
 			return errMissing
 		}
-		return nil
+		return err
 	})
+}
+
+func (s *store) remove(ctx context.Context, owner int64, id string) error {
+	return s.deleteOwned(ctx, owner, id, "DELETE FROM webchat.conversations WHERE owner_id=$1 AND id=$2")
 }

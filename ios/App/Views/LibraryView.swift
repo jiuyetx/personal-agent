@@ -129,7 +129,7 @@ struct LibraryView: View {
                 TasksView(api: api, session: session, select: openConversation, focusID: task.id)
             }
             .sheet(item: $selectedGoal, onDismiss: { refreshID += 1 }) { goal in
-                GoalDetail(api: api, session: session, goal: goal, changed: {})
+                GoalDetail(api: api, session: session, goal: goal)
             }
             .sheet(isPresented: Binding(get: { reportID != nil }, set: { if !$0 { reportID = nil } })) {
                 if let reportID { WorkflowDetailView(api: api, session: session, id: reportID) }

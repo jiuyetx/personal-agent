@@ -31,24 +31,9 @@ var mailCategories = map[string]bool{
 const mailRuleLimit = 100
 
 func (s *store) mailRules(ctx context.Context, owner int64) ([]mailRuleRow, error) {
-	out := []mailRuleRow{}
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		// Oldest first: applyMailRules lets the newest correction win.
-		rows, err := tx.Query(ctx, "SELECT id,match,value,category,created_at FROM webchat.mail_rules WHERE owner_id=$1 ORDER BY created_at LIMIT 200", owner)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var r mailRuleRow
-			if err := rows.Scan(&r.ID, &r.Match, &r.Value, &r.Category, &r.Created); err != nil {
-				return err
-			}
-			out = append(out, r)
-		}
-		return rows.Err()
-	})
-	return out, err
+	// Oldest first: applyMailRules lets the newest correction win.
+	return ownerRows(ctx, s, owner, `SELECT id,match,value,category,created_at FROM webchat.mail_rules
+		WHERE owner_id=$1 ORDER BY created_at LIMIT 200`, pgx.RowToStructByPos[mailRuleRow])
 }
 
 func (s *store) addMailRule(ctx context.Context, owner int64, match, value, category string) (mailRuleRow, error) {
@@ -69,16 +54,7 @@ func (s *store) addMailRule(ctx context.Context, owner int64, match, value, cate
 }
 
 func (s *store) removeMailRule(ctx context.Context, owner int64, id string) error {
-	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, "DELETE FROM webchat.mail_rules WHERE owner_id=$1 AND id=$2", owner, id)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return errMissing
-		}
-		return nil
-	})
+	return s.deleteOwned(ctx, owner, id, "DELETE FROM webchat.mail_rules WHERE owner_id=$1 AND id=$2")
 }
 
 // senderAddress extracts a bare addr-spec from a From header for sender rules.
@@ -136,19 +112,8 @@ func checkMailRule(q mailRuleRequest) (match, value, category string, err error)
 }
 
 // mailRulesAPI serves GET/POST /v1/mail-rules and DELETE /v1/mail-rules/{id}.
-func (s *server) mailRulesAPI(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
+func (s *server) mailRulesAPI(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
+	var err error
 	id := r.PathValue("id")
 	var data any
 	switch {
@@ -156,8 +121,8 @@ func (s *server) mailRulesAPI(w http.ResponseWriter, r *http.Request) {
 		data, err = st.mailRules(ctx, owner)
 	case r.Method == "POST" && id == "":
 		var q mailRuleRequest
-		if !decodeBody(w, r, &q) {
-			return
+		if !decodeBody(r, &q) {
+			return nil, errInvalid
 		}
 		match, value, category, cerr := checkMailRule(q)
 		if cerr != nil {
@@ -172,11 +137,10 @@ func (s *server) mailRulesAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		err = st.removeMailRule(ctx, owner, id)
 		if err == nil {
-			w.WriteHeader(204)
-			return
+			return noContent{}, nil
 		}
 	default:
 		err = errInvalid
 	}
-	reply(w, status(err), data)
+	return data, err
 }

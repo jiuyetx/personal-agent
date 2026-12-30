@@ -172,6 +172,23 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
                 """#
             if request.httpMethod == "POST" {
                 body = "{}"
+            } else if url.host == "inline.example.org", Self.attempts.withLock({ $0["inline"] == 1 }) {
+                body = #"""
+                    {"conversation_id":"\#(id)","revision":3,"items":[\#(item),
+                     {"kind":"followup","target":"\#(trace)","at":1785578450000000,"followup":{"title":"工作完成"}},
+                     {"kind":"turn","target":"\#(trace)","at":1785578470000000,
+                      "turn":{"revision":2,"question":"旧会话","answer":"另一条消息"}},
+                     {"kind":"turn","target":"\#(id)","at":1785578600000000,
+                      "turn":{"revision":3,"question":"模拟面试","answer":"好的","choice":{"revision":2,"options":[2]}}}],
+                     "more":false,"after":"latest"}
+                    """#
+            } else if url.host == "delivery.example.org" && !params.contains(where: { $0.name == "anchor" }) {
+                body = #"""
+                    {"conversation_id":"\#(id)","revision":2,"items":[\#(item),
+                    {"kind":"followup","target":"\#(trace)","at":1785578600000000,
+                     "followup":{"title":"已完成","detail":"测试成果","outcome":"completed","target_kind":"workflow",
+                     "target":"\#(id)","options":[{"label":"提炼重点"}]}}],"more":false,"after":"latest"}
+                    """#
             } else if params.contains(where: { $0.name == "q" }) {
                 body = #"{"hits":[{"conversation_id":"\#(id)","title":"项目","field":"answer","snippet":"审批","revision":1}],"before":"search-cursor"}"#
             } else if params.contains(where: { $0.name == "before" }) {
@@ -200,6 +217,14 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         case "/v1/chat":
             type = "text/event-stream; charset=utf-8"
             switch url.host {
+            case "inline.example.org":
+                Self.attempts.withLock { $0["inline", default: 0] += 1 }
+                let data = Self.requestData(request)
+                let requestBody = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let choice = requestBody?["choice"] as? [String: Any]
+                if requestBody?["message"] as? String != "模拟面试" || choice?["options"] as? [Int] != [2] { code = 400 }
+                let receipt = #"{"conversation_id":"\#(id)","trace_id":"\#(trace)","revision":3,"choice":{"revision":2,"options":[2]},"suggestions":[{"kind":"decision","title":"先问项目"},{"kind":"decision","title":"先问技术"}]}"#
+                body = meta + chunk + "event: done\ndata: \(receipt)\n\n"
             case "resume.example.org":
                 let number = Self.attempts.withLock { counts in
                     let host = url.host ?? ""
@@ -624,6 +649,65 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
 }
 
 #if os(iOS)
+@Test @MainActor func inlineChoiceSendsOnceAndReopensOnTheCorrectMessage() async throws {
+    let api = client("inline")
+    let cache = TimelineCache(endpoint: api.endpoint)
+    cache.clear()
+    defer { cache.clear() }
+    let model = ChatViewModel(api: api, session: fixture)
+    await model.sync()
+    let source = try #require(model.items.first)
+    model.draft = "还没写完的草稿"
+    let choice = SuggestionChoice(revision: 2, options: [2])
+    model.send(choice: choice, selection: "模拟面试")
+    model.send(choice: choice, selection: "模拟面试")
+    #expect(model.selectedOptions(for: source) == [2])
+    #expect(model.question == "模拟面试")
+    try await waitUntil { !model.busy }
+    #expect(model.draft == "还没写完的草稿")
+    #expect(model.items.count == 2 && model.items.last?.turn?.question == "模拟面试")
+    #expect(model.items.last?.turn?.suggestions?.map(\.title) == ["先问项目", "先问技术"])
+    #expect(model.selectedOptions(for: source) == [2])
+    await model.sync()
+    let reopened = ChatViewModel(api: api, session: fixture)
+    #expect(reopened.items.count == 4)
+    #expect(reopened.selectedOptions(for: source) == [2])
+    let other = try #require(reopened.items.first { $0.target == trace && $0.kind == "turn" })
+    #expect(reopened.selectedOptions(for: other).isEmpty)
+}
+
+@Test @MainActor func failedChoiceClearsPendingCheckmarkAndKeepsDraft() async throws {
+    let model = ChatViewModel(api: client("busy"), session: fixture)
+    await model.sync()
+    let source = try #require(model.items.first)
+    model.draft = "接着写"
+    model.send(choice: .init(revision: 2, options: [1]), selection: "制定计划")
+    #expect(model.selectedOptions(for: source) == [1])
+    try await waitUntil { !model.busy }
+    #expect(model.problem != nil && model.selectedOptions(for: source).isEmpty)
+    #expect(model.draft == "接着写")
+}
+
+@Test @MainActor func deliverySurvivesReopeningWithoutDuplicatesOrLosingHistoryPosition() async throws {
+    let api = client("delivery")
+    let cache = TimelineCache(endpoint: api.endpoint)
+    defer { cache.clear() }
+    let model = ChatViewModel(api: api, session: fixture)
+    await model.sync()
+    let delivery = try #require(model.items.last)
+    #expect(delivery.isWorkDelivery && delivery.followup?.detail == "测试成果")
+    #expect(delivery.followup?.targetKind == "workflow" && delivery.followup?.options?.count == 1)
+    let reopened = ChatViewModel(api: api, session: fixture)
+    #expect(reopened.items.last == delivery)
+    await reopened.sync()
+    #expect(reopened.items.count == 2)
+    await reopened.locate(id)
+    await reopened.sync()
+    #expect(reopened.pendingDelivery && reopened.items.count == 1)
+    await reopened.sync(reset: true)
+    #expect(!reopened.pendingDelivery && reopened.items.last == delivery)
+}
+
 @Test @MainActor func historyPrependsWithoutReplacingLatestSuggestions() async throws {
     let api = client("timeline-history")
     let cache = TimelineCache(endpoint: api.endpoint)
@@ -661,6 +745,9 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
 
 #if os(iOS)
 @Test func pushRoutesOnlyToAnAllowedTimelineLocation() {
+    let url = URL(string: "personalagent://conversation/\(id)?revision=7")!
+    #expect(PushLocation(deliveryURL: url)?.revision == 7)
+    #expect(PushLocation(deliveryURL: URL(string: "personalagent://conversation/\(id)?revision=-1")!) == nil)
     #expect(PushLocation(payload: ["pa_kind": "turn", "pa_target": id, "pa_revision": 2])?.revision == 2)
     #expect(PushLocation(payload: ["pa_kind": "followup", "pa_target": id])?.target == id)
     #expect(PushLocation(payload: ["pa_kind": "turn", "pa_target": id]) == nil)

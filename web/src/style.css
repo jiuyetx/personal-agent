@@ -132,6 +132,21 @@ a { color: inherit }
 .pa-chat header button { flex: none }
 .pa-sidebar-open header button:last-child { visibility: hidden }
 .pa-chat button.pa-overlay { display: none }
+.pa-deliveries {
+  width: min(760px, 100% - 36px);
+  margin: 0 auto;
+  max-height: min(32vh, 300px);
+  overflow: auto;
+  flex: none;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.pa-deliveries details { padding: 9px 4px; border-bottom: 1px solid var(--edge) }
+.pa-deliveries summary { cursor: pointer; color: var(--accent); font-weight: 600 }
+.pa-deliveries time { float: right; color: var(--muted); font-size: 12px; font-weight: 400; margin: 2px 0 0 10px }
+.pa-deliveries p { margin: 6px 0; white-space: pre-wrap }
+.pa-chat .pa-deliveries button { color: var(--accent); font-size: 13px; padding: 2px 0 }
 .pa-workspace.pa-empty { justify-content: center; padding-bottom: 11vh; overflow-y: auto }
 .pa-column { width: min(760px, 100% - 56px); margin: 0 auto }
 .pa-welcome { text-align: center; margin: auto auto 22px }
@@ -179,6 +194,20 @@ a { color: inherit }
 .pa-question { align-self: flex-end; max-width: 87%; background: #e8eee8; border-radius: 19px 19px 3px 19px; padding: 11px 18px; margin: 0 }
 .pa-answer { display: flex; gap: 12px }
 .pa-answer > div { min-width: 0 }
+.pa-replies { display: grid; gap: 9px; margin-top: 12px; max-width: 540px }
+.pa-chat .pa-replies button {
+  justify-content: space-between;
+  padding: 10px 13px;
+  min-height: 44px;
+  border: 1px solid #87948e;
+  text-align: left;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.pa-replies small { display: block; margin-top: 4px; color: var(--muted) }
+.pa-chat .pa-replies button:disabled { border-style: dashed; color: var(--muted); opacity: 0.8; cursor: default }
+.pa-chat .pa-replies button[aria-pressed=true] { opacity: 1; color: inherit; border: 1.5px solid currentColor }
+.pa-replies svg { flex: none; padding: 3px; background: #202a2b; border-radius: 50%; color: white }
 .pa-actions { display: flex; gap: 4px; color: var(--muted); flex-wrap: wrap; margin: 6px 0 0 -6px }
 .pa-actions :is(button,a) { font-size: 12px; padding: 4px 6px; gap: 5px }
 .pa-chat .pa-error { color: #a64030; font-size: 14px; margin: 8px 0 }

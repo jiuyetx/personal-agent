@@ -18,16 +18,6 @@ func (c wechatChannel) pushReady() bool { return c.b.Token != "" }
 
 func (c wechatChannel) serve(ctx context.Context) error { return c.b.serve(ctx) }
 
-// acceptUpdate normalizes an iLink message into incoming. Non-message or
-// non-owner updates are dropped inside acceptAt.
-func (c wechatChannel) acceptUpdate(ctx context.Context, raw any) error {
-	m, ok := raw.(message)
-	if !ok {
-		return nil
-	}
-	return c.b.acceptAt(ctx, m, time.Now())
-}
-
 // send delivers one outbox segment as an object message; d.Token carries the
 // WeChat context_token so the reply lands in the right conversation.
 func (c wechatChannel) send(ctx context.Context, d delivery, text string) error {

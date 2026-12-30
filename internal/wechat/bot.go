@@ -93,7 +93,6 @@ type bot struct {
 	file string
 	app  *cli.App
 	tg   *tgRuntime
-	ch   channel
 }
 
 // pushReady reports whether proactive pushes (digest, dataops alerts) can
@@ -135,28 +134,38 @@ func (b *bot) save() error {
 	}
 	return os.Rename(f.Name(), b.file)
 }
-func Run(ctx context.Context, dir string, app *cli.App) error {
-	if e := os.MkdirAll(dir, 0700); e != nil {
-		return e
+
+// openBot loads state only while holding the channel's exclusive process lock.
+func openBot(dir, key, name string, app *cli.App) (*bot, *os.File, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, nil, err
 	}
-	lock, e := os.OpenFile(filepath.Join(dir, "wechat.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		return e
+	lock, err := os.OpenFile(filepath.Join(dir, key+".lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, nil, err
+	}
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		lock.Close()
+		return nil, nil, fmt.Errorf("已有%s进程，请先停止", name)
+	}
+	b := &bot{app: app, qualityEnabled: true, file: filepath.Join(dir, key+".json")}
+	raw, err := os.ReadFile(b.file)
+	if err == nil && json.Unmarshal(raw, &b.state) != nil {
+		err = fmt.Errorf("%s状态文件损坏", name)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		lock.Close()
+		return nil, nil, err
+	}
+	return b, lock, nil
+}
+
+func Run(ctx context.Context, dir string, app *cli.App) error {
+	b, lock, err := openBot(dir, "wechat", "微信", app)
+	if err != nil {
+		return err
 	}
 	defer lock.Close()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return errors.New("已有微信进程，请先停止")
-	}
-	b := bot{app: app, qualityEnabled: true, file: filepath.Join(dir, "wechat.json")}
-	b.ch = wechatChannel{b: &b}
-	raw, e := os.ReadFile(b.file)
-	if e == nil {
-		if json.Unmarshal(raw, &b.state) != nil {
-			return errors.New("微信状态文件损坏")
-		}
-	} else if !os.IsNotExist(e) {
-		return e
-	}
 	if app == nil {
 		a, e := login(ctx, dir)
 		if e != nil {
@@ -190,8 +199,13 @@ func Run(ctx context.Context, dir string, app *cli.App) error {
 		b.setProject(app.Project)
 	}
 	fmt.Println("微信个人助手已启动，仅处理绑定者私聊。Ctrl+C 停止。")
-	if mode == "serve" {
-		return b.startCloud(ctx, dir, app.Session.Store.(*postgres.Store), false)
+	return b.runConnected(ctx, dir, mode)
+}
+
+func (b *bot) runConnected(ctx context.Context, dir, mode string) error {
+	app := b.app
+	if mode == "serve" || mode == "check" {
+		return b.startCloud(ctx, dir, app.Session.Store.(*postgres.Store), mode == "check")
 	}
 	if e := b.startLearning(ctx, app.Session.Store.(*postgres.Store)); e != nil {
 		return e
@@ -241,7 +255,7 @@ type incoming struct {
 }
 
 func (b *bot) accept(ctx context.Context, m message) error {
-	return b.transport().acceptUpdate(ctx, m)
+	return b.acceptAt(ctx, m, time.Now())
 }
 
 func (b *bot) acceptAt(ctx context.Context, m message, now time.Time) error {
@@ -396,7 +410,52 @@ func (b *bot) flush(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// The event loop snapshots the cursor before starting each fetch. Only
+// apply runs on the loop and can advance the durable watermark.
+type poller[Cursor, Batch any] struct {
+	cursor    func() Cursor
+	fetch     func(context.Context, Cursor) (Batch, error)
+	apply     func(context.Context, Batch, time.Time) error
+	interval  time.Duration
+	authError error
+}
+
 func (b *bot) serve(ctx context.Context) error {
+	a := b.Account
+	return servePoll(ctx, b, poller[string, result]{
+		cursor: func() string { return b.Cursor },
+		fetch: func(ctx context.Context, cursor string) (result, error) {
+			return a.call(ctx, "getupdates", object{"get_updates_buf": cursor})
+		},
+		apply:     b.applyWeChat,
+		interval:  500 * time.Millisecond,
+		authError: expired,
+	})
+}
+
+func (b *bot) applyWeChat(ctx context.Context, r result, lastPoll time.Time) error {
+	for _, m := range r.Messages {
+		if e := b.accept(ctx, m); e != nil {
+			return e
+		}
+	}
+	// A poll watermark advances only after all messages in the batch
+	// were handled successfully. Coalesce empty polls to one write/min.
+	advance := r.Cursor != "" && b.Cursor != r.Cursor
+	if advance {
+		b.Cursor = r.Cursor
+	}
+	if b.qualityEnabled && (advance || lastPoll.Sub(b.LearningPollAt) >= time.Minute) {
+		b.LearningPollAt = lastPoll
+		advance = true
+	}
+	if advance {
+		return b.save()
+	}
+	return nil
+}
+
+func servePoll[Cursor, Batch any](ctx context.Context, b *bot, p poller[Cursor, Batch]) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stopGoogle, err := b.startGoogle(ctx)
@@ -411,12 +470,12 @@ func (b *bot) serve(ctx context.Context) error {
 		stopGoogle()
 	}()
 	// Only the event loop mutates state. Polling never blocks the reminder clock.
-	updates := make(chan result, 1)
+	updates := make(chan Batch, 1)
 	failures := make(chan error, 1)
-	a := b.Account
-	poll := func(cursor string) {
+	poll := func() {
+		cursor := p.cursor()
 		go func() {
-			r, e := a.call(ctx, "getupdates", object{"get_updates_buf": cursor})
+			r, e := p.fetch(ctx, cursor)
 			if e != nil {
 				failures <- e
 			} else {
@@ -424,7 +483,7 @@ func (b *bot) serve(ctx context.Context) error {
 			}
 		}()
 	}
-	poll(b.Cursor)
+	poll()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	var messages <-chan amqp.Delivery
@@ -495,7 +554,7 @@ func (b *bot) serve(ctx context.Context) error {
 			}
 		case <-health:
 			if time.Since(lastPoll) > 3*time.Minute {
-				return errors.New("微信轮询连续失败")
+				return fmt.Errorf("%s轮询连续失败", b.channelName())
 			}
 			if e := b.cloud.health(ctx); e != nil {
 				return e
@@ -513,40 +572,23 @@ func (b *bot) serve(ctx context.Context) error {
 				return e
 			}
 		case e := <-failures:
-			if errors.Is(e, expired) {
+			if errors.Is(e, p.authError) {
 				return e
 			}
-			fmt.Fprintln(os.Stderr, "微信轮询失败，将重试", e)
+			fmt.Fprintln(os.Stderr, b.channelName(), "轮询失败，将重试", e)
 			retry = time.After(delay)
 			delay = min(delay*2, time.Minute)
 		case <-retry:
-			poll(b.Cursor)
+			poll()
 			retry = nil
 		case r := <-updates:
 			lastPoll = time.Now()
 			notify("READY=1")
 			delay = time.Second
-			for _, m := range r.Messages {
-				if e := b.accept(ctx, m); e != nil {
-					return e
-				}
+			if err := p.apply(ctx, r, lastPoll); err != nil {
+				return err
 			}
-			// A poll watermark advances only after all messages in the batch
-			// were handled successfully. Coalesce empty polls to one write/min.
-			advance := r.Cursor != "" && b.Cursor != r.Cursor
-			if advance {
-				b.Cursor = r.Cursor
-			}
-			if b.qualityEnabled && (advance || lastPoll.Sub(b.LearningPollAt) >= time.Minute) {
-				b.LearningPollAt = lastPoll
-				advance = true
-			}
-			if advance {
-				if e := b.save(); e != nil {
-					return e
-				}
-			}
-			retry = time.After(500 * time.Millisecond)
+			retry = time.After(p.interval)
 		case <-tick.C:
 		}
 		now := time.Now()

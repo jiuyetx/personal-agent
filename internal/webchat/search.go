@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -81,13 +80,8 @@ func (s *store) search(ctx context.Context, owner int64, query string) ([]search
 				rows.Close()
 				return err
 			}
-			plain, err := s.aead.Open(nil, nil, payload, binding(owner, conv, rev))
-			if err != nil {
-				rows.Close()
-				return err
-			}
 			var t turn
-			if err := json.Unmarshal(plain, &t); err != nil {
+			if err := s.openJSON(binding(owner, conv, rev), payload, &t); err != nil {
 				rows.Close()
 				return err
 			}
@@ -137,12 +131,8 @@ func (s *store) search(ctx context.Context, owner int64, query string) ([]search
 			if err := trows.Scan(&conv, &payload); err != nil {
 				return err
 			}
-			plain, err := s.aead.Open(nil, nil, payload, binding(owner, conv, 1))
-			if err != nil {
-				return err
-			}
 			var t turn
-			if err := json.Unmarshal(plain, &t); err != nil {
+			if err := s.openJSON(binding(owner, conv, 1), payload, &t); err != nil {
 				return err
 			}
 			titles[conv] = conversationTitle(t.Question)
@@ -197,12 +187,8 @@ func (s *store) searchTimeline(ctx context.Context, owner int64, needle string, 
 			}
 			key.At = at.UnixMicro()
 			previous = key
-			plain, err := s.aead.Open(nil, nil, sealed, binding(owner, key.ID, key.Revision))
-			if err != nil {
-				return err
-			}
 			var value turn
-			if err := json.Unmarshal(plain, &value); err != nil {
+			if err := s.openJSON(binding(owner, key.ID, key.Revision), sealed, &value); err != nil {
 				return err
 			}
 			field := "question"

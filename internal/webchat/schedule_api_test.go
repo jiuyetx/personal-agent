@@ -45,6 +45,13 @@ func checkScheduleAPI(t *testing.T, db *store) {
 	if err := json.Unmarshal(list.Body.Bytes(), &tasks); err != nil || len(tasks) != 1 {
 		t.Fatal("list decode", err)
 	}
+	listed := runTool(t, s.scheduleTools(owner, task.Conv), "schedule_list", "{}")
+	if !strings.Contains(listed, task.ID) || !strings.Contains(listed, task.Text) {
+		t.Fatal("schedule_list missing task or text", listed)
+	}
+	if got := runTool(t, s.scheduleTools(owner+1, task.Conv), "schedule_list", "{}"); got != "No scheduled tasks." {
+		t.Fatal("cross-owner schedule_list", got)
+	}
 	// Another owner sees and controls nothing.
 	if got := call("GET", "/v1/scheduled", "", other); got.Code != 200 || strings.Contains(got.Body.String(), "喝水") {
 		t.Fatal("cross-owner list", got.Body)

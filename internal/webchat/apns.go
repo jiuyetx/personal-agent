@@ -93,6 +93,17 @@ const (
 	pushRejected
 )
 
+func pushBody(outcome string) string {
+	switch outcome {
+	case "completed", "executed":
+		return "工作已完成，打开对话查看结果"
+	case "failed", "expired", "uncertain":
+		return "有一项工作需要你查看"
+	default:
+		return "对话有一条新进展"
+	}
+}
+
 func (a *apnsClient) deliver(ctx context.Context, token, mode, event string, data agentEvent, now time.Time) pushOutcome {
 	bearer, err := a.authToken(now)
 	if err != nil {
@@ -107,7 +118,7 @@ func (a *apnsClient) deliver(ctx context.Context, token, mode, event string, dat
 	}
 	// Only the destination ID is transmitted to Apple. No private excerpts.
 	payload, _ := json.Marshal(map[string]any{
-		"aps":       map[string]any{"alert": map[string]string{"title": "Personal Agent", "body": "对话有一条新进展"}, "sound": "default"},
+		"aps":       map[string]any{"alert": map[string]string{"title": "Personal Agent", "body": pushBody(data.Outcome)}, "sound": "default"},
 		"pa_target": data.Target, "pa_kind": data.TargetKind, "pa_revision": data.Revision,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, host+"/3/device/"+token, bytes.NewReader(payload))
@@ -161,39 +172,26 @@ func pushBinding(owner int64, id string) []byte {
 	return fmt.Appendf(nil, "webchat/apns/v1/%d/%s", owner, id)
 }
 
-func (s *server) pushAPI(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-	defer cancel()
+func (s *server) pushAPI(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
+	var err error
 	if r.Method == http.MethodPost {
 		var q struct {
 			Token  string
 			Mode   string
 			Action string
 		}
-		if !readV2Body(w, r, &q) {
-			return
+		if !decodeBody(r, &q) {
+			return nil, errInvalid
 		}
 		if q.Action == "remove" && q.Token == "" && q.Mode == "" {
 			err = st.scoped(ctx, owner, func(tx pgx.Tx) error {
 				_, err := tx.Exec(ctx, "DELETE FROM webchat.push_devices WHERE owner_id=$1 AND session_digest=$2", owner, s.auth.requestDigest(r))
 				return err
 			})
-			reply(w, status(err), map[string]bool{"available": s.apns != nil})
-			return
+			return map[string]bool{"available": s.apns != nil}, err
 		}
 		if !apnsTokenOK(q.Token) || (q.Mode != "sandbox" && q.Mode != "production") || (q.Action != "register" && q.Action != "remove") {
-			reply(w, 400, nil)
-			return
+			return nil, errInvalid
 		}
 		id := deviceID(q.Token, q.Mode)
 		err = st.scoped(ctx, owner, func(tx pgx.Tx) error {
@@ -209,38 +207,15 @@ func (s *server) pushAPI(w http.ResponseWriter, r *http.Request) {
 			return err
 		})
 		if err != nil {
-			reply(w, status(err), nil)
-			return
+			return nil, err
 		}
 	}
-	reply(w, 200, map[string]bool{"available": s.apns != nil})
+	return map[string]bool{"available": s.apns != nil, "bark": owner > 0 && owner == st.barkOwner}, nil
 }
 
 type pushRef struct {
 	owner         int64
 	event, device string
-}
-
-func (s *server) startPushes(st *store) func() {
-	if s.apns == nil {
-		return func() {}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(12 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				s.pushTick(ctx, st)
-			}
-		}
-	}()
-	return func() { cancel(); <-done }
 }
 
 func (s *server) pushTick(ctx context.Context, st *store) {

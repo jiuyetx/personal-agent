@@ -379,10 +379,7 @@ func (s *server) summarizeDigest(ctx context.Context, owner int64, items []diges
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	ctx = observe.New(ctx, "web", randomID(), time.Now())
-	answer, err := s.modelRound(ctx, owner, "primary", "mail", len(body), false, nil, func(sub context.Context) (string, int, error) {
-		text, e := s.model.complete(sub, body, nil)
-		return text, len(text), e
-	})
+	answer, err := s.completeBody(ctx, owner, "primary", "mail", body, false)
 	if err != nil {
 		return "", err
 	}

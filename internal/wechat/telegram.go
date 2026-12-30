@@ -14,14 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	amqp "github.com/rabbitmq/amqp091-go"
-	"personal-agent/internal/chat"
 	"personal-agent/internal/cli"
-	"personal-agent/internal/planner"
-	"personal-agent/internal/postgres"
 )
 
 // Telegram is a second channel on the same assistant core: identical
@@ -307,28 +302,12 @@ func RunTelegram(ctx context.Context, dir string, app *cli.App) error {
 	if app == nil || app.Session.Store == nil {
 		return errors.New("telegram serve 需要持久模式（PostgreSQL 会话）")
 	}
-	if e := os.MkdirAll(dir, 0700); e != nil {
-		return e
-	}
-	lock, e := os.OpenFile(filepath.Join(dir, "telegram.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		return e
+	b, lock, err := openBot(dir, "telegram", "Telegram", app)
+	if err != nil {
+		return err
 	}
 	defer lock.Close()
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return errors.New("已有 Telegram 进程，请先停止")
-	}
-	b := bot{app: app, qualityEnabled: true, file: filepath.Join(dir, "telegram.json")}
 	b.tg = &tgRuntime{api: "https://api.telegram.org", client: &http.Client{Timeout: 45 * time.Second}, mu: make(chan struct{}, 1)}
-	b.ch = tgChannel{b: &b}
-	raw, e := os.ReadFile(b.file)
-	if e == nil {
-		if json.Unmarshal(raw, &b.state) != nil {
-			return errors.New("Telegram 状态文件损坏")
-		}
-	} else if !os.IsNotExist(e) {
-		return e
-	}
 	if b.TG == nil {
 		b.TG = &tgIdentity{}
 	}
@@ -349,20 +328,7 @@ func RunTelegram(ctx context.Context, dir string, app *cli.App) error {
 		b.setProject(app.Project)
 	}
 	fmt.Println("Telegram 个人助手已启动，仅处理绑定私聊。Ctrl+C 停止。")
-	mode := os.Getenv("PA_CLOUD")
-	if mode == "check" || mode == "serve" {
-		return b.startCloud(ctx, dir, app.Session.Store.(*postgres.Store), mode == "check")
-	}
-	if e := b.startLearning(ctx, app.Session.Store.(*postgres.Store)); e != nil {
-		return e
-	}
-	if app.Project != "" && b.Project != app.Project {
-		b.setProject(app.Project)
-		if e := b.save(); e != nil {
-			return e
-		}
-	}
-	return b.transport().serve(ctx)
+	return b.runConnected(ctx, dir, os.Getenv("PA_CLOUD"))
 }
 
 func (b *bot) tgOffset() int64 {
@@ -407,209 +373,29 @@ func (b *bot) handleTGUpdate(ctx context.Context, u tgUpdate) error {
 	return b.acceptTG(ctx, u, time.Now())
 }
 
-type tgPoll struct {
-	updates []tgUpdate
+func (b *bot) serveTG(ctx context.Context) error {
+	return servePoll(ctx, b, poller[int64, []tgUpdate]{
+		cursor:    b.tgOffset,
+		fetch:     b.tg.getUpdates,
+		apply:     b.applyTelegram,
+		interval:  300 * time.Millisecond,
+		authError: errTGAuth,
+	})
 }
 
-// serveTG mirrors serve: one event loop owns all state; the poll, the cloud
-// worker and the reminder clock never block each other.
-func (b *bot) serveTG(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stopGoogle, err := b.startGoogle(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		cancel()
-		if b.googleWorker.busy {
-			<-b.googleWorker.done
-		}
-		stopGoogle()
-	}()
-	results := make(chan tgPoll, 1)
-	failures := make(chan error, 1)
-	poll := func(offset int64) {
-		go func() {
-			list, e := b.tg.getUpdates(ctx, offset)
-			if e != nil {
-				failures <- e
-			} else {
-				results <- tgPoll{list}
-			}
-		}()
-	}
-	poll(b.tgOffset())
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	var messages <-chan amqp.Delivery
-	var finished <-chan response
-	var health <-chan time.Time
-	if b.cloud != nil {
-		timer := time.NewTicker(15 * time.Second)
-		defer timer.Stop()
-		health = timer.C
-		messages = b.cloud.stream
-		finished = b.cloud.done
-		defer func() {
-			cancel()
-			if b.cloud.busy {
-				<-finished
-			}
-		}()
-	}
-	lastPoll := time.Now()
-	archived := make(chan receipt, 1)
-	writing := false
-	auditResults := make(chan string, 1)
-	auditing := false
-	var nextAudit time.Time
-	defer func() {
-		cancel()
-		if auditing {
-			<-auditResults
-		}
-	}()
-	var retry <-chan time.Time
-	delay := time.Second
-	flows := newFlowWorkers()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case reply := <-b.googleWorker.done:
-			if err := b.googleFinish(ctx, reply); err != nil {
-				return err
-			}
-		case reply := <-flows.done:
-			flows.stop(reply.claim)
-			if err := b.finishWorkflow(ctx, reply, time.Now()); err != nil {
-				return err
-			}
-		case r := <-b.cronDone:
-			b.cronFinish(r)
-			if e := b.save(); e != nil {
-				return e
-			}
-		case result := <-auditResults:
-			auditing = false
-			now := time.Now()
-			if result == "" {
-				nextAudit = now.Add(time.Hour)
-				break
-			}
-			b.Digest.Audit, b.Digest.AuditAt = result, now
-			if e := b.save(); e != nil {
-				return e
-			}
-		case result := <-archived:
-			writing = false
-			b.completeArchive(result, time.Now())
-			if e := b.save(); e != nil {
-				return e
-			}
-		case <-health:
-			if time.Since(lastPoll) > 3*time.Minute {
-				return errors.New("Telegram 轮询连续失败")
-			}
-			if e := b.cloud.health(ctx); e != nil {
-				return e
-			}
-			notify("WATCHDOG=1")
-		case msg, ok := <-messages:
-			if !ok {
-				return errors.New("RabbitMQ 消费中断")
-			}
-			if e := b.dispatch(ctx, msg); e != nil {
-				return e
-			}
-		case r := <-finished:
-			if e := b.finish(r); e != nil {
-				return e
-			}
-		case e := <-failures:
-			if errors.Is(e, errTGAuth) {
-				return e
-			}
-			fmt.Fprintln(os.Stderr, "Telegram 轮询失败，将重试", e)
-			retry = time.After(delay)
-			delay = min(delay*2, time.Minute)
-		case <-retry:
-			poll(b.tgOffset())
-			retry = nil
-		case res := <-results:
-			lastPoll = time.Now()
-			notify("READY=1")
-			delay = time.Second
-			before := b.tgOffset()
-			for _, u := range res.updates {
-				if e := b.transport().acceptUpdate(ctx, u); e != nil {
-					return e
-				}
-			}
-			// Like the WeChat cursor, the update watermark advances only
-			// after the whole batch succeeded; a mid-batch failure refetches
-			// and Seen deduplicates the replay.
-			if n := len(res.updates); n > 0 && b.TG != nil {
-				b.TG.Offset = res.updates[n-1].UpdateID + 1
-			}
-			if b.tgOffset() != before {
-				if e := b.save(); e != nil {
-					return e
-				}
-			}
-			retry = time.After(300 * time.Millisecond)
-		case <-tick.C:
-		}
-		now := time.Now()
-		if b.cloud != nil && !auditing && !now.Before(nextAudit) && now.Sub(b.Digest.AuditAt) >= 7*24*time.Hour {
-			auditing = true
-			go func() {
-				result, e := b.cloud.db.MemoryAudit(ctx)
-				if e != nil {
-					result = ""
-				}
-				auditResults <- result
-			}()
-		}
-		b.googleNext(ctx, now)
-		qualityChecked := b.sweepDataOps(ctx, now)
-		changed := b.due(now)
-		cronChanged := b.cronDue(ctx, now)
-		expiredTools := b.Actions.Expire(now)
-		if b.digestDue(now) || changed || cronChanged || qualityChecked || expiredTools {
-			if e := b.save(); e != nil {
-				return e
-			}
-		}
-		if err := flows.advance(ctx, b, now); err != nil {
+func (b *bot) applyTelegram(ctx context.Context, updates []tgUpdate, _ time.Time) error {
+	before := b.tgOffset()
+	for _, u := range updates {
+		if err := b.handleTGUpdate(ctx, u); err != nil {
 			return err
 		}
-		if !writing {
-			if doc, ok := b.nextArchive(now); ok {
-				writing = true
-				model := b.app.Session.Model
-				go func() {
-					var err error
-					if remote, ok := model.(chat.Bridge); ok {
-						err = planner.Deliver(ctx, remote, doc)
-					} else {
-						home, e := os.UserHomeDir()
-						if e != nil {
-							err = e
-						} else {
-							err = planner.Save(filepath.Join(home, "wiki"), doc)
-						}
-					}
-					archived <- receipt{doc.ID, err}
-				}()
-			}
-		}
-		if e := b.flush(ctx, now); e != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return e
-		}
 	}
+	// A partial batch must be fetched again. Seen deduplicates the replay.
+	if n := len(updates); n > 0 && b.TG != nil {
+		b.TG.Offset = updates[n-1].UpdateID + 1
+	}
+	if b.tgOffset() != before {
+		return b.save()
+	}
+	return nil
 }

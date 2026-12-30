@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -56,20 +55,7 @@ func actionBinding(owner int64, id string) []byte {
 }
 
 func (s *store) actionSeal(owner int64, id string, p actionPayload) ([]byte, error) {
-	plain, err := json.Marshal(p)
-	if err != nil {
-		return nil, err
-	}
-	return s.aead.Seal(nil, nil, plain, actionBinding(owner, id)), nil
-}
-
-func (s *store) actionOpen(owner int64, id string, sealed []byte) (actionPayload, error) {
-	var p actionPayload
-	plain, err := s.aead.Open(nil, nil, sealed, actionBinding(owner, id))
-	if err != nil {
-		return p, err
-	}
-	return p, json.Unmarshal(plain, &p)
+	return s.sealJSON(actionBinding(owner, id), p)
 }
 
 const actionFields = "id,kind,status,summary,source,created_at,decided_at"
@@ -96,40 +82,28 @@ func (s *store) actionCreate(ctx context.Context, owner int64, id, kind, summary
 }
 
 // actionList returns the newest actions with receipts opened for display.
-func (s *store) actionList(ctx context.Context, owner int64) ([]actionRow, []actionReceipt, error) {
-	var rows []actionRow
-	var receipts [][]byte
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		q, err := tx.Query(ctx, "SELECT "+actionFields+",receipt FROM webchat.actions WHERE owner_id=$1 ORDER BY (status='pending') DESC, created_at DESC, id LIMIT 100", owner)
-		if err != nil {
-			return err
+func (s *store) actionList(ctx context.Context, owner int64) ([]apiAction, error) {
+	return ownerRows(ctx, s, owner, `SELECT `+actionFields+`,receipt FROM webchat.actions
+		WHERE owner_id=$1 ORDER BY (status='pending') DESC, created_at DESC, id LIMIT 100`, func(row pgx.CollectableRow) (apiAction, error) {
+		var x actionRow
+		var sealed []byte
+		if err := row.Scan(&x.ID, &x.Kind, &x.Status, &x.Summary, &x.Source, &x.Created, &x.Decided, &sealed); err != nil {
+			return apiAction{}, err
 		}
-		defer q.Close()
-		for q.Next() {
-			var x actionRow
-			var sealed []byte
-			if err := q.Scan(&x.ID, &x.Kind, &x.Status, &x.Summary, &x.Source, &x.Created, &x.Decided, &sealed); err != nil {
-				return err
-			}
-			rows = append(rows, x)
-			receipts = append(receipts, sealed)
+		receipt := s.actionReceipt(owner, x.ID, sealed)
+		if receipt != nil && !receipt.OK && receipt.Detail == "" && receipt.Error == "" && len(receipt.Conflicts) == 0 {
+			receipt = nil
 		}
-		return q.Err()
+		return apiActionOf(x, receipt), nil
 	})
-	if err != nil {
-		return nil, nil, err
+}
+
+func (s *store) actionReceipt(owner int64, id string, sealed []byte) *actionReceipt {
+	var r actionReceipt
+	if len(sealed) == 0 || s.openJSON(actionBinding(owner, id), sealed, &r) != nil {
+		return nil
 	}
-	out := make([]actionReceipt, len(rows))
-	for i, sealed := range receipts {
-		if len(sealed) == 0 {
-			continue
-		}
-		plain, err := s.aead.Open(nil, nil, sealed, actionBinding(owner, rows[i].ID))
-		if err == nil {
-			_ = json.Unmarshal(plain, &out[i])
-		}
-	}
-	return rows, out, nil
+	return &r
 }
 
 // actionGet loads one action with its decrypted payload and receipt.
@@ -146,42 +120,30 @@ func (s *store) actionGet(ctx context.Context, owner int64, id string) (actionRo
 	if err != nil {
 		return x, actionPayload{}, nil, err
 	}
-	p, err := s.actionOpen(owner, id, psealed)
-	if err != nil {
+	var p actionPayload
+	if err := s.openJSON(actionBinding(owner, id), psealed, &p); err != nil {
 		return x, actionPayload{}, nil, err
 	}
-	var receipt *actionReceipt
-	if len(rsealed) > 0 {
-		if plain, err := s.aead.Open(nil, nil, rsealed, actionBinding(owner, id)); err == nil {
-			var r actionReceipt
-			if json.Unmarshal(plain, &r) == nil {
-				receipt = &r
-			}
-		}
-	}
-	return x, p, receipt, nil
+	return x, p, s.actionReceipt(owner, id, rsealed), nil
 }
 
 // A durable pending → executing claim happens before any external write.
 // A stopped process leaves an unresolved claim, which must never be replayed.
 func (s *store) actionTransition(ctx context.Context, owner int64, id, from, to string, receipt []byte) error {
 	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE webchat.actions SET status=$3, receipt=$4, decided_at=now()
-			WHERE owner_id=$1 AND id=$2 AND status=$5`, owner, id, to, receipt, from)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
+		var summary string
+		err := tx.QueryRow(ctx, `UPDATE webchat.actions SET status=$3, receipt=$4, decided_at=now()
+			WHERE owner_id=$1 AND id=$2 AND status=$5 RETURNING summary`, owner, id, to, receipt, from).Scan(&summary)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return errConflict
 		}
-		return nil
+		if err != nil || from != "executing" {
+			return err
+		}
+		return s.workReceipt(ctx, tx, owner, id, actionOutcome(id, summary, to))
 	})
 }
 
 func (s *store) actionSealReceipt(owner int64, id string, r actionReceipt) ([]byte, error) {
-	plain, err := json.Marshal(r)
-	if err != nil {
-		return nil, err
-	}
-	return s.aead.Seal(nil, nil, plain, actionBinding(owner, id)), nil
+	return s.sealJSON(actionBinding(owner, id), r)
 }

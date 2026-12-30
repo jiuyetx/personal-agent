@@ -13,6 +13,9 @@ async function mockChat(context) {
     if (!state.session) return route.fulfill({status:401})
     if (path === '/v1/session') return route.fulfill({json:state.session})
     if (req.headers()['x-webchat-session'] !== state.session.session_id) return route.fulfill({status:401})
+    if (path === '/v1/timeline' && new URL(req.url()).searchParams.get('include') === 'work') {
+      return route.fulfill({json:state.deliveries || []})
+    }
     if (path === '/v1/conversations') {
       return route.fulfill({json: state.history.length ? [{
         conversation_id:id, title:state.history[0].question, updated_at:'2026-12-01T12:04:03Z', revision:state.history.length,
@@ -26,7 +29,8 @@ async function mockChat(context) {
       return route.fulfill({json:state.history})
     }
     if (path !== '/v1/chat') return route.fulfill({status:404})
-    const { message, conversation_id } = req.postDataJSON()
+    const { message, conversation_id, autonomy, choice } = req.postDataJSON()
+    if (state.session.work_updates) expect(autonomy).toBe(true)
     expect(req.headers().accept).toBe('text/event-stream')
     if (state.history.length) expect(conversation_id).toBe(id)
     if (message === 'stop') {
@@ -39,10 +43,11 @@ async function mockChat(context) {
     }
     const answer = '测试回答，<img src=x onerror=alert(1)>。'
     const revision = state.history.length + 1
-    state.history.push({ question:message, answer, revision })
+    const suggestions = revision === 1 ? state.options : undefined
+    state.history.push({ question:message, answer, revision, suggestions, choice })
     return route.fulfill({
       contentType:'text/event-stream',
-      body:frame('meta',meta) + frame('delta',{text:answer}) + frame('done',{...meta,revision}),
+      body:frame('meta',meta) + frame('delta',{text:answer}) + frame('done',{...meta,revision,suggestions,choice}),
     })
   })
   await context.route('**/auth/logout', route => {
@@ -118,4 +123,48 @@ test('mobile login and operator-only navigation', async ({ context, page }) => {
   await expect(page.locator('.pa-thread-title')).toHaveText('手机')
   await expect(page.getByText('请求链路')).toHaveCount(0)
   expect(await page.evaluate(() => document.body.scrollWidth)).toBeLessThanOrEqual(390)
+})
+
+test('work is visible after reopening chat and keeps the current draft', async ({ context, page }) => {
+  const state = await mockChat(context)
+  state.session = {...sessionA, work_updates: true}
+  await page.goto('/chat')
+  await send(page, '请在后台帮我整理面试清单')
+  await expect(page.getByText(/测试回答/)).toBeVisible()
+  state.deliveries = [{target:id, at:1785578600000000, followup:{
+    title:'已完成 · 面试清单', detail:'第一项 <img src=x>', target_kind:'workflow', target:id, outcome:'completed',
+  }}]
+  await page.reload()
+  const updates = page.getByRole('region', {name:'最近的工作结果'})
+  await expect(updates.getByText('第一项 <img src=x>')).toBeVisible()
+  await expect(updates.locator('img')).toHaveCount(0)
+  await page.getByRole('textbox').fill('接着做下一步')
+  await updates.locator('summary').click()
+  await expect(page.getByRole('textbox')).toHaveValue('接着做下一步')
+  await expect(updates.locator('details')).toHaveCount(1)
+})
+
+test('tap a proposed reply once, keep the draft and show the decision in history', async ({ context, page }) => {
+  const state = await mockChat(context)
+  state.session = {...sessionA, work_updates:true}
+  const first = '我从 App 发，你帮我准备文案'
+  const second = '先按原来的方式，帮我准备网页版文案'
+  state.options = [{kind:'decision', title:first}, {kind:'decision', title:second}]
+  await page.setViewportSize({width:390, height:844})
+  await page.goto('/chat')
+  await send(page, '我怎么选？')
+  const replies = page.getByRole('group', {name:'建议回复'})
+  await expect(replies.getByRole('button')).toHaveCount(2)
+  await page.getByRole('textbox').fill('我的草稿')
+  await replies.getByRole('button', {name:second}).click()
+  await expect(page.locator('.pa-question').last()).toHaveText(second)
+  await expect(page.getByRole('textbox')).toHaveValue('我的草稿')
+  await expect(page.getByLabel('停止生成')).toHaveCount(0)
+  expect(state.history).toHaveLength(2)
+  expect(state.history[1].choice).toEqual({revision:1, options:[2]})
+  await page.reload()
+  await page.getByRole('button', {name:'打开导航'}).click()
+  await page.getByText('2 轮').click()
+  await expect(replies.getByRole('button', {name:second})).toHaveAttribute('aria-pressed','true')
+  await expect(replies.getByRole('button', {name:first})).toBeDisabled()
 })

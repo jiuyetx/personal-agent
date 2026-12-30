@@ -11,6 +11,7 @@ final class ChatViewModel {
     private(set) var focusID: String?
     private(set) var focusVersion = 0
     private(set) var awayFromLatest = false
+    private(set) var pendingDelivery = false
     private(set) var paging = false
     private(set) var timelineProblem: String?
     private(set) var hasLoaded = false
@@ -18,6 +19,23 @@ final class ChatViewModel {
     private var after: String?
     private var syncing = false
     private var sendVersion = 0
+    private var pendingChoice: SuggestionChoice?
+    private var pendingFollowup: FollowupChoice?
+    private var selections: [String: Set<Int>] = [:]
+
+    // A choice is stored on the next turn, which may be separated from its
+    // source by work notifications. Revisions are unique only within a thread.
+    func selectedOptions(for item: TimelineItem) -> Set<Int> {
+        if let update = item.followup {
+            let index = pendingFollowup?.id == item.target ? pendingFollowup?.option : update.selected
+            return index.map { $0 > 0 ? [$0] : [] } ?? []
+        }
+        if let pendingChoice, item.target == conversationID, item.turn?.revision == pendingChoice.revision {
+            return Set(pendingChoice.options ?? [])
+        }
+        return selections[item.id] ?? []
+    }
+
     private var uncertain: (message: String, revision: Int)?
     var hasEarlier: Bool { before != nil }
     private(set) var conversationID: String?
@@ -103,6 +121,8 @@ final class ChatViewModel {
         if !isChoice { draft = "" }
         uncertain = nil
         question = message
+        pendingChoice = choice
+        pendingFollowup = followup
         partial = ""
         problem = nil
         generating = true
@@ -111,6 +131,8 @@ final class ChatViewModel {
         task = Task { [self] in
             defer {
                 generating = false
+                pendingChoice = nil
+                pendingFollowup = nil
                 question = ""
                 partial = ""
                 task = nil
@@ -134,7 +156,8 @@ final class ChatViewModel {
                 if !awayFromLatest {
                     let row = TimelineItem(kind: "turn", target: receipt.conversationId,
                                            at: Int64(Date.now.timeIntervalSince1970 * 1_000_000),
-                                           turn: .init(revision: receipt.revision, question: message, answer: partial, choice: choice))
+                                           turn: .init(revision: receipt.revision, question: message, answer: partial,
+                                                       suggestions: receipt.suggestions, choice: receipt.choice ?? choice))
                     // A sync already holding the committed item may include its suggestions.
                     if !items.contains(where: { $0.id == row.id }) { merge([row]) }
                 }
@@ -210,11 +233,17 @@ final class ChatViewModel {
                 }
                 accept(latest, replaces: reset || after == nil)
                 awayFromLatest = false
+                pendingDelivery = false
                 if reset { focus("end") }
             } else {
                 conversationID = latest.conversationId
                 revision = latest.revision
                 let displayed = Set(items.map(\.id))
+                if let last = items.last {
+                    pendingDelivery = latest.items.contains {
+                        $0.isWorkDelivery && !displayed.contains($0.id) && TimelineItem.chronological(last, $0)
+                    }
+                }
                 merge(latest.items.filter { displayed.contains($0.id) })
             }
             TimelineCache(endpoint: api.endpoint).save(latest, session: session)
@@ -253,6 +282,7 @@ final class ChatViewModel {
             if let cursor = page.after { self.after = cursor }
             revision = page.revision
             awayFromLatest = page.more
+            if !page.more { pendingDelivery = false }
             timelineProblem = nil
         } catch {
             if !Task.isCancelled { reportTimeline(error) }
@@ -273,6 +303,7 @@ final class ChatViewModel {
             try Task.checkCancellation()
             accept(page, replaces: true)
             awayFromLatest = true
+            pendingDelivery = false
             timelineProblem = nil
             if let item = page.items.last(where: { $0.target == id &&
                 (page.focusRevision == nil || $0.turn?.revision == page.focusRevision) }) {
@@ -332,6 +363,13 @@ final class ChatViewModel {
 
     private func updateItems(_ updated: [TimelineItem]) {
         guard updated != items else { return }
+        var selected: [String: Set<Int>] = [:]
+        for item in updated {
+            guard let turn = item.turn, let choice = turn.choice, let options = choice.options,
+                  choice.revision == turn.revision - 1 else { continue }
+            selected[TimelineItem.key("turn", item.target, choice.revision)] = Set(options)
+        }
+        selections = selected
         var headers: Set<String> = []
         if let first = updated.first { headers.insert(first.id) }
         for (previous, item) in zip(updated, updated.dropFirst()) {

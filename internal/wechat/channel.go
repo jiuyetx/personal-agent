@@ -19,9 +19,6 @@ type channel interface {
 	pushReady() bool
 	// serve runs the channel's poll loop and event loop.
 	serve(ctx context.Context) error
-	// acceptUpdate normalizes one raw transport update and routes it through
-	// the shared inbound pipeline (Seen dedup, markSeen, command routing).
-	acceptUpdate(ctx context.Context, raw any) error
 	// send delivers one outbox entry. Channel pacing and transport errors
 	// (expired, errTGAuth, *tgRateLimit) propagate to flush unchanged.
 	send(ctx context.Context, d delivery, text string) error
@@ -40,13 +37,7 @@ type channel interface {
 // streamPreview is an ephemeral streaming draft; stop flushes and releases it.
 type streamPreview interface{ stop() }
 
-// transport resolves the channel for this bot. Run and RunTelegram set b.ch;
-// tests and derived worker bots fall back to the runtime fields, preserving
-// the historical b.tg != nil selection exactly once.
 func (b *bot) transport() channel {
-	if b.ch != nil {
-		return b.ch
-	}
 	if b.tg != nil {
 		return tgChannel{b: b}
 	}

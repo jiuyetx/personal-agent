@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -51,42 +50,14 @@ func apiActionOf(x actionRow, r *actionReceipt) apiAction {
 // {"action":"approve"|"cancel","force":bool}. Approval executes the proposal
 // synchronously; a calendar conflict answers 409 with the overlap list and
 // leaves the action pending for a forced retry.
-func (s *server) actionsAPI(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	defer cancel()
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
+func (s *server) actionsAPI(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
 	id := r.PathValue("id")
 	switch {
 	case r.Method == "GET" && id == "":
-		rows, receipts, err := st.actionList(ctx, owner)
-		if err != nil {
-			reply(w, status(err), nil)
-			return
-		}
-		out := make([]apiAction, 0, len(rows))
-		for i, x := range rows {
-			out = append(out, apiActionOf(x, &receipts[i]))
-		}
-		// Receipts are nil for pending rows; drop the empty object.
-		for i := range out {
-			if out[i].Receipt != nil && !out[i].Receipt.OK && out[i].Receipt.Detail == "" && out[i].Receipt.Error == "" && len(out[i].Receipt.Conflicts) == 0 {
-				out[i].Receipt = nil
-			}
-		}
-		reply(w, 200, out)
+		return st.actionList(ctx, owner)
 	case r.Method == "GET" && id != "":
 		if !validID.MatchString(id) {
-			reply(w, 404, nil)
-			return
+			return nil, errMissing
 		}
 		row, p, receipt, err := st.actionGet(ctx, owner, id)
 		out := apiActionOf(row, receipt)
@@ -96,65 +67,54 @@ func (s *server) actionsAPI(w http.ResponseWriter, r *http.Request) {
 				out.Preview = &actionPreview{rec.Account.Email, p.To, p.Subject, p.Body, p.Title, p.Start, p.End, p.MessageID, p.MailAction}
 			}
 		}
-		reply(w, status(err), out)
+		return out, err
 	case r.Method == "POST" && id != "":
 		if !validID.MatchString(id) {
-			reply(w, 404, nil)
-			return
+			return nil, errMissing
 		}
 		var body struct {
 			Action string `json:"action"`
 			Force  bool   `json:"force"`
 		}
-		if !decodeBody(w, r, &body) {
-			return
+		if !decodeBody(r, &body) {
+			return nil, errInvalid
 		}
 		if body.Action == "cancel" {
 			receipt := actionReceipt{OK: false, Error: "cancelled by user"}
 			sealed, err := st.actionSealReceipt(owner, id, receipt)
 			if err != nil {
-				reply(w, status(err), nil)
-				return
+				return nil, err
 			}
 			if err := st.actionTransition(ctx, owner, id, "pending", "cancelled", sealed); err != nil {
-				reply(w, status(err), nil)
-				return
+				return nil, err
 			}
 			row, _, rcp, err := st.actionGet(ctx, owner, id)
 			if err != nil {
-				reply(w, status(err), nil)
-				return
+				return nil, err
 			}
-			reply(w, 200, apiActionOf(row, rcp))
-			return
+			return apiActionOf(row, rcp), nil
 		}
 		if body.Action != "approve" {
-			reply(w, 400, nil)
-			return
+			return nil, errInvalid
 		}
 		_, _, err := s.executeAction(ctx, owner, id, body.Force)
 		var conflict conflictError
 		if errors.As(err, &conflict) {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(409)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": "conflict", "conflicts": conflict.Conflicts})
-			return
+			return nil, conflict
 		}
 		// A provider error can still have a recorded terminal result.
 		readCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
 		fresh, _, rcp, gerr := st.actionGet(readCtx, owner, id)
 		if gerr != nil {
-			reply(w, status(gerr), nil)
-			return
+			return nil, gerr
 		}
 		if err != nil && fresh.Status == "pending" {
-			reply(w, status(err), nil)
-			return
+			return nil, err
 		}
-		reply(w, 200, apiActionOf(fresh, rcp))
+		return apiActionOf(fresh, rcp), nil
 
 	default:
-		reply(w, 405, nil)
+		return nil, errMethod
 	}
 }

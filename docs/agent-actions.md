@@ -36,16 +36,16 @@ REST：
 `goals` 存目标标题、状态、目标日期等元数据，详情文本、拆解步骤、复盘任务关联和进展笔记整体加密在 `payload` 里。状态：`active / paused / done / archived`；步骤状态：`pending / done / skipped`。
 
 - `POST /v1/goals` 创建时可带 `plan:true`，服务端用一次无工具的模型调用把目标拆成不超过 12 个步骤（标题 ≤200 字符，`due` 仅在可推断时给出）。
-- 每个 active 目标自动创建一条 `@weekly sun 20:00`（北京时间）的 prompt 类型定时任务，投递到以 goal id 命名的会话；提示词要求模型用 `goal_list`/`goal_update` 工具核对步骤、标记完成、写进展笔记，且不重复提醒已 done/skipped 的步骤。目标 done/archived 时复盘任务一并取消，resume/reopen 时重建。
+- 系统为进行中的目标安排每周日北京时间 20:00 复盘。暂停目标会暂停复盘，完成或归档目标会取消复盘。恢复或重新打开目标时，系统会恢复或重新创建复盘任务。
+- 每周复盘用 `goal_list` 核对已记录的步骤。后台的 `goal_update` 只允许更新与本次复盘任务绑定的进行中目标的进展笔记，不能替用户标记步骤完成或修改目标状态。
 - `POST /v1/goals/{id}` 支持 `action`（pause/resume/done/archive/reopen）、`step_id`+`step_status` 更新单个步骤、`note` 覆盖进展总结；`GET /v1/goals[/{id}]` 返回解密后的完整视图。
 
-Agent 侧工具：`goal_list`（只读）和 `goal_update`（步骤状态/目标状态/进展笔记），聊天轮次与周复盘任务都可用。
+用户在对话中明确委托目标时，Agent 可以通过 `goal_create` 创建并拆解目标，通过 `goal_list` 查看进展，通过 `goal_update` 更新步骤、目标状态和进展笔记。
 
 ## iOS
 
-- 「菜单 → 待确认操作」：`ActionsView` 列出提议，批准/拒绝；日程冲突时弹出冲突事件列表并提供「仍然创建」（force）。
-- 「菜单 → 长期目标」：`GoalsView` 列表 + 新建（可选模型拆解、目标日期）+ 详情页逐步骤勾选。
-- 「菜单 → 邮件分类规则」：`MailRulesView` 管理 sender/keyword 规则；Gmail 邮件详情右上角「纠正分类」可从当前邮件一键生成规则。
-- 「今日」页新增「待确认的 Agent 操作」入口。
+- 在聊天时间线打开待确认操作，查看详情并批准或拒绝。日程冲突时，先展示冲突事件，再由用户决定是否仍然创建。
+- 在对话里委托长期目标。在资料库里搜索目标，打开详情即可更新步骤。
+- 从 Gmail 管理邮件分类规则，也可以在邮件详情里纠正分类。
 
 边缘 Worker 已放行 `/v1/actions*`、`/v1/mail-rules*`、`/v1/goals*`。

@@ -4,8 +4,9 @@ import {request} from './api'
 import './Workflows.css'
 
 const kinds = {web_brief: '网页与资料简报', inbox_agenda: '邮件与日历简报', goal_review: '目标与资料复盘'}
+const labels = {...kinds, personal_task: '个人任务'}
 const statuses = {active: '进行中', paused: '已暂停', failed: '失败', completed: '已完成', cancelled: '已取消', expired: '已过期'}
-const steps = {web: '读取公开网页', knowledge: '查找知识库', gmail: '读取未读邮件', calendar: '读取未来日程', goal: '读取目标进度', report: '整理来源', summary: '生成模型摘要'}
+const steps = {plan: '拆解任务', previous: '读取上次成果', deliver: '准备交付', web: '读取公开网页', knowledge: '查找知识库', gmail: '读取未读邮件', calendar: '读取未来日程', goal: '读取目标进度', report: '整理来源', summary: '生成模型摘要'}
 const problems = {timeout: '执行超时', unavailable: '服务暂不可用', invalid: '输入或授权失效', no_data: '来源已不存在'}
 const actions = {active: ['pause', 'cancel'], paused: ['resume', 'cancel'], failed: ['retry', 'cancel']}
 const actionLabels = {pause: '暂停', cancel: '取消执行', resume: '恢复', retry: '重试失败步骤'}
@@ -24,12 +25,12 @@ const messages = {
   501: '此服务未配置 Google 连接器。',
 }
 
-export default function Workflows({session, close, onUnauthorized}) {
+export default function Workflows({session, close, onUnauthorized, initialID = ''}) {
   const dialog = useRef(null)
   const submission = useRef(null)
   const [tab, setTab] = useState('runs')
   const [runs, setRuns] = useState([])
-  const [selected, setSelected] = useState('')
+  const [selected, setSelected] = useState(initialID)
   const [detail, setDetail] = useState(null)
   const [kind, setKind] = useState('web_brief')
   const [goals, setGoals] = useState([])
@@ -168,10 +169,10 @@ export default function Workflows({session, close, onUnauthorized}) {
         {runs.length > 0 && <label className="pw-picker">查看任务<select value={selected} onChange={e => {
           setSelected(e.target.value); setDetail(null)
         }}><option value="">选择任务</option>
-          {runs.map(r => <option key={r.id} value={r.id}>{kinds[r.kind]} · {statuses[r.status]} · {new Date(r.created_at).toLocaleString('zh-CN')}</option>)}
+          {runs.map(r => <option key={r.id} value={r.id}>{r.title || labels[r.kind]} · {statuses[r.status]} · {new Date(r.created_at).toLocaleString('zh-CN')}</option>)}
         </select></label>}
         {detail && <section className="pt-item">
-          <div className="pt-line"><strong>{kinds[detail.kind]}</strong><b data-status={detail.status}>{statuses[detail.status]}</b></div>
+          <div className="pt-line"><strong>{detail.title || labels[detail.kind]}</strong><b data-status={detail.status}>{statuses[detail.status]}</b></div>
           <ol className="pw-steps">{detail.steps.map(step => <li key={step.name}>
             {steps[step.name]} <small>{step.done ? '完成' : step.running ? '运行中' : problems[step.code] || '等待'}{step.attempts > 1 && ` · 已尝试 ${step.attempts} 次`}</small>
           </li>)}</ol>
@@ -216,7 +217,7 @@ export default function Workflows({session, close, onUnauthorized}) {
       {tab === 'metrics' && <>
         {!metrics.length && <p className="pt-empty">暂无运行数据</p>}
         {metrics.map(m => <section key={m.kind} className="pt-item">
-          <strong>{kinds[m.kind]}</strong>
+          <strong>{labels[m.kind]}</strong>
           <p>共 {m.total} 次 · 完成 {m.completed} · 失败 {m.failed} · 过期 {m.expired} · 取消 {m.cancelled}</p>
           <p>步骤尝试 {m.attempts} 次 · 重试 {m.retries} 次 · 有用 {m.useful}/{m.rated} 份{m.mean_completed_seconds != null && ` · 平均完成耗时 ${Math.round(m.mean_completed_seconds)} 秒`}</p>
           <p>模型调用 {m.model_calls} 次 · {m.model_tokens} tokens{m.estimated_runs > 0 && `（${m.estimated_runs} 次运行含估算）`}{m.cost_cny != null && ` · ¥${m.cost_cny.toFixed(4)}`}</p>

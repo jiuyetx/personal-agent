@@ -258,7 +258,10 @@ final class MailAlerts: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
         willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        if PushLocation(payload: notification.request.content.userInfo) != nil {
+            await MainActor.run { AgentPush.shared.deliveryVersion += 1 }
+        }
+        return [.banner, .list, .sound]
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,

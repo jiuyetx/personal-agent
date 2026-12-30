@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -43,16 +42,7 @@ func (s *store) claimScheduled(ctx context.Context, limit int) ([]schedClaim, er
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []schedClaim
-	for rows.Next() {
-		var c schedClaim
-		if err := rows.Scan(&c.Owner, &c.ID); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[schedClaim])
 }
 
 func schedBinding(owner int64, id string) []byte {
@@ -83,33 +73,36 @@ func (s *store) scheduledGet(ctx context.Context, owner int64, id string) (sched
 	return x, plain, nil
 }
 
-// scheduledList returns the owner's tasks, newest first.
-func (s *store) scheduledList(ctx context.Context, owner int64) ([]schedRow, error) {
-	out := []schedRow{}
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, "SELECT "+schedFields+" FROM webchat.scheduled WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100", owner)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var x schedRow
-			if err := scanSched(rows, &x); err != nil {
-				return err
-			}
-			out = append(out, x)
-		}
-		return rows.Err()
-	})
-	return out, err
+type scheduledItem struct {
+	schedRow
+	Text string
 }
 
-// scheduledCreate inserts one active task under a caller-chosen id so the
-// payload can be sealed against the same binding first. The owner cap
-// matches the interactive surfaces.
-func (s *store) scheduledCreate(ctx context.Context, owner int64, id, kind, spec, conv string, payload []byte, next time.Time) (schedRow, error) {
+// Read the sealed text with its metadata in one consistent owner-scoped query.
+func (s *store) scheduledList(ctx context.Context, owner int64, limit int) ([]scheduledItem, error) {
+	return ownerRows(ctx, s, owner, `SELECT `+schedFields+`,payload FROM webchat.scheduled
+		WHERE owner_id=$1 ORDER BY created_at DESC LIMIT $2`, func(row pgx.CollectableRow) (scheduledItem, error) {
+		var item scheduledItem
+		var sealed []byte
+		if err := scanSched(row, &item.schedRow, &sealed); err != nil {
+			return item, err
+		}
+		var payload schedPayload
+		if s.openJSON(schedBinding(owner, item.ID), sealed, &payload) == nil {
+			item.Text = payload.Text
+		}
+		return item, nil
+	}, limit)
+}
+
+func (s *store) scheduledCreate(ctx context.Context, owner int64, kind, spec, conv, text string, next time.Time) (schedRow, error) {
 	var x schedRow
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+	id := randomID()
+	payload, err := s.sealJSON(schedBinding(owner, id), schedPayload{Text: text})
+	if err != nil {
+		return x, err
+	}
+	err = s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		var active int
 		if err := tx.QueryRow(ctx, "SELECT count(*) FROM webchat.scheduled WHERE owner_id=$1 AND status='active'", owner).Scan(&active); err != nil {
 			return err
@@ -122,15 +115,6 @@ func (s *store) scheduledCreate(ctx context.Context, owner int64, id, kind, spec
 			owner, id, kind, spec, conv, next.UTC(), payload), &x)
 	})
 	return x, err
-}
-
-// scheduledSeal seals a schedPayload for one owner/task pair.
-func (s *store) scheduledSeal(owner int64, id string, p schedPayload) ([]byte, error) {
-	plain, err := json.Marshal(p)
-	if err != nil {
-		return nil, err
-	}
-	return s.aead.Seal(nil, nil, plain, schedBinding(owner, id)), nil
 }
 
 // scheduledUpdate applies pause/resume/cancel with status guards. Resuming
@@ -150,15 +134,8 @@ func (s *store) scheduledUpdate(ctx context.Context, owner int64, id, action str
 		return x, errInvalid
 	}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE webchat.scheduled SET status=$3
-			WHERE owner_id=$1 AND id=$2 AND status IN ('active','paused')`, owner, id, target)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return errMissing
-		}
-		return scanSched(tx.QueryRow(ctx, `SELECT `+schedFields+` FROM webchat.scheduled WHERE owner_id=$1 AND id=$2`, owner, id), &x)
+		return scanSched(tx.QueryRow(ctx, `UPDATE webchat.scheduled SET status=$3
+		WHERE owner_id=$1 AND id=$2 AND status IN ('active','paused') RETURNING `+schedFields, owner, id, target), &x)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return x, errMissing
@@ -188,7 +165,7 @@ func (s *store) scheduledAdvance(ctx context.Context, owner int64, id string, fi
 			return errConflict
 		}
 		return s.recordAgentEvent(ctx, tx, owner, eventID("schedule-issue", fmt.Sprintf("%s/%d", id, fireAt.UnixMicro())), true, terminal == "failed",
-			agentEvent{Title: "定时任务未能交付", Detail: "可以查看任务状态和下次运行时间。", Target: id, TargetKind: "schedule"})
+			agentEvent{Outcome: "failed", Title: "定时任务未能交付", Detail: "可以查看任务状态和下次运行时间。", Target: id, TargetKind: "schedule"})
 	})
 }
 
@@ -196,11 +173,6 @@ func (s *store) scheduledAdvance(ctx context.Context, owner int64, id string, fi
 // task, so a delivered result and its schedule bookkeeping commit together.
 func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv string, t turn, fireAt, next time.Time, terminal string) error {
 	t.Automatic = true
-	plain, err := json.Marshal(t)
-	if err != nil {
-		return err
-	}
-	data := s.aead.Seal(nil, nil, plain, binding(owner, conv, t.Revision))
 	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		var active bool
 		if err := tx.QueryRow(ctx, `SELECT status='active' AND next_run_at=$3 AND conversation_id=$4 FROM webchat.scheduled WHERE owner_id=$1 AND id=$2 FOR UPDATE`, owner, id, fireAt.UTC(), conv).Scan(&active); err != nil {
@@ -213,31 +185,17 @@ func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv stri
 		if terminal != "" {
 			status = terminal
 		}
-		if t.Revision == 1 {
-			if _, err := tx.Exec(ctx, `INSERT INTO webchat.conversations(owner_id,id,revision) VALUES($1,$2,1)`, owner, conv); err != nil {
-				return err
-			}
-		} else {
-			tag, err := tx.Exec(ctx, `UPDATE webchat.conversations SET revision=$3, updated_at=now()
-				WHERE owner_id=$1 AND id=$2 AND revision=$3::bigint-1`, owner, conv, t.Revision)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() != 1 {
-				return errConflict
-			}
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO webchat.turns(owner_id,conversation_id,revision,payload) VALUES ($1,$2,$3,$4)`, owner, conv, t.Revision, data); err != nil {
+		if err := s.appendTurnTx(ctx, tx, owner, conv, t); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE webchat.scheduled
+		_, err := tx.Exec(ctx, `UPDATE webchat.scheduled
 			SET status=$3, next_run_at=$4, last_run_at=$5, last_delivery_at=now(), runs=runs+1, claimed_until=NULL
 			WHERE owner_id=$1 AND id=$2`, owner, id, status, next.UTC(), fireAt.UTC())
 		if err != nil {
 			return err
 		}
 		return s.recordAgentEvent(ctx, tx, owner, eventID("scheduled", fmt.Sprintf("%s/%d", id, fireAt.UnixMicro())), false, true,
-			agentEvent{Target: conv, TargetKind: "turn", Revision: t.Revision})
+			agentEvent{Target: conv, TargetKind: "turn", Outcome: "completed", Revision: t.Revision})
 	})
 }
 

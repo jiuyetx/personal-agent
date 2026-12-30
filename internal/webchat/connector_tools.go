@@ -337,11 +337,7 @@ func (s *server) googleTools(owner int64, triage bool) []chat.Tool {
 			Description: "List the user's connected Google accounts (Gmail and Google Calendar) with their connection IDs, emails and permission modes.",
 			Parameters:  googleAccountsSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args struct{}
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, _ struct{}) (string, error) {
 				rows, err := s.googleApps.db.connectionList(ctx, owner, "")
 				if err != nil {
 					return "", err
@@ -350,33 +346,28 @@ func (s *server) googleTools(owner int64, triage bool) []chat.Tool {
 					return "No Google accounts are connected; ask the user to connect one in the app.", nil
 				}
 				return formatAccounts(rows), nil
-			},
+			}),
 		},
 		{
 			Name:        "gmail_search",
 			Description: searchDescription,
 			Parameters:  gmailSearchSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args gmailSearchArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args gmailSearchArgs) (string, error) {
 				out, err := s.googleRead(ctx, owner, "gmail", args.Account, "list", connectorRequest{Query: args.Query})
 				if err != nil {
 					return "", err
 				}
 				return formatMailPage(out.(mailPage), triage), nil
-			},
+			}),
 		},
 		{
 			Name:        "gmail_read",
 			Description: "Read one Gmail message by ID from gmail_search, including its text body.",
 			Parameters:  gmailReadSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args gmailReadArgs
-				if decodeStrict(raw, &args) != nil || args.ID == "" {
+			Run: toolArgs(func(ctx context.Context, args gmailReadArgs) (string, error) {
+				if args.ID == "" {
 					return "", errInvalid
 				}
 				out, err := s.googleRead(ctx, owner, "gmail", args.Account, "get", connectorRequest{ID: args.ID})
@@ -384,31 +375,23 @@ func (s *server) googleTools(owner int64, triage bool) []chat.Tool {
 					return "", err
 				}
 				return formatMailRow(out.(mailRow), triage), nil
-			},
+			}),
 		},
 		{
 			Name:        "gmail_digest",
 			Description: "Build a categorized digest of recent Gmail mail for summarization: groups inbox messages received in the last N hours (default 24) by category (求职/工作/财务/出行/安全/个人/资讯/社交/论坛/推广/其他) with priority 高/中/低, snippets, and short body excerpts for the highest-priority items. Use this for periodic mail summaries instead of calling gmail_search repeatedly.",
 			Parameters:  gmailDigestSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args gmailDigestArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args gmailDigestArgs) (string, error) {
 				return s.gmailDigest(ctx, owner, args)
-			},
+			}),
 		},
 		{
 			Name:        "google_calendar",
 			Description: "List events on the user's primary Google Calendar between start and end (RFC 3339, at most 32 days; defaults to the next seven days).",
 			Parameters:  calendarSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args calendarArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args calendarArgs) (string, error) {
 				start, end := args.Start, args.End
 				if start == "" && end == "" {
 					start = time.Now().UTC().Format(time.RFC3339)
@@ -425,7 +408,7 @@ func (s *server) googleTools(owner int64, triage bool) []chat.Tool {
 					return "", err
 				}
 				return formatAgenda(out.(agendaPage)), nil
-			},
+			}),
 		},
 	}
 }

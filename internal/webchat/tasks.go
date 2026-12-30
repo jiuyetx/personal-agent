@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
 	"os"
 	"strconv"
@@ -64,19 +62,6 @@ type taskAction struct {
 	Attempts *int   `json:"attempts"`
 }
 
-func readTaskBody(w http.ResponseWriter, r *http.Request, v any) error {
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" {
-		return errInvalid
-	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
-	dec.DisallowUnknownFields()
-	if dec.Decode(v) != nil || dec.Decode(new(any)) != io.EOF {
-		return errInvalid
-	}
-	return nil
-}
-
 func (s *server) tasks(w http.ResponseWriter, r *http.Request) {
 	t := &trace{ID: randomID(), Start: time.Now()}
 	write := r.Method == "POST" || r.Method == "DELETE"
@@ -133,7 +118,7 @@ func (s *server) handleTask(ctx context.Context, t *trace, owner int64, w http.R
 		return nil, s.store.deleteTask(ctx, owner, id)
 	case r.URL.Path == "/v1/grants":
 		var q grantRequest
-		if readTaskBody(w, r, &q) != nil || q.Enabled == nil || (q.Tool != exportTool && q.Tool != checklistTool) {
+		if readJSON(w, r, 2<<10, &q) != nil || q.Enabled == nil || (q.Tool != exportTool && q.Tool != checklistTool) {
 			return nil, errInvalid
 		}
 		t.Action = "grant"
@@ -144,13 +129,13 @@ func (s *server) handleTask(ctx context.Context, t *trace, owner int64, w http.R
 	case id == "":
 		t.Action = "create"
 		var q taskRequest
-		if readTaskBody(w, r, &q) != nil || !validID.MatchString(q.Conversation) || q.Revision <= 0 {
+		if readJSON(w, r, 2<<10, &q) != nil || !validID.MatchString(q.Conversation) || q.Revision <= 0 {
 			return nil, errInvalid
 		}
 		return s.store.createTask(ctx, t, owner, q)
 	default:
 		var q taskAction
-		if readTaskBody(w, r, &q) != nil || q.Attempts == nil {
+		if readJSON(w, r, 2<<10, &q) != nil || q.Attempts == nil {
 			return nil, errInvalid
 		}
 		switch q.Action {

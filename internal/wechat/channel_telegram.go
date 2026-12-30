@@ -21,17 +21,6 @@ func (c tgChannel) pushReady() bool { return c.b.TG != nil && c.b.TG.ChatID != "
 
 func (c tgChannel) serve(ctx context.Context) error { return c.b.serveTG(ctx) }
 
-// acceptUpdate normalizes a Bot API update: first private /start binds the
-// owner chat, everything else is filtered to the bound chat before entering
-// the shared inbound pipeline.
-func (c tgChannel) acceptUpdate(ctx context.Context, raw any) error {
-	u, ok := raw.(tgUpdate)
-	if !ok {
-		return nil
-	}
-	return c.b.handleTGUpdate(ctx, u)
-}
-
 // send delivers one outbox segment through the paced sendMessage path.
 func (c tgChannel) send(ctx context.Context, d delivery, text string) error {
 	chatID := ""

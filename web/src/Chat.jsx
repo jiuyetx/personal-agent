@@ -73,6 +73,34 @@ function Replies({ item, selected, choose, refresh, dismiss, disabled }) {
   </div>
 }
 
+function advanceProgress(progress, status) {
+  const { current, completed } = progress
+  // Only a consecutive transition confirms the end of an observed step.
+  // Neither a timer nor a gap is evidence that any work finished.
+  if (!current || status.step !== current.step + 1) return {...progress, current:status}
+  const previous = current.stage === 'received' ? '接收请求' :
+    current.label === '正在创建定时任务' ? '尝试创建定时任务' : current.label.slice(2)
+  return {...progress, current:status, completed:[...completed, previous].slice(-3)}
+}
+
+function Waiting({ progress }) {
+  const [now, setNow] = useState(() => performance.now())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(performance.now()), 1000)
+    return () => clearInterval(timer)
+  }, [])
+  const seconds = Math.max(0, Math.floor((now - progress.started) / 1000))
+  return <div className="pa-progress">
+    <div className="pa-thinking">
+      <LoaderCircle aria-hidden="true" className="pa-spin" size={15}/>
+      <span role="status">{progress.current?.label ?? '等待回复'}</span>
+      <span className="pa-elapsed">{seconds} 秒</span>
+      {seconds > 15 && <span>仍在处理中</span>}
+    </div>
+    {progress.completed.length > 0 && <div>已完成步骤 · {progress.completed.join('、')}</div>}
+  </div>
+}
+
 function Turn({ item, operator, retry, selected, choose, busy, tools }) {
   const turn = item.turn
   return (
@@ -82,8 +110,10 @@ function Turn({ item, operator, retry, selected, choose, busy, tools }) {
         <img src="/mark.svg" width="28" height="28" alt="Personal Agent" />
         <div>
           <div className="pa-answer-text">
-            {turn.answer && <Message text={turn.answer}/>}
-            {item.pending && (turn.answer ? <span className="pa-cursor"/> : <span className="pa-thinking"><LoaderCircle className="pa-spin" size={15}/>正在思考</span>)}
+            {item.pending && item.progress ? <Waiting progress={item.progress}/> : <>
+              {turn.answer && <Message text={turn.answer}/>}
+              {item.pending && <span className="pa-cursor"/>}
+            </>}
           </div>
           <Replies item={item} selected={selected} choose={choose} disabled={busy}
             refresh={tools?.refresh} dismiss={tools?.dismiss}/>
@@ -252,6 +282,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
 
   const loadInitial = useCallback(async () => {
     controller.current?.abort()
+    setPendingTurn(null)
     const ctrl = new AbortController()
     controller.current = ctrl
     setPhase('loading')
@@ -339,7 +370,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
 
   function stop() {
     controller.current?.abort()
-    setPendingTurn(item => item && {...item, pending:false, error:'已停止生成'})
+    setPendingTurn(item => item && {...item, pending:false, progress:null, error:'已停止生成'})
     setPhase('')
     syncNewer()
   }
@@ -351,7 +382,8 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
     stick.current = true
     if (!choice && !followup) setDraft('')
     const shown = selection ?? question
-    let turn = {question: shown, answer:'', pending:true, choice, followup}
+    let turn = {question: shown, answer:'', pending:true, choice, followup,
+      progress:{started:performance.now(), current:null, completed:[]}}
     setPendingTurn(turn)
     try {
       const response = await request('/v1/chat', session, {
@@ -363,11 +395,14 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
           choice, followup: followup ? {id: followup.id, option: followup.option} : undefined,
         }),
       })
-      const done = await streamChat(response, ({trace, text}) => {
+      const done = await streamChat(response, ({trace, text, status}) => {
         if (ctrl.signal.aborted) return
-        turn = {...turn, trace:trace || turn.trace, answer:turn.answer + (text || '')}
+        let progress = turn.progress
+        if (text?.trim()) progress = null
+        else if (status && progress) progress = advanceProgress(progress, status)
+        turn = {...turn, trace:trace || turn.trace, answer:turn.answer + (text || ''), progress}
         setPendingTurn(turn)
-      })
+      }, convId)
       if (ctrl.signal.aborted) return
       setPendingTurn(null)
       setConvId(done.conversation_id)
@@ -388,9 +423,9 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
       refreshList(new AbortController().signal)
     } catch (e) {
       if (ctrl.signal.aborted) return
-      if (e.status === 401) onUnauthorized()
+      if (e.status === 401) { setPendingTurn(null); onUnauthorized() }
       else {
-        setPendingTurn({...turn, pending:false, trace:e.trace || turn.trace, error:explain(e)})
+        setPendingTurn({...turn, pending:false, progress:null, trace:e.trace || turn.trace, error:explain(e)})
         afterRef.current ? syncNewer() : refreshLatest()
       }
     } finally { if (!ctrl.signal.aborted) setPhase('') }
@@ -488,6 +523,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
               {items.map(renderItem)}
               {pendingTurn && <Turn item={{kind:'turn', target:convId, at:Date.now()*1000,
                   turn:{revision:revision+1, question:pendingTurn.question, answer:pendingTurn.answer},
+                  progress:pendingTurn.progress,
                   pending:pendingTurn.pending !== false, error:pendingTurn.error, trace:pendingTurn.trace}}
                 operator={session.operator} busy={busy}
                 retry={pendingTurn.error ? retryPending : undefined}/>}

@@ -66,6 +66,8 @@ func (s *server) modelRound(ctx context.Context, owner int64, tier, reason strin
 			observe.Failure(sub, "budget")
 			return "", budget.ErrBudget
 		}
+		// Report only admitted calls, including retries and tool-less rounds.
+		progressFor(sub).report("thinking", "")
 		answer, estimate, err := fn(sub)
 		text = answer
 		// When no completion counters arrived, retain the reservation on a
@@ -279,6 +281,9 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		return reply, err
 	}
 	agent := &chat.Agent{Chat: chat.ToolChatFunc(round), Tools: tools}
+	if progress := progressFor(ctx); progress != nil {
+		agent.OnToolStart = func(name string) { progress.report("tool", name) }
+	}
 	var answer string
 	err := t.step("tools.loop", func() error {
 		var e error

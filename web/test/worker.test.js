@@ -150,3 +150,22 @@ test('social login forwards only exact methods, preserving callbacks and the Web
   assert.equal((await worker.fetch(tooLarge, env)).status, 413)
   assert.equal(forward.mock.callCount(), 4)
 })
+
+test('the edge forwards individual status frames before upstream completion and passes cancellation back', {timeout:3000}, async t => {
+  let source
+  let cancelled = false
+  const body = new ReadableStream({
+    start(controller) { source = controller },
+    cancel() { cancelled = true },
+  })
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, {headers:{'Content-Type':'text/event-stream'}}))
+  const response = await worker.fetch(new Request(origin + '/v1/chat', {method:'POST'}), env)
+  const reader = response.body.getReader()
+  for (const stage of ['received', 'thinking', 'tool']) {
+    const chunk = new TextEncoder().encode('event: status\ndata: ' + JSON.stringify({stage}) + '\n\n')
+    source.enqueue(chunk)
+    assert.deepEqual(await reader.read(), {value:chunk, done:false})
+  }
+  await reader.cancel()
+  assert.equal(cancelled, true)
+})

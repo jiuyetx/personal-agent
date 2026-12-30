@@ -215,3 +215,84 @@ test('tap a proposed reply once, keep the draft and show the decision in history
   await expect(replies.getByRole('button', {name:second})).toHaveAttribute('aria-pressed','true')
   await expect(replies.getByRole('button', {name:first})).toBeDisabled()
 })
+
+test('a pending answer shows live steps only until text, cancellation or failure', async ({ context, page }) => {
+  await mockChat(context)
+  await page.setViewportSize({width:390, height:844})
+  await page.clock.install()
+  // Keep the synthetic body open. Each push happens after asserting what the
+  // browser has actually rendered from all preceding bytes.
+  await page.addInitScript(() => {
+    const fetch = window.fetch
+    window.fetch = (path, init) => {
+      if (path !== '/v1/chat') return fetch(path, init)
+      const body = new ReadableStream({
+        start(controller) {
+          window.pushFrame = frame => controller.enqueue(new TextEncoder().encode(frame))
+          init.signal.addEventListener('abort', () => controller.error(init.signal.reason))
+        },
+      })
+      return Promise.resolve(new Response(body, {headers:{'Content-Type':'text/event-stream'}}))
+    }
+    const timers = new Set()
+    const start = window.setInterval, stop = window.clearInterval
+    window.waitTimers = () => timers.size
+    window.setInterval = (callback, period, ...args) => {
+      const id = start(callback, period, ...args)
+      if (period === 1000) timers.add(id)
+      return id
+    }
+    window.clearInterval = id => { timers.delete(id); stop(id) }
+  })
+  const push = (name, data) => page.evaluate(value => window.pushFrame(value), frame(name, data))
+  const timerCount = () => page.evaluate(() => window.waitTimers())
+  const progress = page.locator('.pa-progress')
+  await page.goto('/chat')
+  await expect(page.getByText('今天想聊点什么？')).toBeVisible()
+  await send(page, '等待测试')
+  await expect(progress).toContainText('等待回复')
+  await expect.poll(timerCount).toBe(1)
+  await push('meta',meta)
+  await push('status',{stage:'tool', label:'secret', step:3})
+  await expect(progress).not.toContainText(/已收到|已完成|secret/)
+  await push('status',{stage:'received', label:'已收到，正在准备处理…', step:1})
+  await expect(progress).toContainText('已收到，正在准备处理…')
+  await expect(progress).not.toContainText('已完成')
+  await push('status',{stage:'thinking', label:'正在思考', step:2})
+  await expect(progress).toContainText('正在思考')
+  await push('status',{stage:'tool', label:'正在读取邮件内容', step:3})
+  await push('delta',{text:'  '})
+  await expect(progress).toContainText('正在读取邮件内容')
+  await expect(progress).toContainText('已完成步骤 · 接收请求、思考')
+  await page.clock.runFor(17000)
+  await expect(progress).toContainText(/1[67] 秒/)
+  await expect(progress).toContainText('仍在处理中')
+  expect(await page.evaluate(() => document.body.scrollWidth)).toBeLessThanOrEqual(390)
+  await push('status',{stage:'tool', label:'正在创建定时任务', step:4})
+  await push('status',{stage:'thinking', label:'正在思考', step:5})
+  await expect(progress).toContainText('已完成步骤 · 思考、读取邮件内容、尝试创建定时任务')
+  await page.getByLabel('停止生成').click()
+  await expect(progress).toHaveCount(0)
+  await expect.poll(timerCount).toBe(0)
+  await page.getByText('重新发送').click()
+  await expect(progress).toContainText('等待回复')
+  await expect(progress).not.toContainText(/已收到|已完成|仍在处理中/)
+  await push('meta',meta)
+  await push('status',{stage:'thinking', label:'正在思考', step:2})
+  await expect(progress).toContainText('正在思考')
+  await expect(progress).not.toContainText('已完成')
+  await push('error',{status:502})
+  await expect(progress).toHaveCount(0)
+  await expect.poll(timerCount).toBe(0)
+  await page.getByText('重新发送').click()
+  await expect(progress).toContainText('等待回复')
+  await push('meta',meta)
+  await push('delta',{text:'**首段正文**'})
+  await expect(page.locator('.pa-answer strong')).toHaveText('首段正文')
+  await expect(progress).toHaveCount(0)
+  await expect.poll(timerCount).toBe(0)
+  await push('status',{stage:'received', label:'已收到，正在准备处理…', step:1})
+  await push('done',{...meta,revision:1})
+  await expect(page.getByLabel('停止生成')).toHaveCount(0)
+  await expect(page.locator('.pa-answer')).not.toContainText(/已收到|已完成|仍在处理中/)
+})

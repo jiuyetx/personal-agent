@@ -153,6 +153,9 @@ struct ChatView: View {
             .onChange(of: model.partial) {
                 if atBottom && !model.awayFromLatest { proxy.scrollTo("end", anchor: .bottom) }
             }
+            .onChange(of: model.progress) {
+                if atBottom && !model.awayFromLatest { proxy.scrollTo("end", anchor: .bottom) }
+            }
             .onChange(of: model.items.last?.id) { old, new in
                 guard !model.awayFromLatest, let new else { return }
                 if atBottom || old == nil { proxy.scrollTo("end", anchor: .bottom) }
@@ -409,9 +412,9 @@ struct ChatView: View {
             }
             VStack(alignment: .leading, spacing: 12) {
                 if automatic { Text(question).font(.headline) }
-                if answer.isEmpty {
-                    ProgressView().controlSize(.small)
-                } else {
+                if item == nil, let progress = model.progress {
+                    waiting(progress)
+                } else if !answer.isEmpty {
                     MarkdownContent(text: answer)
                 }
                 if let item, let turn = item.turn, let options = turn.suggestions, !options.isEmpty {
@@ -421,6 +424,30 @@ struct ChatView: View {
             .modifier(AgentBubble())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func waiting(_ progress: ChatProgress) -> some View {
+        // The schedule disappears with the pending view, including on the
+        // first non-blank delta, cancellation or navigation to history.
+        TimelineView(.periodic(from: progress.started, by: 1)) { tick in
+            let seconds = progress.seconds(at: tick.date)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(progress.current?.label ?? "等待回复")
+                    Text("\(seconds) 秒").monospacedDigit().fixedSize()
+                }
+                .font(.subheadline)
+                if !progress.completed.isEmpty {
+                    Text("已完成步骤 · " + progress.completed.joined(separator: "、"))
+                }
+                if seconds > 15 { Text("仍在处理中") }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("chatProgress")
+        }
     }
 
     private var composer: some View {

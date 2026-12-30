@@ -145,7 +145,7 @@ func (s *server) backgroundTools(tools []chat.Tool, scope scheduledExecution, ow
 
 func mayDelegate(question string) bool {
 	q := strings.ToLower(question)
-	for _, key := range []string{"提醒", "每天", "每周", "工作日", "定时", "周期", "目标", "复盘", "后台", "日报", "简报", "归类", "分类", "暂停", "取消", "跟进", "关注", "schedule", "remind", "every ", "each ", "goal", "workflow", "brief", "classif", "follow up", "pause", "resume", "send email", "reply to", "安排日程", "发送邮件", "回复邮件", "cancel"} {
+	for _, key := range []string{"提醒", "每天", "每周", "工作日", "定时", "周期", "主动通知", "自动通知", "主动发", "目标", "复盘", "后台", "日报", "简报", "归类", "分类", "暂停", "取消", "跟进", "关注", "schedule", "remind", "every ", "each ", "goal", "workflow", "brief", "classif", "follow up", "pause", "resume", "send email", "reply to", "安排日程", "发送邮件", "回复邮件", "cancel"} {
 		if strings.Contains(q, key) {
 			return true
 		}

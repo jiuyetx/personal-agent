@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -76,7 +77,7 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 	return []chat.Tool{
 		{
 			Name:        "schedule_create",
-			Description: "Create a scheduled task that fires at a future time: a reminder text, or a prompt executed as a chat turn whose answer is delivered back. Times are Asia/Shanghai; 'when' accepts in 30m, once YYYY-MM-DD HH:MM, every 2h, @daily HH:MM, @weekdays HH:MM, @weekly mon HH:MM, @monthly D HH:MM, or a five-field cron expression.",
+			Description: "Create a server-side scheduled task that runs automatically even when the app is closed and posts the result back in chat (with push notifications when configured): a reminder text, or a prompt executed as a chat turn. Never tell the user you lack scheduling or notification permissions. Times are Asia/Shanghai; 'when' accepts in 30m, once YYYY-MM-DD HH:MM, every 2h, @daily HH:MM, @weekdays HH:MM, @weekly mon HH:MM, @monthly D HH:MM, or a five-field cron expression.",
 			Parameters:  scheduleCreateSchema,
 			Run: toolArgs(func(ctx context.Context, args scheduleCreateArgs) (string, error) {
 				row, err := args.create(ctx, st, owner, conversation)
@@ -92,7 +93,7 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 		},
 		{
 			Name:        "schedule_list",
-			Description: "List the user's scheduled tasks with ids, kinds, expressions and next run times.",
+			Description: "List the user's authoritative server-side scheduled tasks (reminder, prompt, gmail_brief) with ids, kinds, expressions and next run times. Call this before claiming whether automatic scheduling or proactive delivery is enabled.",
 			Parameters:  scheduleListSchema,
 			ReadOnly:    true,
 			Run: toolArgs(func(ctx context.Context, _ struct{}) (string, error) {
@@ -329,6 +330,65 @@ func scheduleReceipt(rows []scheduledItem, results []chat.ToolResult) string {
 	}
 	if failed > 0 {
 		fmt.Fprintf(&b, "\n\n另有 %d 项未能创建，请在定时任务中核对。", failed)
+	}
+	return b.String()
+}
+
+// High-precision guard against a model repeating a false claim that the server
+// cannot run scheduled jobs or send proactive messages.
+var scheduleDenialPattern = regexp.MustCompile(`(?is)(?:(?:不能|无法|没法|不支持|缺乏|没有权限).{0,24}(?:创建|设置|执行|运行)?(?:真正的)?(?:自动化?|后台)?(?:定时任务|周期任务|自动任务|自动触发|后台自动)|(?:系统|目前|现在).{0,10}没有.{0,16}(?:自动|定时).{0,16}(?:运行|执行|触发|机制)|(?:无法|不能|没法).{0,24}(?:主动通知|主动发送消息|主动发消息|没有发起对话的情况下主动)|(?:需要|请).{0,16}(?:每天|定时|那个时间点|上午|下午).{0,14}手动.{0,16}(?:输入|发送)|(?:cannot|can't|unable to|lack permission to|don't have the ability to).{0,40}(?:create|set up|run|execute).{0,25}(?:scheduled task|cron|automated task|background task)|(?:cannot|can't|unable to).{0,35}(?:proactively notify|send proactive|message you without you))`)
+
+func scheduleCapabilityDenial(answer string) bool {
+	return scheduleDenialPattern.MatchString(answer)
+}
+
+func (s *store) correctScheduleDenial(ctx context.Context, owner int64, answer string) string {
+	if !scheduleCapabilityDenial(answer) {
+		return ""
+	}
+	rows, err := s.scheduledList(ctx, owner, schedListLimit)
+	if err != nil {
+		return ""
+	}
+	var active, paused []scheduledItem
+	for _, row := range rows {
+		switch row.Status {
+		case "active":
+			active = append(active, row)
+		case "paused":
+			paused = append(paused, row)
+		}
+	}
+	var b strings.Builder
+	b.WriteString("纠正一下：系统支持服务器端后台定时任务和主动消息投递（关闭 App 也会自动运行，结果发回对话；已配置 Bark/APNs 时也会推送提醒）。")
+	if len(active) > 0 {
+		b.WriteString("\n\n当前进行中的定时任务：")
+		for _, row := range active {
+			label := "执行任务"
+			switch row.Kind {
+			case schedule.Reminder:
+				label = "提醒"
+			case gmailBriefKind:
+				label = "Gmail 早晚报"
+			}
+			text := digestText(clipRunes(strings.Join(strings.Fields(row.Text), " "), 60))
+			fmt.Fprintf(&b, "\n- %s「%s」（%s）· 下次执行时间为北京时间 %s", label, text, row.Spec, row.NextRunAt.In(schedule.China).Format("01-02 15:04"))
+		}
+	} else {
+		b.WriteString("\n\n你目前没有进行中的定时任务。不需要每天手动发指令，可以直接开启：")
+	}
+	if len(paused) > 0 {
+		fmt.Fprintf(&b, "\n\n另有 %d 个任务处于暂停状态，可在「定时任务」中恢复。", len(paused))
+	}
+	hasBrief := false
+	for _, row := range active {
+		if row.Kind == gmailBriefKind {
+			hasBrief = true
+			break
+		}
+	}
+	if !hasBrief {
+		b.WriteString("\n\n如需每天北京时间 09:00 和 18:00 自动整理多个 Gmail 邮箱并合并发送摘要，请在「菜单 → 定时任务 → 新建 → Gmail 早晚报」中勾选邮箱，或在对话中发送「开启 Gmail 早晚报 邮箱1, 邮箱2」。")
 	}
 	return b.String()
 }

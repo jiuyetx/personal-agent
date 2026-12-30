@@ -269,4 +269,40 @@ func checkScheduledReceipt(t *testing.T, db *store) {
 	if res.Code != 200 || strings.Contains(res.Body.String(), "主动发指令") || !strings.Contains(res.Body.String(), "09:00") || !strings.Contains(res.Body.String(), "18:00") {
 		t.Fatal(res.Code, res.Body)
 	}
+	// Follow-up turn where the model calls no tools and repeats a false denial.
+	denyMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"done":true,"message":{"role":"assistant","content":"抱歉，我不能为您创建真正的自动化定时任务（因为缺乏执行后台自动任务的权限），也无法在任务完成时主动通知您。"}}`)
+	}))
+	defer denyMock.Close()
+	ds := testServer(t, db, denyMock.URL)
+	ds.tools = true
+	follow := request(ds.routes(), "POST", "/v1/chat", `{"message":"那每天9点和18点会自动整理邮件并通知我吗？","timeline":true,"autonomy":true}`, signIn(ds, owner))
+	if follow.Code != 200 || strings.Contains(follow.Body.String(), "缺乏执行后台自动任务的权限") || !strings.Contains(follow.Body.String(), "支持服务器端后台定时任务") || !strings.Contains(follow.Body.String(), "每日总结") || !strings.Contains(follow.Body.String(), "Gmail 早晚报") {
+		t.Fatal("follow-up denial was not corrected", follow.Code, follow.Body)
+	}
+}
+
+func TestScheduleCapabilityDenial(t *testing.T) {
+	denials := []string{
+		"抱歉，我必须纠正刚才回复中的错误。我**不能**为您创建真正的自动化定时任务（因为缺乏执行后台自动任务的权限），也无法在任务完成时主动通知您。\n1. **无法自动触发：** 系统没有每天自动在 9:00 和 18:00 运行该任务的机制。\n2. **无法主动通知：** 我无法在您没有发起对话的情况下主动发送消息告知您邮件已整理完毕。\n您需要每天在那个时间点**手动**向我输入“整理邮件”或类似的指令。",
+		"我无法在后台自动运行定时任务，请每天手动发送指令。",
+		"I cannot create automated scheduled tasks or proactively notify you.",
+		"I'm unable to message you without you starting a chat.",
+	}
+	for _, s := range denials {
+		if !scheduleCapabilityDenial(s) {
+			t.Errorf("expected denial match for: %q", s)
+		}
+	}
+	okReplies := []string{
+		"已为你创建定时任务，每天北京时间 09:00 自动执行并把结果发到对话。",
+		"我不能在未经你确认的情况下发送或删除邮件。",
+		"暂时无法读取 Gmail，请重新授权后再试。",
+		"You need to reconnect your Gmail account before I can read messages.",
+	}
+	for _, s := range okReplies {
+		if scheduleCapabilityDenial(s) {
+			t.Errorf("unexpected denial match for: %q", s)
+		}
+	}
 }

@@ -96,6 +96,9 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 	}
 	out := timelinePage{Items: []timelineItem{}, Conversation: timelineConversation(owner)}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		if err := s.ensureGreetingTx(ctx, tx, owner); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, "SELECT revision FROM webchat.conversations WHERE owner_id=$1 AND id=$2",
 			owner, out.Conversation).Scan(&out.Revision)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -199,6 +202,28 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 		return nil
 	})
 	return out, err
+}
+
+// ensureGreetingTx seeds a first-run greeting for accounts with no timeline
+// content at all, so a new user lands on a real agent message instead of an
+// empty screen. It runs inside the caller's scoped transaction: the greeting
+// only persists when the surrounding timeline read succeeds.
+func (s *store) ensureGreetingTx(ctx context.Context, tx pgx.Tx, owner int64) error {
+	var fresh bool
+	err := tx.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM webchat.turns WHERE owner_id=$1)
+		AND NOT EXISTS(SELECT 1 FROM webchat.workflows WHERE owner_id=$1)
+		AND NOT EXISTS(SELECT 1 FROM webchat.actions WHERE owner_id=$1)
+		AND NOT EXISTS(SELECT 1 FROM webchat.agent_events WHERE owner_id=$1)
+		AND NOT EXISTS(SELECT 1 FROM webchat.conversations WHERE owner_id=$1 AND id=$2)`,
+		owner, timelineConversation(owner)).Scan(&fresh)
+	if err != nil || !fresh {
+		return err
+	}
+	return s.appendTurnTx(ctx, tx, owner, timelineConversation(owner), turn{
+		Revision: 1, Automatic: true,
+		Question: "你好，我是 Personal Agent",
+		Answer:   "我可以帮你处理邮件、日程、提醒和资料整理。\n\n在下方输入你想做的事，或点「+」连接 Google 账号开始。",
+	})
 }
 
 func (s *server) timelineAPI(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {

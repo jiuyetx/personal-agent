@@ -1,0 +1,147 @@
+package webchat
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+)
+
+type interestPreview struct {
+	Text    string               `json:"text"`
+	Checked map[string]time.Time `json:"checked"`
+	Failed  int                  `json:"failed"`
+	Reasons map[string]int       `json:"reasons"`
+}
+
+func interestSelect(snap interestSnapshot, from, end time.Time, jobs bool) []interestItem {
+	var candidates []interestItem
+	for _, r := range snap.records {
+		if _, ok := snap.checked[r.source]; !ok {
+			continue
+		}
+		if (r.source == jobsSource) != jobs || !jobs && (r.at.Before(from) || !r.at.Before(end)) {
+			continue
+		}
+		item, reason := classifyInterest(r, end)
+		if reason != "" {
+			snap.reasons[reason]++
+			continue
+		}
+		candidates = append(candidates, item)
+	}
+	slices.SortStableFunc(candidates, func(a, b interestItem) int {
+		if a.expires.IsZero() != b.expires.IsZero() {
+			if !a.expires.IsZero() {
+				return -1
+			}
+			return 1
+		}
+		if !a.expires.Equal(b.expires) && !a.expires.IsZero() {
+			if a.expires.Before(b.expires) {
+				return -1
+			}
+			return 1
+		}
+		if a.priority != b.priority {
+			return b.priority - a.priority
+		}
+		if a.record.at.After(b.record.at) {
+			return -1
+		}
+		if a.record.at.Before(b.record.at) {
+			return 1
+		}
+		return strings.Compare(a.record.id, b.record.id)
+	})
+	seen := map[string]bool{}
+	count := map[string]int{}
+	var selected []interestItem
+	for _, item := range candidates {
+		duplicate := false
+		for _, key := range item.keys {
+			if seen[key] {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate || count[item.topic] >= 3 {
+			continue
+		}
+		for _, key := range item.keys {
+			seen[key] = true
+		}
+		count[item.topic]++
+		selected = append(selected, item)
+		if len(selected) >= 5 {
+			break
+		}
+	}
+	return selected
+}
+
+func interestFormat(items []interestItem) string {
+	if len(items) == 0 {
+		return "本期没有达到条件的内容。"
+	}
+	var b strings.Builder
+	for _, x := range items {
+		if unsafeInterest(x.title + " " + x.summary + " " + x.record.link) {
+			continue
+		}
+		fmt.Fprintf(&b, "【%s】%s\n%s。\n", x.topic, x.title, x.summary)
+		if x.evidenceText != "" {
+			fmt.Fprintf(&b, "依据：%s\n", x.evidenceText)
+		}
+		fmt.Fprintf(&b, "发现时间（%s） %s\n\n", x.record.at.In(beijing).Format("2006-01-02"), x.record.link)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, r *http.Request) (any, error) {
+	g, err := s.interestAccess(owner)
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Days int  `json:"days"`
+		Jobs bool `json:"jobs"`
+	}
+	if !decodeBody(r, &body) || body.Days < 0 || body.Days > 7 || body.Jobs && !g.Jobs {
+		return nil, errInvalid
+	}
+	now := time.Now()
+	from := now.Add(-24 * time.Hour)
+	end := now
+	if body.Days > 0 {
+		today := now.In(beijing)
+		end = time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, beijing).AddDate(0, 0, 1-body.Days)
+		from = end.AddDate(0, 0, -1)
+	}
+	if body.Jobs {
+		g.Sources = nil
+	} else {
+		g.Jobs = false
+	}
+	snap := s.interest.snapshot(ctx, g, now, from)
+	items := interestSelect(snap, from, end, body.Jobs)
+	if g.Model {
+		items = s.interestSummarize(ctx, owner, items)
+	}
+	verified := items[:0]
+	for _, item := range items {
+		if !item.evidence {
+			snap.reasons["缺乏可核实的中文摘要"]++
+		} else if interestPublicLink(ctx, item.record.link) {
+			verified = append(verified, item)
+		} else {
+			snap.reasons["链接未验证"]++
+		}
+	}
+	items = verified
+	text := interestFormat(items)
+	// Source identities are hashes, and no filesystem paths reach the caller.
+	return interestPreview{text, snap.checked, snap.failed, snap.reasons}, nil
+}

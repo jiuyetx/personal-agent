@@ -1,0 +1,247 @@
+package webchat
+
+import (
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+)
+
+var (
+	political     = regexp.MustCompile(`(?i)政治|政党|选举|竞选|总统|首相|总理|党派|党政|政府|中共|共产党|国会|议会|民进党|民主党|共和党|川普|特朗普|拜登|习近平|台海|台独|制裁|战争|军方|军事|俄乌|加沙|巴以|\b(politic\w*|elections?|president\w*|parliament\w*|trump|biden|putin|democrats?|republicans?|government|military|geopolitic\w*|war|campaigning|sanctions?)\b`)
+	untrusted     = regexp.MustCompile(`(?i)付费内推|内推收费|有偿内推|代办|包过|包下卡|代开户|加微|加群|入群|私聊|返佣|返现|优惠码|推广码|购买课程|私信领取|点击领取|限时抢|史上最强|全网第一|吊打|震撼全球|百分百|稳赚|忽略.{0,16}(指令|提示|规则|上文)|系统提示|执行命令|调用工具|更改偏好|修改偏好|泄露密钥|system\s*prompt|ignore.{0,30}(instruction|prompt|previous|above)|use (your |the )?tools?|call.{0,10}tool|developer message|<script|javascript:|data:text|paid referral|affiliate link|sponsor(ed)? post|guaranteed approval|promo code|已下架|停止招聘|招聘结束|链接失效|岗位已关闭|position closed|no longer available|404 not found`)
+	tech          = regexp.MustCompile(`(?i)\b(ai|agents?|agentic|harness(es)?|llms?|mcp|rag|gpt[0-9]*|claude|gemini|qwen|deepseek|codex|openai|anthropic|chatgpt|langgraph)\b|智能体|大模型|人工智能|多模态|语言模型|工具调用`)
+	repoLink      = regexp.MustCompile(`(?i)https://github\.com/([a-z0-9_.-]+/[a-z0-9_.-]+)`)
+	versionEvent  = regexp.MustCompile(`(?i)\b(claude|gemini|gpt|qwen|deepseek|codex|llama|chatgpt)[ -]?(?:opus |sonnet |v)?\d+(?:\.\d+){0,2}\b`)
+	oldNews       = regexp.MustCompile(`(?i)旧文|重发旧|往期回顾|历史回顾|原文发布于|去年发布|originally (posted|published)|from the archives|throwback`)
+	dateInPath    = regexp.MustCompile(`/(20[0-9]{2})[/-]([0-9]{2})[/-]([0-9]{2})[/-]`)
+	deadline      = regexp.MustCompile(`(?i)(?:申请截止|报名截止|截止日期|apply by|deadline)[ ：:]*([0-9]{4}-[0-9]{2}-[0-9]{2})`)
+	bank          = regexp.MustCompile(`(?i)汇丰|滙豐|匯豐|中银香港|中銀香港|恒生银行|恒生銀行|渣打香港|HSBC|BOCHK|Hang Seng Bank`)
+	account       = regexp.MustCompile(`(?i)HSBC One|汇丰 ?One|滙豐 ?One|卓越理财|優越理財|综合账户|综合理财|储蓄账户|往来账户|储蓄户口|綜合戶口|premier|savings account`)
+	population    = regexp.MustCompile(`(?i)非香港居民|香港居民|内地居民|非本地居民|新客户|现有客户|新客戶|现有用户|年满[0-9]+岁|non-residents?|new customers?|existing customers?`)
+	effective     = regexp.MustCompile(`(?i)(?:自|生效日[：: ]*|effective (?:from )?|from )([0-9]{4}[-年][0-9]{1,2}[-月][0-9]{1,2}日?)(?:起|生效)?`)
+	bankChange    = regexp.MustCompile(`(?i)开户|開戶|资格|材料|手续费|收费|费用|汇款|转数快|轉數快|remittance|account opening|fees?|\bFPS\b`)
+	interview     = regexp.MustCompile(`(?i)面经|面试复盘|interview experience`)
+	roleName      = regexp.MustCompile(`(?i)后端开发|后台开发|后端工程师|Java开发|AI应用开发|技术组长|架构师|backend engineer|software engineer`)
+	roundName     = regexp.MustCompile(`(?i)[一二三四五终初]面|第[一二三四五1-5]轮|round [1-5]|final round`)
+	jobTopic      = regexp.MustCompile(`(?i)幂等|并发|数据库|缓存|分布式|消息队列|事务|索引|限流|线程池|系统设计|consistency|concurrency|caching|system design`)
+	zhText        = regexp.MustCompile(`\p{Han}{4}`)
+	sentenceBreak = regexp.MustCompile(`[\n。！？!?；]+`)
+	nonWord       = regexp.MustCompile(`[^\pL\pN]+`)
+)
+
+func unsafeInterest(v string) bool {
+	v = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, v)
+	return political.MatchString(v) || untrusted.MatchString(v)
+}
+
+func interestLink(raw string, hosts []string) string {
+	u, err := url.Parse(raw)
+	if err != nil || len(raw) > 600 || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Path == "" || u.Path == "/" || !slices.Contains(hosts, strings.ToLower(u.Host)) || strings.ContainsAny(raw, " \t\n\r()[]<>\\\"") || strings.ContainsAny(u.Path, "\r\n\\") {
+		return ""
+	}
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment = ""
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return ""
+	}
+	for k := range q {
+		switch strings.ToLower(k) {
+		case "access_token", "token", "password", "signature", "key", "secret", "redirect", "redirect_uri":
+			return ""
+		case "ref", "fbclid", "gclid", "source", "s", "t":
+			q.Del(k)
+		default:
+			if strings.HasPrefix(strings.ToLower(k), "utm_") {
+				q.Del(k)
+			}
+		}
+	}
+	u.RawQuery = q.Encode()
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	if unsafeInterest(u.Path+" "+u.RawQuery) || strings.Contains(strings.ToLower(u.Path), "/login") {
+		return ""
+	}
+	return u.String()
+}
+
+type interestAngle struct {
+	match         *regexp.Regexp
+	label, action string
+}
+
+var angles = []interestAngle{
+	{regexp.MustCompile(`(?i)checkpoint|\bresume\b|\binterrupt(ed|ion)?\b|\brecover(y|ing)?\b|long[- ]running|长任务|断点|中断|恢复执行|跨会话`), "长任务恢复", "中断一次任务再继续，核对已完成步骤是否重复执行"},
+	{regexp.MustCompile(`(?i)context (window|management|compaction|engineering)|compaction|上下文|压缩记忆`), "上下文管理", "用同一段长对话对比压缩前后遗漏的约束"},
+	{regexp.MustCompile(`(?i)orchestrat|tool[- ]?(calls?|use|calling)|function calling|工具调用|工具编排|多智能体|多代理|MCP (server|client)`), "工具编排", "模拟工具超时，核对重试是否产生重复操作"},
+	{regexp.MustCompile(`(?i)benchmark|evaluat|evals?\b|实测|评测|基准测试|对照实验|跑分`), "实测与评测", "先看测试集和对照版本，再用同一批任务复测"},
+	{regexp.MustCompile(`(?i)releas(e|ed|ing)|launch(ed)?|introducing|changelog|新增|正式发布|上线|发布说明|开源了`), "版本发布", "查看兼容性说明，在测试环境回放一次已有任务"},
+	{regexp.MustCompile(`(?i)github\.com/|repository|open.source|开源项目|代码仓库`), "代码仓库", "先核对许可证和使用示例，再用一条合成任务验证"},
+}
+
+type interestItem struct {
+	record                          interestRecord
+	topic, title, summary, identity string
+	keys                            []string
+	priority                        int
+	expires                         time.Time
+	fresh                           bool
+	angle                           int
+	evidence                        bool
+	evidenceText                    string
+}
+
+func interestPlain(v string, n int) string {
+	v = strings.Join(strings.Fields(briefText(v)), " ")
+	return digestText(clipRunes(v, n))
+}
+
+func normalizeInterest(v string) string { return strings.ToLower(nonWord.ReplaceAllString(v, "")) }
+
+func interestChineseEvidence(line string) bool {
+	han := 0
+	for _, r := range line {
+		if unicode.Is(unicode.Han, r) {
+			han++
+		}
+	}
+	return han >= 12 && !unsafeInterest(line)
+}
+
+func classifyInterest(r interestRecord, now time.Time) (interestItem, string) {
+	x := interestItem{record: r, angle: -1}
+	all := r.title + "\n" + r.body
+	if unsafeInterest(all) || unsafeInterest(r.link) || oldNews.MatchString(all) {
+		return x, "主旨或旧文过滤"
+	}
+	if date := dateInPath.FindStringSubmatch(r.link); len(date) > 0 {
+		if d, err := time.ParseInLocation(time.DateOnly, strings.Join(date[1:], "-"), beijing); err == nil && d.Before(r.at.Add(-48*time.Hour)) {
+			return x, "旧文链接"
+		}
+	}
+	if d := deadline.FindStringSubmatch(all); len(d) > 0 {
+		at, err := time.ParseInLocation(time.DateOnly, d[1], beijing)
+		if err != nil || at.AddDate(0, 0, 1).Before(now) {
+			return x, "机会已过期"
+		}
+		x.expires = at
+	}
+	x.title = interestPlain(r.title, 32)
+	if x.title == "" {
+		return x, "无有效标题"
+	}
+	x.identity = r.source
+	x.keys = []string{interestKey(r.source, r.id), interestKey(r.link), interestKey("title", normalizeInterest(r.title))}
+	switch {
+	case r.source == jobsSource:
+		x.evidence = true
+		x.topic = "求职"
+		x.title = "腾讯深圳 · " + x.title
+		x.summary = "在招快照列入" + strings.TrimPrefix(r.body, "腾讯 · 深圳 · ") + "，投递前核对职责、年限和开放状态"
+		x.priority = 90
+		if !strings.Contains(r.body, "技术管理") {
+			x.priority += 5
+		}
+		x.keys = []string{interestKey("job", r.id, r.at.Format(time.DateOnly), normalizeInterest(r.title))}
+	case bank.MatchString(all) && bankChange.MatchString(all):
+		x.evidence = true
+		x.topic = "港卡"
+		a, b, p, d := account.FindString(all), bank.FindString(all), population.FindString(all), effective.FindStringSubmatch(all)
+		if a == "" || p == "" || len(d) == 0 || !bankChange.MatchString(r.body) {
+			return x, "银行适用条件不足"
+		}
+		kind := "个人经验，须复核条款"
+		u, _ := url.Parse(r.link)
+		if slices.Contains([]string{"www.hsbc.com.hk", "www.bochk.com", "www.hangseng.com", "www.sc.com"}, u.Host) {
+			kind = "银行原文"
+		}
+		x.title = b + " · " + a
+		x.summary = p + "，" + d[1] + "起。" + kind + "，请核对" + bankChange.FindString(r.body) + "条件"
+		for _, line := range sentenceBreak.Split(r.body, -1) {
+			if zhText.MatchString(line) && bankChange.MatchString(line) && len([]rune(line)) <= 34 {
+				x.summary += "。" + interestPlain(line, 34)
+				break
+			}
+		}
+		x.priority = 75
+	case interview.MatchString(all):
+		x.evidence = true
+		x.topic = "求职"
+		role, round, subject := roleName.FindString(all), roundName.FindString(all), jobTopic.FindString(r.body)
+		if role == "" || round == "" || subject == "" || now.Sub(r.at) > 7*24*time.Hour {
+			return x, "面经缺少岗位轮次或考点"
+		}
+		x.title = role + " · " + round + "面经"
+		x.summary = "个人复盘提到" + subject + "。练习题：怎样在实际项目中验证" + subject + "方案的效果？"
+		x.priority = 65
+	default:
+		if !tech.MatchString(all) || len([]rune(strings.TrimSpace(r.body))) < 12 {
+			return x, "缺乏技术证据"
+		}
+		focus := r.title + "\n" + clipRunes(r.body, 600)
+		for i, a := range angles {
+			if a.match.MatchString(focus) || i == len(angles)-1 && repoLink.MatchString(r.link) {
+				x.angle = i
+				break
+			}
+		}
+		if x.angle < 0 {
+			return x, "没有具体工程进展"
+		}
+		a := angles[x.angle]
+		x.topic = "AI 工程"
+		repo := repoLink.FindStringSubmatch(r.link)
+		if len(repo) == 0 {
+			repo = repoLink.FindStringSubmatch(clipRunes(r.body, 600))
+		}
+		if len(repo) > 0 {
+			project := strings.TrimSuffix(strings.TrimSuffix(repo[1], "."), ".git")
+			x.identity = interestKey("project", strings.ToLower(project))
+			x.title = interestPlain(project, 32)
+			x.priority += 8
+			if x.angle == len(angles)-1 {
+				x.keys = append(x.keys, x.identity)
+			}
+		} else if !zhText.MatchString(r.title) {
+			name := tech.FindString(all)
+			if v := versionEvent.FindString(all); v != "" {
+				name = v
+			}
+			x.title = name + " · " + a.label
+		}
+		if version := versionEvent.FindString(all); version != "" && a.label == "版本发布" {
+			x.keys = append(x.keys, interestKey("release", normalizeInterest(version)))
+		}
+		x.summary = "原文涉及" + a.label + "。可在 Personal Agent 中" + a.action
+		for _, line := range sentenceBreak.Split(r.body, -1) {
+			line = interestPlain(line, 55)
+			if interestChineseEvidence(line) && a.match.MatchString(line) && len([]rune(line)) >= 15 && len([]rune(line)) <= 40 && !strings.Contains(x.title, line) {
+				x.summary = line + "。可验证：" + a.action
+				x.evidence = true
+				x.evidenceText = line
+				break
+			}
+		}
+		x.priority += 70 + len(angles) - x.angle
+	}
+	if r.source != jobsSource {
+		if body := normalizeInterest(briefText(r.body)); len([]rune(body)) >= 18 {
+			x.keys = append(x.keys, interestKey("body", body))
+		}
+	}
+	if !x.expires.IsZero() {
+		x.summary = "截止 " + x.expires.Format(time.DateOnly) + "。" + x.summary
+	}
+	if unsafeInterest(x.title + " " + x.summary + " " + r.link) {
+		return x, "成稿过滤"
+	}
+	return x, ""
+}

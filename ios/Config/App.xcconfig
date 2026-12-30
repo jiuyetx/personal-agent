@@ -1,4 +1,6 @@
 // Use the hostname only. The app always builds an HTTPS origin.
 AGENT_HOST =
 APNS_ENVIRONMENT = development
+APP_ENTITLEMENTS = App/PersonalAgent.entitlements
+WIDGET_ENTITLEMENTS = Widget/TodayWidget.entitlements
 #include? "Local.xcconfig"

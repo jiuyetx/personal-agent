@@ -28,8 +28,8 @@ struct TasksView: View {
                     }
                 } else if let tasks {
                     if tasks.isEmpty {
-                        ContentUnavailableView("还没有定时任务", systemImage: "calendar.badge.clock",
-                                               description: Text("在对话里说「每天早上八点提醒我…」或点右上角新建。"))
+                        EmptyState(image: "IlluSchedule", title: "还没有定时任务",
+                                   message: "在对话里说「每天早上八点提醒我…」或点右上角新建。")
                     } else {
                         List {
                             if !active.isEmpty {

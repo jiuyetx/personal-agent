@@ -50,10 +50,11 @@ func (s *store) scheduledPayloads(ctx context.Context, owner int64) ([]apiSchedu
 }
 
 type scheduleCreateBody struct {
-	Kind           string `json:"kind"`
-	When           string `json:"when"`
-	Text           string `json:"text"`
-	ConversationID string `json:"conversation_id"`
+	Accounts       []string `json:"accounts"`
+	Kind           string   `json:"kind"`
+	When           string   `json:"when"`
+	Text           string   `json:"text"`
+	ConversationID string   `json:"conversation_id"`
 }
 
 func (s *server) scheduled(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
@@ -96,6 +97,15 @@ func (s *server) scheduled(ctx context.Context, st *store, owner int64, r *http.
 }
 
 func (s *server) createSchedule(ctx context.Context, st *store, owner int64, body scheduleCreateBody) (apiSchedule, error) {
+	if body.Kind == gmailBriefKind {
+		if s.googleApps == nil || body.Text != "" || body.ConversationID != "" || body.When != briefSpec {
+			return apiSchedule{}, errInvalid
+		}
+		return st.createGmailBrief(ctx, owner, body.Accounts)
+	}
+	if len(body.Accounts) != 0 {
+		return apiSchedule{}, errInvalid
+	}
 	conv := strings.TrimSpace(body.ConversationID)
 	if conv == "" {
 		conv = randomID()

@@ -659,6 +659,13 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	}
 	autonomous := timeline != nil && timeline.autonomy && timeline.choice == nil && timeline.followupEvent == ""
 	if autonomous {
+		if match := briefCommand.FindStringSubmatch(strings.ToLower(strings.TrimSpace(q.Message))); match != nil && s.tools && s.googleApps != nil {
+			answer, err := st.briefFromChat(ctx, owner, match[1])
+			if err != nil {
+				return nil, err
+			}
+			return commitReply(answer, func(reply turn) error { return st.appendTurn(ctx, owner, q.ID, reply) })
+		}
 		if start, end, ok := quietFromChat(q.Message); ok {
 			answer := "已关闭 Agent 通知的免打扰。"
 			if start >= 0 {

@@ -251,7 +251,9 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			tools[i] = checkpoint.wrap(tools[i])
 		}
 	}
+	var lastResults []chat.ToolResult
 	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
+		lastResults = tr.Results
 		messages := append([]message{}, base...)
 		messages = append(messages, toolMessages(tr.Results)...)
 		payload := map[string]any{"model": s.model.model, "messages": messages, "stream": false, "think": false, "options": map[string]int{"num_predict": 2048}}
@@ -283,6 +285,11 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		answer, e = agent.Reply(ctx, chat.Request{Question: q})
 		return e
 	})
+	if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && ctx.Err() == nil {
+		if receipt := scheduleReceipt(w.schedules, lastResults); receipt != "" {
+			return receipt, nil
+		}
+	}
 	if err == nil && device && events != nil {
 		if required := checkpoint.event(); required != nil {
 			if e := events("connection_required", required); e != nil {

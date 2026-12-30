@@ -206,13 +206,20 @@ type digestProgress struct {
 const digestHighlights = 24
 
 func (p *digestProgress) add(page mailPage, end time.Time) {
+	page.Items = slices.DeleteFunc(page.Items, func(m mailRow) bool {
+		return m.Received < end.Add(-24*time.Hour).UnixMilli() || m.Received >= end.UnixMilli()
+	})
+	p.collect(page)
+}
+
+func (p *digestProgress) collect(page mailPage) {
 	if p.Seen == nil {
 		p.Seen = make(map[string]bool)
 		p.Counts = make(map[string]int)
 	}
 	p.Page = page.Next
 	for _, m := range page.Items {
-		if !m.Inbox || m.Received < end.Add(-24*time.Hour).UnixMilli() || m.Received >= end.UnixMilli() || p.Seen[m.ID] {
+		if !m.Inbox || p.Seen[m.ID] {
 			continue
 		}
 		p.Seen[m.ID] = true
@@ -231,25 +238,27 @@ func (p *digestProgress) add(page mailPage, end time.Time) {
 		}
 		p.Highlights = append(p.Highlights, item)
 	}
-	slices.SortStableFunc(p.Highlights, func(a, b digestItem) int {
-		if d := strings.Index("高中低", a.Priority) - strings.Index("高中低", b.Priority); d != 0 {
-			return d
-		}
-		if a.Unread != b.Unread {
-			if a.Unread {
-				return -1
-			}
-			return 1
-		}
-		if a.Starred != b.Starred {
-			if a.Starred {
-				return -1
-			}
-			return 1
-		}
-		return 0
-	})
+	slices.SortStableFunc(p.Highlights, digestPriority)
 	p.Highlights = p.Highlights[:min(len(p.Highlights), digestHighlights)]
+}
+
+func digestPriority(a, b digestItem) int {
+	if d := strings.Index("高中低", a.Priority) - strings.Index("高中低", b.Priority); d != 0 {
+		return d
+	}
+	if a.Unread != b.Unread {
+		if a.Unread {
+			return -1
+		}
+		return 1
+	}
+	if a.Starred != b.Starred {
+		if a.Starred {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 // gmailWebLink opens the thread in Gmail's web UI. Thread ids are opaque

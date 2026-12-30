@@ -84,6 +84,7 @@ type timelineWrite struct {
 	// A connector request already provides the next action.
 	connectionRequired bool
 	taskCreated        bool
+	schedules          []scheduledItem
 	followupEvent      string
 	followupChoice     int
 	originalQuestion   string
@@ -147,7 +148,7 @@ func coversAlternatives(options []chatSuggestion, alternatives []string) bool {
 func (w *timelineWrite) options(ctx context.Context, question, answer string) []chatSuggestion {
 	explicit := w.source == nil && (wantsOptions(question) || containsAny(strings.ToLower(answer),
 		"我的建议是", "我建议你", "我更建议", "我更推荐", "你更倾向", "你想选", "你希望我", "你想先", "which would you prefer"))
-	if w.followupEvent != "" || w.connectionRequired || !explicit && utf8.RuneCountInString(answer) < 32 && w.source == nil {
+	if len(w.schedules) > 0 || w.followupEvent != "" || w.connectionRequired || !explicit && utf8.RuneCountInString(answer) < 32 && w.source == nil {
 		return nil
 	}
 	var fallback []chatSuggestion

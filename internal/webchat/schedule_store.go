@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -50,7 +51,8 @@ func schedBinding(owner int64, id string) []byte {
 }
 
 type schedPayload struct {
-	Text string `json:"text"`
+	Text string         `json:"text"`
+	Mail []briefMailbox `json:"mail,omitempty"`
 }
 
 // scheduledGet reads one task inside the owner's scope and opens its payload.
@@ -96,13 +98,37 @@ func (s *store) scheduledList(ctx context.Context, owner int64, limit int) ([]sc
 }
 
 func (s *store) scheduledCreate(ctx context.Context, owner int64, kind, spec, conv, text string, next time.Time) (schedRow, error) {
+	return s.createScheduledPayload(ctx, owner, kind, spec, conv, schedPayload{Text: text}, next)
+}
+
+func (s *store) createScheduledPayload(ctx context.Context, owner int64, kind, spec, conv string, content schedPayload, next time.Time) (schedRow, error) {
 	var x schedRow
 	id := randomID()
-	payload, err := s.sealJSON(schedBinding(owner, id), schedPayload{Text: text})
+	payload, err := s.sealJSON(schedBinding(owner, id), content)
 	if err != nil {
 		return x, err
 	}
 	err = s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		if kind == gmailBriefKind {
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", owner); err != nil {
+				return err
+			}
+			if err := s.checkBriefGrants(ctx, tx, owner, content.Mail); err != nil {
+				return err
+			}
+			var sealed []byte
+			err := scanSched(tx.QueryRow(ctx, "SELECT "+schedFields+",payload FROM webchat.scheduled WHERE owner_id=$1 AND kind='gmail_brief' AND status IN ('active','paused') LIMIT 1 FOR UPDATE", owner), &x, &sealed)
+			if err == nil {
+				var prior schedPayload
+				if x.Status == "active" && x.Spec == spec && s.openJSON(schedBinding(owner, x.ID), sealed, &prior) == nil && slices.Equal(prior.Mail, content.Mail) {
+					return nil
+				}
+				return errConflict
+			}
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
 		var active int
 		if err := tx.QueryRow(ctx, "SELECT count(*) FROM webchat.scheduled WHERE owner_id=$1 AND status='active'", owner).Scan(&active); err != nil {
 			return err
@@ -172,6 +198,10 @@ func (s *store) scheduledAdvance(ctx context.Context, owner int64, id string, fi
 // scheduledDeliver atomically appends the reminder turn and advances the
 // task, so a delivered result and its schedule bookkeeping commit together.
 func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv string, t turn, fireAt, next time.Time, terminal string) error {
+	return s.commitScheduled(ctx, owner, id, conv, t, fireAt, next, terminal, nil)
+}
+
+func (s *store) commitScheduled(ctx context.Context, owner int64, id, conv string, t turn, fireAt, next time.Time, terminal string, brief *briefRun) error {
 	t.Automatic = true
 	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		var active bool
@@ -184,6 +214,18 @@ func (s *store) scheduledDeliver(ctx context.Context, owner int64, id, conv stri
 		status := "active"
 		if terminal != "" {
 			status = terminal
+		}
+		if brief != nil {
+			if err := s.checkBriefGrants(ctx, tx, owner, brief.used); err != nil {
+				return err
+			}
+			state, err := s.sealJSON(briefBinding(owner, id), brief.progress)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, "UPDATE webchat.scheduled SET brief_progress=$3 WHERE owner_id=$1 AND id=$2", owner, id, state); err != nil {
+				return err
+			}
 		}
 		if err := s.appendTurnTx(ctx, tx, owner, conv, t); err != nil {
 			return err

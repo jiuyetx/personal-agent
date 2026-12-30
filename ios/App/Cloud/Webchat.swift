@@ -618,6 +618,12 @@ struct Webchat: Sendable {
         try await post("v1/scheduled", session, ["kind": kind, "when": when, "text": text])
     }
 
+    func createGmailBrief(_ session: CloudSession, accounts: Set<String>) async throws -> ScheduledTask {
+        guard !accounts.isEmpty, accounts.allSatisfy(Self.isID) else { throw AgentError.invalidResponse }
+        return try await post("v1/scheduled", session,
+                              ["kind": "gmail_brief", "when": "0 9,18 * * *", "accounts": accounts.sorted()])
+    }
+
     func updateSchedule(_ session: CloudSession, id: String, action: String) async throws -> ScheduledTask {
         guard Self.isID(id) else { throw AgentError.invalidResponse }
         return try await post("v1/scheduled/" + id, session, ["action": action])

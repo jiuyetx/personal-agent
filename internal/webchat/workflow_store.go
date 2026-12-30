@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -74,11 +73,7 @@ func workflowBinding(ref workflowRef) []byte {
 }
 
 func (s *store) workflowSeal(ref workflowRef, v workflowState) ([]byte, error) {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return s.aead.Seal(nil, nil, data, workflowBinding(ref)), nil
+	return s.sealJSON(workflowBinding(ref), v)
 }
 
 func (s *store) workflowLoad(ctx context.Context, tx pgx.Tx, ref workflowRef, lock bool) (workflowState, error) {
@@ -100,11 +95,7 @@ func (s *store) workflowLoad(ctx context.Context, tx pgx.Tx, ref workflowRef, lo
 
 func (s *store) workflowOpen(ref workflowRef, data []byte) (workflowState, error) {
 	var v workflowState
-	plain, err := s.aead.Open(nil, nil, data, workflowBinding(ref))
-	if err != nil {
-		return v, err
-	}
-	err = json.Unmarshal(plain, &v)
+	err := s.openJSON(workflowBinding(ref), data, &v)
 	return v, err
 }
 
@@ -153,7 +144,7 @@ func (s *store) workflowCreate(ctx context.Context, ref workflowRef, v workflowS
 					return errConflict
 				}
 			}
-			match, err := s.findPersonalTask(ctx, tx, ref.Owner, v.Input.Task)
+			match, err := s.findPersonalTask(ctx, tx, ref.Owner, v.Input)
 			if err != nil {
 				return err
 			}
@@ -218,12 +209,11 @@ func (s *store) workflowChange(ctx context.Context, ref workflowRef, change func
 			attempts=$6,retries=$7,model_tokens=$8,model_calls=$9,model_cost=$10,model_estimated=$11,useful=$12,payload=$13
 			WHERE owner_id=$1 AND id=$2`, ref.Owner, ref.ID, v.Run.Status, workflowDue(v.Run), finish, attempts,
 			retries, v.Usage.Tokens, v.Usage.Calls, v.Usage.Cost, v.Usage.Estimated, v.Useful, data)
-		if err != nil || previous == v.Run.Status || (v.Run.Status != workflow.Completed && v.Run.Status != workflow.Failed) {
+		if err != nil || previous == v.Run.Status || (v.Run.Status != workflow.Completed && v.Run.Status != workflow.Failed && v.Run.Status != workflow.Expired) {
 			return err
 		}
 		key := fmt.Sprintf("%s/%s/%d", ref.ID, v.Run.Status, v.Run.Updated.UnixMicro())
-		return s.recordAgentEvent(ctx, tx, ref.Owner, eventID("workflow", key), false, true,
-			agentEvent{Target: ref.ID, TargetKind: "workflow"})
+		return s.workReceipt(ctx, tx, ref.Owner, key, v.receipt())
 	})
 	return v, err
 }
@@ -237,10 +227,18 @@ type workflowListRow struct {
 }
 
 func (s *store) workflowList(ctx context.Context, owner int64) ([]workflowListRow, error) {
+	return s.workflowSearch(ctx, owner, "")
+}
+
+// Keep the same 50-run window and order for lists and search. Only fetch
+// encrypted outputs for completed runs when searching, plus personal titles.
+func (s *store) workflowSearch(ctx context.Context, owner int64, query string) ([]workflowListRow, error) {
+	query = strings.ToLower(query)
 	out := []workflowListRow{}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id,kind,status,created_at,CASE WHEN kind='personal_task' THEN payload END FROM webchat.workflows
-			WHERE owner_id=$1 ORDER BY created_at DESC,id LIMIT 50`, owner)
+		rows, err := tx.Query(ctx, `SELECT id,kind,status,created_at,
+			CASE WHEN kind='personal_task' OR ($2 AND status='completed') THEN payload END
+			FROM webchat.workflows WHERE owner_id=$1 ORDER BY created_at DESC,id LIMIT 50`, owner, query != "")
 		if err != nil {
 			return err
 		}
@@ -251,56 +249,36 @@ func (s *store) workflowList(ctx context.Context, owner int64) ([]workflowListRo
 			if err := rows.Scan(&row.ID, &row.Kind, &row.Status, &row.Created, &sealed); err != nil {
 				return err
 			}
-			if sealed != nil {
-				task, err := s.workflowOpen(workflowRef{owner, row.ID}, sealed)
+			matches := query == "" || strings.Contains(strings.ToLower(workflowLabel(row.Kind)+" "), query)
+			if row.Kind == "personal_task" || (!matches && row.Status == workflow.Completed) {
+				v, err := s.workflowOpen(workflowRef{owner, row.ID}, sealed)
 				if err != nil {
 					return err
 				}
-				row.Title = task.title()
+				if row.Kind == "personal_task" {
+					row.Title = v.title()
+				}
+				matches = matches || strings.Contains(strings.ToLower(workflowLabel(row.Kind)+" "+row.Title), query) ||
+					row.Status == workflow.Completed && v.matchesOutput(query)
 			}
-			out = append(out, row)
+			if matches {
+				out = append(out, row)
+			}
 		}
 		return rows.Err()
 	})
 	return out, err
 }
 
-// Search the bounded list's owner-encrypted outputs, returning only run metadata.
-func (s *store) workflowSearch(ctx context.Context, owner int64, rows []workflowListRow, query string) ([]workflowListRow, error) {
-	out := []workflowListRow{}
-	query = strings.ToLower(query)
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		for _, row := range rows {
-			if strings.Contains(strings.ToLower(workflowLabel(row.Kind)+" "+row.Title), query) {
-				out = append(out, row)
-				continue
-			}
-			if row.Status != workflow.Completed {
-				continue
-			}
-			v, err := s.workflowLoad(ctx, tx, workflowRef{owner, row.ID}, false)
-			if errors.Is(err, errMissing) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			found := false
-			for _, key := range []string{"report", "summary"} {
-				for _, a := range v.Artifacts[key] {
-					if strings.Contains(strings.ToLower(a.Title+"\n"+a.Text), query) {
-						found = true
-						break
-					}
-				}
-			}
-			if found {
-				out = append(out, row)
+func (v workflowState) matchesOutput(query string) bool {
+	for _, key := range []string{"report", "summary", "deliver"} {
+		for _, a := range v.Artifacts[key] {
+			if strings.Contains(strings.ToLower(a.Title+"\n"+a.Text), query) {
+				return true
 			}
 		}
-		return nil
-	})
-	return out, err
+	}
+	return false
 }
 
 type workflowMetrics struct {
@@ -322,9 +300,7 @@ type workflowMetrics struct {
 }
 
 func (s *store) workflowMetrics(ctx context.Context, owner int64) ([]workflowMetrics, error) {
-	out := []workflowMetrics{}
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT kind,count(*),count(*) FILTER (WHERE status='completed'),
+	return ownerRows(ctx, s, owner, `SELECT kind,count(*),count(*) FILTER (WHERE status='completed'),
 			count(*) FILTER (WHERE status='failed'),count(*) FILTER (WHERE status='expired'),
 			count(*) FILTER (WHERE status='cancelled'),sum(attempts),sum(retries),
 			count(*) FILTER (WHERE useful), count(useful), sum(model_tokens),sum(model_calls),
@@ -333,20 +309,5 @@ func (s *store) workflowMetrics(ctx context.Context, owner int64) ([]workflowMet
 			count(*) FILTER (WHERE model_estimated),
 			avg(extract(epoch FROM finished_at-created_at)) FILTER (WHERE status='completed')::double precision
 			FROM webchat.workflows WHERE owner_id=$1 AND created_at >= now()-interval '30 days'
-			GROUP BY kind ORDER BY kind`, owner)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var m workflowMetrics
-			if err := rows.Scan(&m.Kind, &m.Total, &m.Completed, &m.Failed, &m.Expired, &m.Cancelled, &m.Attempts, &m.Retries,
-				&m.Useful, &m.Rated, &m.ModelTokens, &m.ModelCalls, &m.Cost, &m.Estimated, &m.MeanSeconds); err != nil {
-				return err
-			}
-			out = append(out, m)
-		}
-		return rows.Err()
-	})
-	return out, err
+			GROUP BY kind ORDER BY kind`, pgx.RowToStructByPos[workflowMetrics])
 }

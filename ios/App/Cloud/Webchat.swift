@@ -46,7 +46,7 @@ struct ChatSuggestion: Codable, Equatable, Sendable, Identifiable {
     let kind: String
     let title: String
     let reason: String?
-    var id: String { kind }
+    var id: String { title }
 }
 
 struct SuggestionChoice: Codable, Equatable, Sendable {
@@ -65,6 +65,15 @@ struct TimelineFollowup: Codable, Equatable, Sendable {
     let target: String?
     let options: [Option]?
     var selected: Int?
+    var outcome: String? = nil
+
+    var icon: String {
+        switch outcome {
+        case "completed", "executed": "checkmark.circle"
+        case "failed", "uncertain", "expired": "exclamationmark.circle"
+        default: "bubble.left"
+        }
+    }
 }
 
 struct FollowupChoice: Encodable, Sendable {
@@ -79,6 +88,7 @@ struct FollowupSettings: Decodable, Sendable {
 
 struct PushStatus: Decodable, Sendable {
     let available: Bool
+    var bark: Bool? = nil
 }
 
 struct TimelineItem: Codable, Equatable, Sendable, Identifiable {
@@ -98,6 +108,7 @@ struct TimelineItem: Codable, Equatable, Sendable, Identifiable {
     var title: String? = nil
     var state: String? = nil
     var followup: TimelineFollowup? = nil
+    var isWorkDelivery: Bool { turn?.automatic == true || followup?.outcome != nil }
     var id: String { Self.key(kind, target, turn?.revision ?? 0) }
     var date: Date { Date(timeIntervalSince1970: Double(at) / 1_000_000) }
 
@@ -141,21 +152,6 @@ struct ScheduledTask: Decodable, Identifiable, Sendable {
     let conversationId: String
 
     var isActive: Bool { status == "active" }
-}
-
-struct TodayDigest: Decodable, Sendable {
-    let account: String
-    let email: String
-    let enabled: Bool
-    let cutoff: Int64?
-    let latest: String?
-    let problem: String?
-}
-
-struct TodayInfo: Decodable, Sendable {
-    let digests: [TodayDigest]
-    let scheduled: [ScheduledTask]
-    let tasks: Int
 }
 
 struct ActionReceipt: Decodable, Sendable {
@@ -266,6 +262,7 @@ struct WorkflowDetail: Decodable, Sendable {
             switch name {
             case "plan": "拆解任务"
             case "deliver": "准备交付"
+            case "previous": "读取上次成果"
             case "web": "读取网页"
             case "knowledge": "查找相关资料"
             case "gmail": "查看邮件"
@@ -574,10 +571,14 @@ struct Webchat: Sendable {
         }
     }
 
-    func conversations(_ session: CloudSession) async throws -> [Conversation] {
-        let rows: [Conversation] = try await read(request("v1/conversations", cookie: session.cookie, tag: session.tag))
+    private func list<T: Decodable & Identifiable & Sendable>(_ path: String, _ session: CloudSession) async throws -> [T] where T.ID == String {
+        let rows: [T] = try await read(request(path, cookie: session.cookie, tag: session.tag))
         guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
         return rows
+    }
+
+    func conversations(_ session: CloudSession) async throws -> [Conversation] {
+        try await list("v1/conversations", session)
     }
 
     func history(_ session: CloudSession, id: String, before: Int? = nil) async throws -> [Turn] {
@@ -593,19 +594,21 @@ struct Webchat: Sendable {
         return turns
     }
 
-    private func post<T: Decodable & Sendable>(_ path: String, _ session: CloudSession,
-                                               _ payload: [String: String]) async throws -> T {
+    private func jsonRequest(_ path: String, _ session: CloudSession, _ payload: [String: Any]) throws -> URLRequest {
         var req = try request(path, method: "POST", cookie: session.cookie, tag: session.tag)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONEncoder().encode(payload)
-        let (data, response) = try await network.data(for: req)
-        try check(response)
-        return try decode(data)
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        return req
+    }
+
+    private func post<T: Decodable & Sendable>(_ path: String, _ session: CloudSession,
+                                               _ payload: [String: Any]) async throws -> T {
+        try await read(jsonRequest(path, session, payload))
     }
 
     func scheduled(_ session: CloudSession) async throws -> [ScheduledTask] {
-        let tasks: [ScheduledTask] = try await read(request("v1/scheduled", cookie: session.cookie, tag: session.tag))
-        guard tasks.allSatisfy({ Self.isID($0.id) && Self.isID($0.conversationId) }) else {
+        let tasks: [ScheduledTask] = try await list("v1/scheduled", session)
+        guard tasks.allSatisfy({ Self.isID($0.conversationId) }) else {
             throw AgentError.invalidResponse
         }
         return tasks
@@ -651,11 +654,11 @@ struct Webchat: Sendable {
     }
 
     func followupSource(_ session: CloudSession, kind: String, account: String) async throws -> FollowupSettings {
-        try await postJSON("v1/followups", session, ["kind": kind, "account": account])
+        try await post("v1/followups", session, ["kind": kind, "account": account])
     }
 
     func dismissFollowup(_ session: CloudSession, id: String) async throws {
-        let _: FollowupSettings = try await postJSON("v1/followups", session, ["kind": "dismiss", "event": id])
+        let _: FollowupSettings = try await post("v1/followups", session, ["kind": "dismiss", "event": id])
     }
 
     func pushStatus(_ session: CloudSession) async throws -> PushStatus {
@@ -663,32 +666,17 @@ struct Webchat: Sendable {
     }
 
     func removeSessionPushDevices(_ session: CloudSession) async throws {
-        let _: PushStatus = try await postJSON("v1/push", session, ["action": "remove"])
+        let _: PushStatus = try await post("v1/push", session, ["action": "remove"])
     }
 
     func pushDevice(_ session: CloudSession, token: String, mode: String, action: String) async throws {
-        let _: PushStatus = try await postJSON("v1/push", session, ["token": token, "mode": mode, "action": action])
+        let _: PushStatus = try await post("v1/push", session, ["token": token, "mode": mode, "action": action])
     }
+
+    private struct Acknowledgement: Decodable {}
 
     func dismissSuggestions(_ session: CloudSession, revision: Int) async throws {
-        struct Acknowledgement: Decodable {}
-        let _: Acknowledgement = try await postJSON("v1/timeline", session, ["revision": revision])
-    }
-
-    func today(_ session: CloudSession) async throws -> TodayInfo {
-        try await read(request("v1/today", cookie: session.cookie, tag: session.tag))
-    }
-
-    // MARK: - Confirmed actions, mail rules and goals (V1.3/V1.4)
-
-    private func postJSON<T: Decodable & Sendable>(_ path: String, _ session: CloudSession,
-                                                   _ payload: [String: Any]) async throws -> T {
-        var req = try request(path, method: "POST", cookie: session.cookie, tag: session.tag)
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, response) = try await network.data(for: req)
-        try check(response)
-        return try decode(data)
+        let _: Acknowledgement = try await post("v1/timeline", session, ["revision": revision])
     }
 
     func feed(_ session: CloudSession) async throws -> [FeedItem] {
@@ -696,10 +684,9 @@ struct Webchat: Sendable {
     }
 
     func markFeedRead(_ session: CloudSession, id: String, disposition: String? = nil) async throws {
-        struct Acknowledgement: Decodable {}
         var fields = ["id": id]
         fields["disposition"] = disposition
-        let _: Acknowledgement = try await postJSON("v1/feed", session, fields)
+        let _: Acknowledgement = try await post("v1/feed", session, fields)
     }
 
     func memories(_ session: CloudSession) async throws -> [AgentMemory] {
@@ -709,7 +696,7 @@ struct Webchat: Sendable {
     func saveMemory(_ session: CloudSession, id: String?, kind: MemoryKind, content: String) async throws -> AgentMemory {
         if let id, !Self.isID(id) { throw AgentError.invalidResponse }
         guard (1...2000).contains(content.unicodeScalars.count) else { throw AgentError.oversized }
-        return try await postJSON("v1/memories" + (id.map { "/" + $0 } ?? ""), session,
+        return try await post("v1/memories" + (id.map { "/" + $0 } ?? ""), session,
                                   ["kind": kind.rawValue, "content": content])
     }
 
@@ -738,7 +725,7 @@ struct Webchat: Sendable {
 
     func addKnowledge(_ session: CloudSession, title: String, text: String) async throws -> KnowledgeFile {
         guard Self.validatesKnowledge(title: title, text: text) else { throw AgentError.oversized }
-        return try await postJSON("v1/knowledge", session, ["title": title, "text": text])
+        return try await post("v1/knowledge", session, ["title": title, "text": text])
     }
 
     func removeKnowledge(_ session: CloudSession, id: String) async throws {
@@ -778,13 +765,7 @@ struct Webchat: Sendable {
 
     func controlWorkflow(_ session: CloudSession, id: String, action: String) async throws -> WorkflowDetail {
         guard Self.isID(id) else { throw AgentError.invalidResponse }
-        return try await postJSON("v1/workflows/\(id)", session, ["action": action])
-    }
-
-    func actions(_ session: CloudSession) async throws -> [PendingAction] {
-        let rows: [PendingAction] = try await read(request("v1/actions", cookie: session.cookie, tag: session.tag))
-        guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
-        return rows
+        return try await post("v1/workflows/\(id)", session, ["action": action])
     }
 
     // decideAction approves or cancels a pending action. Approving a calendar
@@ -792,9 +773,7 @@ struct Webchat: Sendable {
     // ActionConflict so the UI can offer a forced retry.
     func decideAction(_ session: CloudSession, id: String, action: String, force: Bool = false) async throws -> PendingAction {
         guard Self.isID(id), action == "approve" || action == "cancel" else { throw AgentError.invalidResponse }
-        var req = try request("v1/actions/" + id, method: "POST", cookie: session.cookie, tag: session.tag)
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["action": action, "force": force])
+        let req = try jsonRequest("v1/actions/" + id, session, ["action": action, "force": force])
         let (data, response) = try await network.data(for: req)
         if let http = response as? HTTPURLResponse, http.statusCode == 409,
            let url = http.url, endpoint.owns(url) {
@@ -811,9 +790,7 @@ struct Webchat: Sendable {
     }
 
     func mailRules(_ session: CloudSession) async throws -> [MailRule] {
-        let rows: [MailRule] = try await read(request("v1/mail-rules", cookie: session.cookie, tag: session.tag))
-        guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
-        return rows
+        try await list("v1/mail-rules", session)
     }
 
     func addMailRule(_ session: CloudSession, match: String, value: String, category: String) async throws -> MailRule {
@@ -821,22 +798,11 @@ struct Webchat: Sendable {
     }
 
     func removeMailRule(_ session: CloudSession, id: String) async throws {
-        guard Self.isID(id) else { throw AgentError.invalidResponse }
-        let req = try request("v1/mail-rules/" + id, method: "DELETE", cookie: session.cookie, tag: session.tag)
-        let (_, response) = try await network.data(for: req)
-        try check(response, type: nil)
+        try await remove("v1/mail-rules", session: session, id: id)
     }
 
     func goals(_ session: CloudSession) async throws -> [Goal] {
-        let rows: [Goal] = try await read(request("v1/goals", cookie: session.cookie, tag: session.tag))
-        guard rows.allSatisfy({ Self.isID($0.id) }) else { throw AgentError.invalidResponse }
-        return rows
-    }
-
-    func createGoal(_ session: CloudSession, title: String, detail: String, targetDate: String, plan: Bool) async throws -> Goal {
-        try await postJSON("v1/goals", session, [
-            "title": title, "detail": detail, "target_date": targetDate, "plan": plan
-        ])
+        try await list("v1/goals", session)
     }
 
     func updateGoal(_ session: CloudSession, id: String, fields: [String: String]) async throws -> Goal {

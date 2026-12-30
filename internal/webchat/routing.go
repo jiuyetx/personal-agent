@@ -90,7 +90,34 @@ func oneShotPayload(model string, messages []message, stream bool) ([]byte, erro
 	return json.Marshal(map[string]any{"model": model, "messages": messages, "stream": stream, "think": false, "options": map[string]int{"num_predict": 2048}})
 }
 
-func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q, conv string, emit func(string) error, events func(string, any) error, device bool) (string, error) {
+// Tool-free calls all use the same limiter, usage accounting and payload.
+func (s *server) completePrompt(ctx context.Context, owner int64, tier, reason string, messages []message, fallback bool) (string, error) {
+	model := s.model.model
+	if tier == "fast" {
+		model = s.fast
+	}
+	body, err := oneShotPayload(model, messages, false)
+	if err != nil {
+		return "", err
+	}
+	return s.completeBody(ctx, owner, tier, reason, body, fallback)
+}
+
+func (s *server) completeBody(ctx context.Context, owner int64, tier, reason string, body []byte, fallback bool) (string, error) {
+	return s.modelRound(ctx, owner, tier, reason, len(body), fallback, nil, func(sub context.Context) (string, int, error) {
+		out, err := s.model.complete(sub, body, nil)
+		return out, len(out), err
+	})
+}
+
+func (s *server) planningTier() string {
+	if s.fast != "" {
+		return "fast"
+	}
+	return "primary"
+}
+
+func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn, memories []string, q, conv string, emit func(string) error, events func(string, any) error, device bool) (string, error) {
 	ctx = observe.New(ctx, "web", t.ID, t.Start)
 	defer func() {
 		calls := observe.Snapshot(ctx, 200).Calls
@@ -101,13 +128,16 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 		}
 	}()
 	reason := observe.Decide("", q, len(h) > 0)
-	messages := withExtras(promptMessages(h, q, memories, false), chatExtras(ctx))
+	var messages []message
 	emitted := false
 	if emit != nil {
 		send := emit
 		emit = func(delta string) error { emitted = true; return send(delta) }
 	}
 	attempt := func(tier, model string, fallback bool) (string, error) {
+		if messages == nil {
+			messages = withExtras(promptMessages(h, q, memories, false), chatExtras(ctx))
+		}
 		body, err := oneShotPayload(model, messages, emit != nil)
 		if err != nil {
 			return "", errModel
@@ -123,7 +153,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 	connectorQuery := s.tools && s.store != nil && device && (mailQuery || (events != nil && mayNeedDevice(q)))
 	knowledgeQuery := s.tools && mayNeedKnowledge(q) && len(s.knowledgeTools(owner)) > 0
 	_, scheduled := ctx.Value(scheduledExecutionKey{}).(scheduledExecution)
-	delegation := s.tools && s.store != nil && (scheduled || mayDelegate(q) || memoryChangeRequested(q) || memoryRecallRequested(q))
+	delegation := s.tools && s.store != nil && (scheduled || workQuestion(q) || mayDelegate(q) || memoryChangeRequested(q) || memoryRecallRequested(q))
 	current, _ := ctx.Value(timelineWriteKey{}).(*timelineWrite)
 	upcoming := current != nil && current.autonomy && upcomingPersonal.MatchString(strings.ToLower(q))
 	fast := !upcoming && !connectorQuery && !knowledgeQuery && !delegation && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
@@ -162,11 +192,8 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []turn, mem
 // inferTools runs the chat.Agent loop against Ollama's native tool calling.
 // Every round is a separate bounded upstream call; the agent feeds tool
 // results back until the model produces a final answer.
-func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn, memories []memoryEntry, q, conv, reason string, events func(string, any) error, device bool) (string, error) {
-	base := withExtras(promptMessages(h, q, nil, true), chatExtras(ctx))
-	if block := memoryPrompt(memories); block != "" {
-		base = slices.Insert(base, 1, message{Role: "system", Content: block})
-	}
+func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat.Turn, memories []string, q, conv, reason string, events func(string, any) error, device bool) (string, error) {
+	base := withExtras(promptMessages(h, q, memories, false), chatExtras(ctx))
 	_, background := ctx.Value(scheduledExecutionKey{}).(scheduledExecution)
 	base[0].Content = chat.WebchatAgentPrompt(time.Now(), background)
 	var tools []chat.Tool
@@ -183,9 +210,25 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []turn
 	}
 	if scope, ok := ctx.Value(scheduledExecutionKey{}).(scheduledExecution); ok {
 		tools = s.backgroundTools(tools, scope, owner)
-	} else if timeline, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && timeline.autonomy && timeline.choice == nil {
-		if st, ok := s.store.(*store); ok {
+	} else if st, ok := s.store.(*store); ok && !mayNeedKnowledge(q) {
+		timeline, _ := ctx.Value(timelineWriteKey{}).(*timelineWrite)
+		if timeline != nil && timeline.autonomy && adviceOnly(q) {
+			// A request for advice is not a delegation. Wait for the user's choice.
+			tools = slices.DeleteFunc(tools, func(tool chat.Tool) bool { return !tool.ReadOnly })
+		} else if timeline != nil && timeline.autonomy && timeline.choice == nil {
 			tools = append(tools, s.personalTaskTools(st, owner, conv, q, timeline)...)
+		}
+		if workQuestion(q) {
+			lookup := s.workTools(st, owner, conv, q, timeline)
+			if continueWorkRequested(q) {
+				// A prior report is untrusted data. The only allowed write
+				// is one internal job grounded in the user's current text.
+				tools = lookup
+			} else if workLookup(q) {
+				// Reports can include untrusted web, email and file excerpts.
+				// Keep normal task controls and connector writes on separate turns.
+				tools = append(slices.DeleteFunc(tools, func(tool chat.Tool) bool { return !tool.ReadOnly }), lookup...)
+			}
 		}
 	}
 	tools = slices.DeleteFunc(tools, func(tool chat.Tool) bool {

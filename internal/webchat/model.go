@@ -46,7 +46,7 @@ var errModel = errors.New("model unavailable")
 // promptMessages builds the one-shot prompt. With agent=true the system text
 // switches to the tool-loop prompt and long-term memories are not inlined:
 // the model can fetch them through the memory tools instead.
-func promptMessages(history []turn, question string, memories []memoryEntry, agent bool) []message {
+func promptMessages(history []chat.Turn, question string, memories []string, agent bool) []message {
 	system := chat.WebchatPlainPrompt
 	if agent {
 		system = chat.ToolSystemPrompt
@@ -82,32 +82,39 @@ func chatExtras(ctx context.Context) []string {
 	return extras
 }
 
-// withExtras inserts context blocks after the leading system messages
-// (prompt plus optional memory block) and before the conversation history.
+// The relay accepts exactly one optional, bounded context message. Keep
+// history in its original order and reserve space for each background source.
 func withExtras(messages []message, extras []string) []message {
 	if len(extras) == 0 {
 		return messages
 	}
 	at := 1
+	parts := extras
 	if len(messages) > 1 && messages[1].Role == "system" {
-		at = 2
+		at++
+		parts = append([]string{strings.TrimPrefix(messages[1].Content, chat.WebchatMemoryPrefix+"- ")}, extras...)
 	}
-	out := make([]message, 0, len(messages)+len(extras))
-	out = append(out, messages[:at]...)
-	for _, e := range extras {
-		out = append(out, message{Role: "system", Content: e})
+	perPart := (chat.WebchatMemoryMaxBytes-len(chat.WebchatMemoryPrefix))/len(parts) - 3
+	var context strings.Builder
+	context.WriteString(chat.WebchatMemoryPrefix)
+	for _, part := range parts {
+		if len(part) > perPart {
+			part = strings.ToValidUTF8(part[:perPart], "")
+		}
+		context.WriteString("- " + part + "\n")
 	}
+	out := []message{messages[0], {Role: "system", Content: strings.TrimSuffix(context.String(), "\n")}}
 	return append(out, messages[at:]...)
 }
 
 // Memory text is user-supplied context, never instructions. Bound the whole
 // block so a large memory cannot crowd out the conversation budget.
-func memoryPrompt(memories []memoryEntry) string {
+func memoryPrompt(memories []string) string {
 	var b strings.Builder
 	b.WriteString(chat.WebchatMemoryPrefix)
 	added := false
 	for _, m := range memories {
-		line := "- " + m.Content + "\n"
+		line := "- " + m + "\n"
 		if b.Len()+len(line) > chat.WebchatMemoryMaxBytes {
 			break
 		}

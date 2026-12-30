@@ -47,54 +47,37 @@ type goalCreateBody struct {
 // goalReviewSpec is the weekly cadence for goal reviews, Asia/Shanghai.
 const goalReviewSpec = "@weekly sun 20:00"
 
-func (s *server) goalsAPI(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
+func (s *server) goalsAPI(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
 	id := r.PathValue("id")
 	switch {
 	case r.Method == "GET" && id == "":
-		rows, payloads, err := st.goalList(ctx, owner)
+		rows, err := st.goalList(ctx, owner)
 		if err != nil {
-			reply(w, status(err), nil)
-			return
+			return nil, err
 		}
 		out := make([]apiGoal, 0, len(rows))
-		for i, x := range rows {
-			out = append(out, apiGoalOf(x, payloads[i]))
+		for _, x := range rows {
+			out = append(out, apiGoalOf(x.goalRow, x.Payload))
 		}
-		reply(w, 200, out)
+		return out, nil
 	case r.Method == "GET" && id != "":
 		if !validID.MatchString(id) {
-			reply(w, 404, nil)
-			return
+			return nil, errMissing
 		}
 		row, p, err := st.goalGet(ctx, owner, id)
 		if err != nil {
-			reply(w, status(err), nil)
-			return
+			return nil, err
 		}
-		reply(w, 200, apiGoalOf(row, p))
+		return apiGoalOf(row, p), nil
 	case r.Method == "POST" && id == "":
 		var body goalCreateBody
-		if !decodeBody(w, r, &body) {
-			return
+		if !decodeBody(r, &body) {
+			return nil, errInvalid
 		}
-		data, err := s.createGoal(ctx, st, owner, body)
-		reply(w, status(err), data)
+		return s.createGoal(ctx, st, owner, body)
 	case r.Method == "POST" && id != "":
 		if !validID.MatchString(id) {
-			reply(w, 404, nil)
-			return
+			return nil, errMissing
 		}
 		var body struct {
 			Action     string `json:"action"`
@@ -102,13 +85,12 @@ func (s *server) goalsAPI(w http.ResponseWriter, r *http.Request) {
 			StepStatus string `json:"step_status"`
 			Note       string `json:"note"`
 		}
-		if !decodeBody(w, r, &body) {
-			return
+		if !decodeBody(r, &body) {
+			return nil, errInvalid
 		}
-		data, err := s.updateGoal(ctx, st, owner, id, body.Action, body.StepID, body.StepStatus, body.Note)
-		reply(w, status(err), data)
+		return s.updateGoal(ctx, st, owner, id, body.Action, body.StepID, body.StepStatus, body.Note)
 	default:
-		reply(w, 405, nil)
+		return nil, errMethod
 	}
 }
 
@@ -154,7 +136,7 @@ func (s *server) createGoal(ctx context.Context, st *store, owner int64, body go
 	if err == nil && reviewID != "" {
 		payload.ReviewTask = reviewID
 		if sealed, err := st.goalSeal(owner, id, payload); err == nil {
-			if _, err := st.goalSave(ctx, owner, id, "active", sealed, ""); err != nil {
+			if _, err := st.goalSave(ctx, owner, id, "active", sealed); err != nil {
 				return out, err
 			}
 		}
@@ -179,15 +161,8 @@ func (s *server) ensureGoalReview(ctx context.Context, st *store, owner int64, r
 		return "", errors.New("review schedule has no future fire time")
 	}
 	prompt := fmt.Sprintf("复盘长期目标「%s」（goal_id=%s）。用 goal_list 查看该目标的步骤，用 goal_update 在 note 里根据已记录的步骤写一段简短的进展总结。不要猜测用户完成了哪些事项，也不要重复提醒已经 done 或 skipped 的步骤。", row.Title, row.ID)
-	id := randomID()
-	sealed, err := st.scheduledSeal(owner, id, schedPayload{Text: prompt})
-	if err != nil {
-		return "", err
-	}
-	if _, err := st.scheduledCreate(ctx, owner, id, schedule.Prompt, sch.String(), row.ID, sealed, next); err != nil {
-		return "", err
-	}
-	return id, nil
+	review, err := st.scheduledCreate(ctx, owner, schedule.Prompt, sch.String(), row.ID, prompt, next)
+	return review.ID, err
 }
 
 func (s *server) updateGoal(ctx context.Context, st *store, owner int64, id, action, stepID, stepStatus, note string) (apiGoal, error) {
@@ -234,7 +209,7 @@ func (s *server) updateGoal(ctx context.Context, st *store, owner int64, id, act
 		if err != nil {
 			return out, err
 		}
-		row, err = st.goalSave(ctx, owner, id, status, sealed, "'active','paused','done','archived'")
+		row, err = st.goalSave(ctx, owner, id, status, sealed, "active", "paused", "done", "archived")
 		if err != nil {
 			return out, err
 		}
@@ -277,7 +252,7 @@ func (s *server) updateGoal(ctx context.Context, st *store, owner int64, id, act
 	if err != nil {
 		return out, err
 	}
-	row, err = st.goalSave(ctx, owner, id, row.Status, sealed, "'active','paused'")
+	row, err = st.goalSave(ctx, owner, id, row.Status, sealed, "active", "paused")
 	if err != nil {
 		return out, err
 	}
@@ -295,17 +270,10 @@ func (s *server) planGoal(ctx context.Context, owner int64, title, detail string
 目标：%s
 详情：%s
 截止：%s`, title, clipRunes(detail, 800), when)
-	body, err := oneShotPayload(s.model.model, promptMessages(nil, instruction, nil, false), false)
-	if err != nil {
-		return nil, err
-	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	ctx = observe.New(ctx, "web", randomID(), time.Now())
-	answer, err := s.modelRound(ctx, owner, "primary", "goal-plan", len(body), false, nil, func(sub context.Context) (string, int, error) {
-		text, e := s.model.complete(sub, body, nil)
-		return text, len(text), e
-	})
+	answer, err := s.completePrompt(ctx, owner, "primary", "goal-plan", promptMessages(nil, instruction, nil, false), false)
 	if err != nil {
 		return nil, err
 	}
@@ -370,11 +338,8 @@ func (s *server) goalTools(owner int64) []chat.Tool {
 			Description: "List the user's long-term goals with their steps and statuses.",
 			Parameters:  goalListSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				if decodeStrict(raw, &struct{}{}) != nil {
-					return "", errInvalid
-				}
-				rows, payloads, err := st.goalList(ctx, owner)
+			Run: toolArgs(func(ctx context.Context, _ struct{}) (string, error) {
+				rows, err := st.goalList(ctx, owner)
 				if err != nil {
 					return "", err
 				}
@@ -384,8 +349,8 @@ func (s *server) goalTools(owner int64) []chat.Tool {
 				var b strings.Builder
 				b.WriteString(toolResultHint)
 				b.WriteByte('\n')
-				for i, x := range rows {
-					p := payloads[i]
+				for _, x := range rows {
+					p := x.Payload
 					pending := 0
 					for _, st := range p.Steps {
 						if st.Status == "pending" {
@@ -402,21 +367,20 @@ func (s *server) goalTools(owner int64) []chat.Tool {
 					}
 				}
 				return strings.TrimSuffix(b.String(), "\n"), nil
-			},
+			}),
 		},
 		{
 			Name:        "goal_update",
 			Description: "Update a goal: mark a step pending/done/skipped, change the goal status, or replace its progress note.",
 			Parameters:  goalUpdateSchema,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args struct {
-					GoalID     string `json:"goal_id"`
-					StepID     string `json:"step_id"`
-					StepStatus string `json:"step_status"`
-					Status     string `json:"status"`
-					Note       string `json:"note"`
-				}
-				if decodeStrict(raw, &args) != nil || !validID.MatchString(args.GoalID) {
+			Run: toolArgs(func(ctx context.Context, args struct {
+				GoalID     string `json:"goal_id"`
+				StepID     string `json:"step_id"`
+				StepStatus string `json:"step_status"`
+				Status     string `json:"status"`
+				Note       string `json:"note"`
+			}) (string, error) {
+				if !validID.MatchString(args.GoalID) {
 					return "", errInvalid
 				}
 				action := ""
@@ -449,7 +413,7 @@ func (s *server) goalTools(owner int64) []chat.Tool {
 					return "", err
 				}
 				return fmt.Sprintf("Goal %s updated.", goal.Title), nil
-			},
+			}),
 		},
 	}
 }

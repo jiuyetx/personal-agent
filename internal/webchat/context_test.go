@@ -3,6 +3,8 @@ package webchat
 import (
 	"strings"
 	"testing"
+
+	"personal-agent/internal/chat"
 )
 
 func TestScoreRecallRanksAndSkipsWindow(t *testing.T) {
@@ -14,7 +16,7 @@ func TestScoreRecallRanksAndSkipsWindow(t *testing.T) {
 		{Conversation: "c1", Revision: 28, Question: "无关的晚饭", Answer: "吃面"},
 	}
 	// floor=27 keeps only revisions <=27 of c1 in scope; c2 has no window.
-	hits := scoreRecall(question, "c1", 27, items)
+	hits := scoreRecall(memoryTerms(question), "c1", 27, items)
 	if len(hits) != 2 {
 		t.Fatalf("expected 2 hits, got %d: %+v", len(hits), hits)
 	}
@@ -32,7 +34,7 @@ func TestScoreRecallRanksAndSkipsWindow(t *testing.T) {
 }
 
 func TestScoreRecallNoTerms(t *testing.T) {
-	if hits := scoreRecall("", "c", 0, []recallHit{{Question: "x", Answer: "y"}}); hits != nil {
+	if hits := scoreRecall(memoryTerms(""), "c", 0, []recallHit{{Question: "x", Answer: "y"}}); hits != nil {
 		t.Fatal("empty question should not recall")
 	}
 }
@@ -54,21 +56,18 @@ func TestRecallBlockBoundsAndLabels(t *testing.T) {
 func TestWithExtrasInsertsAfterSystemPrefix(t *testing.T) {
 	base := []message{
 		{Role: "system", Content: "prompt"},
-		{Role: "system", Content: "memory"},
+		{Role: "system", Content: memoryPrompt([]string{"memory"})},
 		{Role: "user", Content: "hi"},
 		{Role: "assistant", Content: "yo"},
 		{Role: "user", Content: "now"},
 	}
 	out := withExtras(base, []string{"extra-a", "extra-b"})
-	if len(out) != 7 {
-		t.Fatalf("len=%d", len(out))
+	if len(out) != 5 || out[0].Content != "prompt" || !chat.IsWebchatMemoryContext(out[1].Content) ||
+		!strings.Contains(out[1].Content, "memory\n- extra-a\n- extra-b") || out[2].Content != "hi" {
+		t.Fatalf("invalid merged context: %+v", out)
 	}
-	if out[0].Content != "prompt" || out[1].Content != "memory" || out[2].Content != "extra-a" || out[3].Content != "extra-b" || out[4].Content != "hi" {
-		t.Fatalf("extras inserted at wrong position: %+v", out[:5])
-	}
-	// Without a memory block extras land right after the prompt.
-	plain := withExtras([]message{{Role: "system", Content: "p"}, {Role: "user", Content: "q"}}, []string{"x"})
-	if plain[1].Content != "x" || plain[2].Content != "q" {
+	plain := withExtras([]message{{Role: "system", Content: "p"}, {Role: "user", Content: "q"}}, []string{strings.Repeat("面试", 2000), "active job"})
+	if !chat.IsWebchatMemoryContext(plain[1].Content) || !strings.Contains(plain[1].Content, "active job") || plain[2].Content != "q" {
 		t.Fatalf("single-system insertion wrong: %+v", plain)
 	}
 	if got := withExtras(plain, nil); len(got) != 3 {
@@ -103,10 +102,19 @@ func TestSummaryMessagesFiltersSensitiveAndBounds(t *testing.T) {
 	}
 }
 
-func TestContextBatchWatermark(t *testing.T) {
-	// Pure-function coverage lives in scoreRecall/summaryMessages; the store
-	// paging path is exercised by the PostgreSQL isolation suite.
-	if contextWindow != 20 || contextBatch != 40 {
-		t.Fatal("context bounds changed unexpectedly")
+func TestContextBatchFitsRelayWindow(t *testing.T) {
+	batch := make([]turn, 40)
+	for i := range batch {
+		batch[i] = turn{Question: "早期话题", Answer: "背景资料"}
+	}
+	batch[len(batch)-1].Answer = "最近的工作"
+	msgs := summaryMessages("", batch)
+	if len(msgs) != 42 || msgs[0].Role != "system" || msgs[40].Content != "最近的工作" {
+		t.Fatalf("expected the newest 20 pairs and summary request, got %d messages", len(msgs))
+	}
+	for i, m := range msgs[1:] {
+		if m.Role != []string{"user", "assistant"}[i%2] {
+			t.Fatal("invalid role sequence", i, m.Role)
+		}
 	}
 }

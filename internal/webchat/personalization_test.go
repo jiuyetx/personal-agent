@@ -67,7 +67,7 @@ func checkPersonalization(t *testing.T, db *store) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = db.goalSave(t.Context(), id, goal.ID, row.Status, sealed, ""); err != nil {
+		if _, err = db.goalSave(t.Context(), id, goal.ID, row.Status, sealed); err != nil {
 			t.Fatal(err)
 		}
 	}

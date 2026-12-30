@@ -70,12 +70,16 @@ type timelinePage struct {
 	Focus        int64          `json:"focus_revision,omitempty"`
 }
 
+// Legacy clients depend on completed cards moving to the end. Clients
+// with followups receive a separate message and keep the original card.
+const workflowTimestamp = "coalesce(finished_at,created_at)"
+
 const timelineRows = `
 	SELECT timeline_at AS at, conversation_id AS id, revision, 'turn' AS kind, payload,
 		legacy_time, suggestions_dismissed AS dismissed, '' AS title, '' AS state
 	FROM webchat.turns WHERE owner_id=$1
 	UNION ALL
-	SELECT coalesce(finished_at,created_at),id,0,'workflow',CASE WHEN kind='personal_task' THEN payload END,false,false,kind,status
+	SELECT ` + workflowTimestamp + `,id,0,'workflow',CASE WHEN kind='personal_task' THEN payload END,false,false,kind,status
 	FROM webchat.workflows WHERE owner_id=$1
 	UNION ALL
 	SELECT created_at,id,0,'action',NULL,false,false,summary,status
@@ -88,7 +92,7 @@ const timelineFollowups = ` UNION ALL
 func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCursor, newer bool, anchor string, revision int64, followups bool) (timelinePage, error) {
 	rowsSQL := timelineRows
 	if followups {
-		rowsSQL += timelineFollowups
+		rowsSQL = strings.Replace(rowsSQL, workflowTimestamp, "created_at", 1) + timelineFollowups
 	}
 	out := timelinePage{Items: []timelineItem{}, Conversation: timelineConversation(owner)}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
@@ -150,12 +154,8 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 			}
 			key.At, item.At, item.Kind, item.Target = at.UnixMicro(), at.UnixMicro(), key.Kind, key.ID
 			if key.Kind == "turn" {
-				plain, err := s.aead.Open(nil, nil, sealed, binding(owner, key.ID, key.Revision))
-				if err != nil {
-					return err
-				}
 				var value turn
-				if err := json.Unmarshal(plain, &value); err != nil {
+				if err := s.openJSON(binding(owner, key.ID, key.Revision), sealed, &value); err != nil {
 					return err
 				}
 				value.Revision = key.Revision
@@ -201,65 +201,52 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 	return out, err
 }
 
-func (s *server) timelineAPI(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
+func (s *server) timelineAPI(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
+	var err error
 	if r.Method == http.MethodPost {
 		var q struct {
 			Revision int64 `json:"revision"`
 		}
-		if !readV2Body(w, r, &q) {
-			return
+		if !decodeBody(r, &q) {
+			return nil, errInvalid
 		}
 		if q.Revision <= 0 {
-			reply(w, 400, nil)
-			return
+			return nil, errInvalid
 		}
 		err := st.dismissSuggestions(ctx, owner, q.Revision)
-		reply(w, status(err), struct{}{})
-		return
+		return struct{}{}, err
 	}
 	q := r.URL.Query()
+	if q.Get("include") == "work" {
+		if len(q) != 1 {
+			return nil, errInvalid
+		}
+		return st.recentWork(ctx, owner)
+	}
 	before, after, anchor := q.Get("before"), q.Get("after"), q.Get("anchor")
 	if q.Has("q") {
 		term := strings.TrimSpace(q.Get("q"))
 		if term == "" || len(term) > searchQueryLimit || after != "" || anchor != "" || q.Has("revision") {
-			reply(w, 400, nil)
-			return
+			return nil, errInvalid
 		}
 		var cursor *timelineCursor
 		if before != "" {
 			c, err := decodeTimelineCursor(before)
 			if err != nil || c.Kind != "turn" || c.Revision <= 0 {
-				reply(w, 400, nil)
-				return
+				return nil, errInvalid
 			}
 			cursor = &c
 		}
-		result, err := st.searchTimeline(ctx, owner, term, cursor)
-		reply(w, status(err), result)
-		return
+		return st.searchTimeline(ctx, owner, term, cursor)
 	}
 	if before != "" && after != "" || anchor != "" && (!validID.MatchString(anchor) || before != "" || after != "") {
-		reply(w, 400, nil)
-		return
+		return nil, errInvalid
 	}
 	var revision int64
 	if raw := q.Get("revision"); raw != "" {
 		revision, err = strconv.ParseInt(raw, 10, 64)
 		if err != nil || revision <= 0 || anchor == "" {
-			reply(w, 400, nil)
-			return
+			return nil, errInvalid
 		}
 	}
 	var cursor *timelineCursor
@@ -267,12 +254,10 @@ func (s *server) timelineAPI(w http.ResponseWriter, r *http.Request) {
 		if raw != "" {
 			c, err := decodeTimelineCursor(raw)
 			if err != nil {
-				reply(w, 400, nil)
-				return
+				return nil, errInvalid
 			}
 			cursor = &c
 		}
 	}
-	data, err := st.timeline(ctx, owner, cursor, after != "", anchor, revision, q.Get("include") == "followups")
-	reply(w, status(err), data)
+	return st.timeline(ctx, owner, cursor, after != "", anchor, revision, q.Get("include") == "followups")
 }

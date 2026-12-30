@@ -180,3 +180,31 @@ func TestAgentReminderTools(t *testing.T) {
 		}
 	}
 }
+
+func TestWeChatPollReplayAndWatermark(t *testing.T) {
+	b := fixture(t)
+	b.qualityEnabled = true
+	now := time.Now().UTC()
+	batch := result{Cursor: "first", Messages: []message{inbound(t)}}
+	if err := b.applyWeChat(t.Context(), batch, now); err != nil {
+		t.Fatal(err)
+	}
+	b = restart(t, b)
+	b.qualityEnabled = true
+	if b.Cursor != "first" || !b.LearningPollAt.Equal(now) || len(b.Pending) == 0 {
+		t.Fatal("missing persisted poll batch")
+	}
+	pending := len(b.Pending)
+	if err := b.applyWeChat(t.Context(), batch, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Pending) != pending || !b.LearningPollAt.Equal(now) {
+		t.Fatal("replayed delivery or advanced watermark too early")
+	}
+	if err := b.applyWeChat(t.Context(), result{}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if b = restart(t, b); b.Cursor != "first" || !b.LearningPollAt.Equal(now.Add(time.Minute)) {
+		t.Fatal("idle watermark did not advance independently of cursor")
+	}
+}

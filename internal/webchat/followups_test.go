@@ -167,17 +167,26 @@ func checkAutonomousFollowup(t *testing.T, db *store) {
 	if err := json.Unmarshal(feed.Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	var followup string
+	var followup, delivery string
 	for _, item := range page.Items {
-		if item.Followup != nil {
+		if item.Followup != nil && item.Followup.Target == id {
+			if delivery != "" || item.Followup.Outcome != "completed" || item.Followup.Detail != v.Artifacts["deliver"][0].Text {
+				t.Fatal("missing or repeated job result", item.Followup)
+			}
+			delivery = item.Target
+		} else if item.Followup != nil {
 			if followup != "" {
 				t.Fatal("followup duplicated")
 			}
 			followup = item.Target
 		}
 	}
-	if followup == "" {
-		t.Fatal("missing goal followup")
+	if followup == "" || delivery == "" {
+		t.Fatal("missing goal followup or work receipt")
+	}
+	call("GET", "/v1/timeline?include=followups&anchor="+delivery, "", other, 404)
+	if got := call("GET", "/v1/timeline?include=followups&anchor="+delivery, "", token, 200); !strings.Contains(got.Body.String(), v.Artifacts["deliver"][0].Text) {
+		t.Fatal("delivery missing from reopened chat")
 	}
 	if strings.Contains(call("GET", "/v1/timeline", "", token, 200).Body.String(), followup) {
 		t.Fatal("legacy timeline received unsupported event")
@@ -207,7 +216,7 @@ func checkPushQueue(t *testing.T, db *store) {
 		wire = append(wire, req.Header.Get("apns-collapse-id"))
 		if req.URL.Host != "api.sandbox.push.apple.com" || !strings.HasPrefix(req.Header.Get("authorization"), "bearer ") ||
 			req.Header.Get("apns-topic") != "com.example.agent" || strings.Contains(string(raw), "Private excerpt") ||
-			!strings.Contains(string(raw), "pa_target") {
+			!strings.Contains(string(raw), "pa_target") || !strings.Contains(string(raw), pushBody("completed")) {
 			t.Error("bad APNs envelope or content disclosure")
 		}
 		code := 200
@@ -230,7 +239,7 @@ func checkPushQueue(t *testing.T, db *store) {
 	event := eventID("test", "push")
 	enqueue := func() error {
 		return db.scoped(t.Context(), owner, func(tx pgx.Tx) error {
-			return db.recordAgentEvent(t.Context(), tx, owner, event, true, true, agentEvent{Title: "Private excerpt", Detail: "Private excerpt"})
+			return db.recordAgentEvent(t.Context(), tx, owner, event, true, true, agentEvent{Title: "Private excerpt", Detail: "Private excerpt", Outcome: "completed"})
 		})
 	}
 	if err := enqueue(); err != nil {
@@ -286,6 +295,46 @@ func checkLiveAutonomy(t *testing.T, db *store) {
 	v, err := db.workflowChange(t.Context(), workflowRef{owner, id}, nil)
 	if err != nil || v.Run.Status != "completed" || len(v.Artifacts["deliver"]) != 1 {
 		t.Fatalf("live delivery status %s, artifacts %d, steps %+v, err %v", v.Run.Status, len(v.Artifacts["deliver"]), v.Run.Steps, err)
+	}
+	if _, err := db.addKnowledge(t.Context(), owner, "Neon", "示例项目 Neon 的目标是在四月上线阅读清单，负责人是小林。"); err != nil {
+		t.Fatal(err)
+	}
+	submit := func(text string) {
+		t.Helper()
+		result := request(h, "POST", "/v1/chat", fmt.Sprintf(`{"message":%q,"timeline":true,"autonomy":true}`, text), token)
+		if result.Code != 200 {
+			t.Fatalf("live chat status %d: %.200s", result.Code, result.Body)
+		}
+	}
+	complete := func(n int) workflowState {
+		t.Helper()
+		jobs, err := db.workflowList(t.Context(), owner)
+		if err != nil || len(jobs) != n {
+			t.Fatalf("expected %d jobs, got %d (%v)", n, len(jobs), err)
+		}
+		ref := workflowRef{owner, jobs[0].ID}
+		for range 3 {
+			s.runWorkflowStep(t.Context(), db, ref)
+		}
+		v, err := db.workByID(t.Context(), owner, ref.ID)
+		if err != nil || v.workText(1500) == "" {
+			t.Fatalf("missing live report: %v (%v)", v.Run.Status, err)
+		}
+		return v
+	}
+	submit("请在后台帮我整理知识库里的「Neon」项目报告")
+	first := complete(2)
+	if len(first.Artifacts["knowledge"]) != 1 {
+		t.Fatal("missing knowledge source")
+	}
+	submit("基于上一份 Neon 项目报告，帮我整理一份行动清单，请创建后台任务。")
+	next := complete(3)
+	if next.Input.Task.BasedOn != first.Input.ID {
+		t.Fatal("incorrect source for continuation")
+	}
+	items, err := db.recentWork(t.Context(), owner)
+	if err != nil || len(items) != 3 || items[0].Followup.Target != next.Input.ID {
+		t.Fatal("missing recent deliveries", err)
 	}
 }
 

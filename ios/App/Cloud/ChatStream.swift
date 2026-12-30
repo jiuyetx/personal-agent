@@ -4,6 +4,8 @@ struct Receipt: Decodable, Sendable, Equatable {
     let conversationId: String
     let traceId: String
     let revision: Int
+    var suggestions: [ChatSuggestion]? = nil
+    var choice: SuggestionChoice? = nil
 }
 
 /// Parse bytes before decoding UTF-8 so that a packet boundary never splits a character.

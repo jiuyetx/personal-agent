@@ -26,25 +26,26 @@ func sessionTagForToken(token string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-func (s *server) sessionInfo(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	reply(w, 200, map[string]any{"session_id": sessionTag(r), "operator": s.operatorID > 0 && owner == s.operatorID})
+func (s *server) sessionInfo(w http.ResponseWriter, r *http.Request, owner int64) {
+	_, persistent := s.store.(*store)
+	reply(w, 200, map[string]any{
+		"session_id": sessionTag(r), "operator": s.operatorID > 0 && owner == s.operatorID,
+		"work_updates": persistent,
+	})
+}
+
+func (s *server) operatorOnly(next http.HandlerFunc) http.HandlerFunc {
+	return s.withOwner(func(w http.ResponseWriter, r *http.Request, owner int64) {
+		if s.operatorID <= 0 || owner != s.operatorID {
+			reply(w, 403, nil)
+			return
+		}
+		next(w, r)
+	})
 }
 
 func (s *server) traces(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	if s.operatorID <= 0 || owner != s.operatorID {
-		reply(w, 403, nil)
-		return
-	}
+	var err error
 	id := r.URL.Query().Get("id")
 	if id != "" && !validID.MatchString(id) {
 		reply(w, 400, nil)
@@ -84,15 +85,6 @@ type traceOwner struct {
 // can attribute cost and latency per user. Logins resolve through the public
 // GitHub profile API and are cached; failures degrade to the numeric ID.
 func (s *server) traceOwners(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	if s.operatorID <= 0 || owner != s.operatorID {
-		reply(w, 403, nil)
-		return
-	}
 	rows, err := recent(s.journal.dir, "")
 	if err != nil {
 		reply(w, status(err), nil)

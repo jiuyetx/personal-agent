@@ -96,11 +96,7 @@ func (s *server) actionTools(owner int64, conversation string) []chat.Tool {
 			Name:        "gmail_send",
 			Description: "Propose sending a Gmail message (or reply, when reply_to is set) for user approval. Nothing is sent until the user approves in the app. " + pendingNote,
 			Parameters:  gmailSendSchema,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args gmailSendArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args gmailSendArgs) (string, error) {
 				rec, err := s.manageConn(ctx, owner, "gmail", args.Account)
 				if err != nil {
 					return "", err
@@ -130,41 +126,33 @@ func (s *server) actionTools(owner int64, conversation string) []chat.Tool {
 					kind = "gmail_reply"
 				}
 				return s.proposeAction(ctx, owner, conversation, kind, p)
-			},
+			}),
 		},
 		{
 			Name:        "calendar_event",
 			Description: "Propose creating an event on the user's primary Google Calendar for user approval. Conflicting slots are rejected at approval time unless the user forces them. " + pendingNote,
 			Parameters:  calendarEventSchema,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args calendarEventArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args calendarEventArgs) (string, error) {
 				rec, err := s.manageConn(ctx, owner, "calendar", args.Account)
 				if err != nil {
 					return "", err
 				}
 				p := actionPayload{Account: rec.Account.ID, Title: strings.TrimSpace(args.Title), Start: args.Start, End: args.End}
 				return s.proposeAction(ctx, owner, conversation, "calendar_event", p)
-			},
+			}),
 		},
 		{
 			Name:        "gmail_modify",
 			Description: "Propose a Gmail label change (star/read/archive etc.) for user approval. " + pendingNote,
 			Parameters:  gmailModifySchema,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args gmailModifyArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args gmailModifyArgs) (string, error) {
 				rec, err := s.manageConn(ctx, owner, "gmail", args.Account)
 				if err != nil {
 					return "", err
 				}
 				p := actionPayload{Account: rec.Account.ID, MessageID: args.MessageID, MailAction: args.Action}
 				return s.proposeAction(ctx, owner, conversation, "gmail_modify", p)
-			},
+			}),
 		},
 	}
 }

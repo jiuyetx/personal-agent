@@ -32,16 +32,18 @@ struct ChatView: View {
     }
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
             if empty {
                 introduction
             } else {
-                transcript
+                GeometryReader { bounds in
+                    transcript(minHeight: bounds.size.height)
+                }
             }
+            composer
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         .background {
-            Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
+            Color(uiColor: empty ? .systemGroupedBackground : .systemBackground).ignoresSafeArea()
             if empty {
                 RadialGradient(colors: [Color.agentGreen.opacity(scheme == .dark ? 0.14 : 0.09), .clear],
                                center: .init(x: 0.5, y: 0.34), startRadius: 0, endRadius: 300)
@@ -126,7 +128,7 @@ struct ChatView: View {
         .buttonStyle(.plain)
     }
 
-    private var transcript: some View {
+    private func transcript(minHeight: CGFloat) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 18) {
@@ -173,7 +175,8 @@ struct ChatView: View {
                         .onDisappear { atBottom = false }
                 }
                 .padding(.horizontal, 18).padding(.vertical, 16)
-                .frame(maxWidth: 760).frame(maxWidth: .infinity)
+                .frame(maxWidth: 760, minHeight: minHeight, alignment: .top)
+                .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
@@ -193,13 +196,17 @@ struct ChatView: View {
                 if atBottom || old == nil { proxy.scrollTo("end", anchor: .bottom) }
                 else if unreadID == nil { unreadID = new }
             }
+            .onChange(of: model.revision) { clearSelection() }
+            .onChange(of: model.items.last?.turn?.suggestions) { _, options in
+                if options != nil && atBottom && !model.awayFromLatest { proxy.scrollTo("end", anchor: .bottom) }
+            }
             .onChange(of: model.focusVersion) {
                 guard let id = model.focusID else { return }
                 proxy.scrollTo(id, anchor: id == "end" || model.awayFromLatest ? .bottom : .top)
             }
             .overlay(alignment: .bottomTrailing) {
                 if model.awayFromLatest || !atBottom {
-                    Button(unreadID != nil ? "新消息" : "回到最新", systemImage: "arrow.down") {
+                    Button(model.pendingDelivery ? "有新成果" : (unreadID != nil ? "新消息" : "回到最新"), systemImage: "arrow.down") {
                         if model.awayFromLatest { Task { await model.sync(reset: true) } }
                         else { proxy.scrollTo("end", anchor: .bottom) }
                     }
@@ -224,13 +231,10 @@ struct ChatView: View {
     @ViewBuilder private func row(_ item: TimelineItem) -> some View {
         if let turn = item.turn {
             VStack(alignment: .leading, spacing: 10) {
-                exchange(turn.question, turn.answer, automatic: turn.automatic == true)
-                if let options = turn.suggestions, !options.isEmpty {
-                    choices(turn, options: options, target: item.target, date: item.date)
-                }
+                exchange(turn.question, turn.answer, item: item)
                 if item.legacyTime != true {
                     Text(item.date, format: .dateTime.hour().minute())
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.caption2).foregroundStyle(.secondary).padding(.leading, 5)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -265,8 +269,14 @@ struct ChatView: View {
 
     private func followupCard(_ item: TimelineItem, _ update: TimelineFollowup) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(update.title ?? "Agent 的新进展", systemImage: "bubble.left")
-                .font(.subheadline.weight(.semibold))
+            HStack {
+                Label(update.title ?? "Agent 的新进展", systemImage: update.icon)
+                    .font(.subheadline.weight(.semibold))
+                if update.outcome != nil {
+                    Spacer()
+                    Text(item.date, style: .time).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if let detail = update.detail {
                 Text(detail).font(.subheadline).textSelection(.enabled)
             }
@@ -274,37 +284,34 @@ struct ChatView: View {
                 Button("查看定时任务", action: openTasks).buttonStyle(.bordered)
             } else if update.targetKind == "workflow", let id = update.target {
                 Button("查看任务详情") { workflow(id) }.buttonStyle(.bordered)
+            } else if update.targetKind == "action", let id = update.target {
+                Button("查看操作详情") { review(id) }.buttonStyle(.bordered)
             }
             if let options = update.options, !options.isEmpty {
-                if (update.selected ?? 0) == 0 && Date.now.timeIntervalSince(item.date) < 7 * 86400 {
-                    ForEach(Array(options.enumerated()), id: \.offset) { index, option in
-                        Button(option.label) {
-                            focused = false
-                            Task {
-                                if model.awayFromLatest { await model.sync(reset: true) }
-                                if !model.awayFromLatest {
-                                    model.send(followup: .init(id: item.target, option: index + 1), selection: option.label)
-                                }
+                let choices = model.selectedOptions(for: item)
+                let active = choices.isEmpty && (update.selected ?? 0) == 0 && Date.now.timeIntervalSince(item.date) < 7 * 86400
+                ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                    ReplyOption(title: option.label, selected: choices.contains(index + 1), active: active,
+                                identifier: "followup-option-\(index + 1)") {
+                        focused = false
+                        Task {
+                            if model.awayFromLatest { await model.sync(reset: true) }
+                            if !model.awayFromLatest {
+                                model.send(followup: .init(id: item.target, option: index + 1), selection: option.label)
                             }
                         }
-                        .buttonStyle(.bordered)
-                        .accessibilityIdentifier("followup-option-\(index + 1)")
                     }
+                }
+                if active {
                     Button("暂时不用") { Task { await model.dismissFollowup(item.target) } }
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else if let selected = update.selected, selected > 0, options.indices.contains(selected - 1) {
-                    Text("已选择 · " + options[selected - 1].label)
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondary)
                 } else if update.selected == -1 {
                     Text("已跳过").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
         .disabled(model.busy || model.needsRefresh)
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background, in: .rect(cornerRadius: 14))
+        .modifier(AgentBubble())
     }
 
     private func statusText(_ state: String?) -> String {
@@ -351,67 +358,60 @@ struct ChatView: View {
         .buttonStyle(.plain)
     }
 
-    private func choices(_ turn: TimelineItem.Message, options: [ChatSuggestion], target: String, date: Date) -> some View {
-        let active = target == model.conversationID && turn.revision == model.revision &&
-            turn.suggestionsDismissed != true && !model.awayFromLatest && Date.now.timeIntervalSince(date) < 7 * 86400
-        return VStack(alignment: .leading, spacing: 7) {
-            ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
-                if active {
-                    Button {
-                        if multiSelect {
-                            if !selected.insert(index + 1).inserted { selected.remove(index + 1) }
-                        } else {
-                            submit(options, selected: [index + 1], revision: turn.revision)
-                        }
-                    } label: {
-                        HStack(spacing: 9) {
-                            if multiSelect {
-                                Image(systemName: selected.contains(index + 1) ? "checkmark.circle.fill" : "circle")
-                            }
-                            optionLabel(option, index: index)
-                        }
+    private func choices(_ item: TimelineItem, turn: TimelineItem.Message, options: [ChatSuggestion]) -> some View {
+        let saved = model.selectedOptions(for: item)
+        let active = saved.isEmpty && item.target == model.conversationID && turn.revision == model.revision &&
+            turn.suggestionsDismissed != true && !model.awayFromLatest && Date.now.timeIntervalSince(item.date) < 7 * 86400
+        let multiple = active && multiSelect
+        return VStack(alignment: .leading, spacing: 9) {
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                let number = index + 1
+                ReplyOption(title: option.title, selected: (multiple ? selected : saved).contains(number),
+                            active: active, multiple: multiple, identifier: "suggestion-\(number)") {
+                    if multiple {
+                        if !selected.insert(number).inserted { selected.remove(number) }
+                    } else {
+                        submit(options, selected: [number], revision: turn.revision)
                     }
-                    .disabled(model.busy || model.needsRefresh || dismissalPending)
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("suggestion-\(index + 1)")
-                } else {
-                    optionLabel(option, index: index)
                 }
             }
-            if active {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) { choiceControls(turn, options: options) }
-                    VStack(alignment: .leading) { choiceControls(turn, options: options) }
+            if multiple {
+                HStack(spacing: 20) {
+                    Button("发送所选") { submit(options, selected: selected.sorted(), revision: turn.revision) }
+                        .disabled(selected.isEmpty)
+                    Button("取消多选", action: clearSelection)
                 }
                 .font(.subheadline)
-                .disabled(model.busy || model.needsRefresh || dismissalPending)
-            } else {
-                Text(turn.suggestionsDismissed == true ? "已跳过" : "历史建议")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .padding(.leading, 34)
-        .onChange(of: model.revision) { clearSelection() }
-    }
-
-    @ViewBuilder private func choiceControls(_ turn: TimelineItem.Message, options: [ChatSuggestion]) -> some View {
-        if multiSelect {
-            Button("执行所选") { submit(options, selected: selected.sorted(), revision: turn.revision) }
-                .disabled(selected.isEmpty)
-            Button("取消多选", action: clearSelection)
-        } else {
-            Button("多选") { multiSelect = true }
-            Button("换一批") {
-                model.send(choice: .init(revision: turn.revision, refresh: true), selection: "换一批建议")
-            }
-            Button("暂时不用") {
-                dismissalPending = true
-                Task {
-                    await model.dismiss(turn.revision)
-                    dismissalPending = false
+            } else if active {
+                HStack(spacing: 8) {
+                    if let reason = options.first?.reason, !reason.isEmpty {
+                        Text("推荐第一项，" + reason).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Menu {
+                        Button("多选", systemImage: "checklist") { multiSelect = true }
+                        Button("换一批", systemImage: "arrow.clockwise") {
+                            model.send(choice: .init(revision: turn.revision, refresh: true), selection: "换一批建议")
+                        }
+                        Button("暂时不用", systemImage: "xmark") {
+                            dismissalPending = true
+                            Task {
+                                await model.dismiss(turn.revision)
+                                dismissalPending = false
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis").frame(width: 34, height: 24).contentShape(Rectangle())
+                    }
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("更多建议操作")
+                    .accessibilityIdentifier("suggestion-options")
                 }
+            } else if turn.suggestionsDismissed == true {
+                Text("已跳过").font(.caption).foregroundStyle(.secondary)
             }
         }
+        .disabled(model.busy || model.needsRefresh || dismissalPending)
     }
 
     private func clearSelection() {
@@ -420,22 +420,11 @@ struct ChatView: View {
     }
 
     private func submit(_ options: [ChatSuggestion], selected: [Int], revision: Int) {
+        guard !selected.isEmpty, selected.allSatisfy({ options.indices.contains($0 - 1) }) else { return }
         let titles = selected.map { options[$0 - 1].title }.joined(separator: "、")
         focused = false
         model.send(choice: .init(revision: revision, options: selected), selection: titles)
         clearSelection()
-    }
-
-    private func optionLabel(_ option: ChatSuggestion, index: Int) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("\(index + 1). \(option.title)").font(.subheadline.weight(.medium))
-            if index == 0, let reason = option.reason, !reason.isEmpty {
-                Text(reason).font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(11)
-        .background(.background, in: .rect(cornerRadius: 12))
     }
 
     private func quote(_ answer: String) {
@@ -444,24 +433,31 @@ struct ChatView: View {
         focused = true
     }
 
-    private func exchange(_ question: String, _ answer: String, automatic: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
+    private func exchange(_ question: String, _ answer: String, item: TimelineItem? = nil) -> some View {
+        let automatic = item?.turn?.automatic == true
+        return VStack(alignment: .leading, spacing: 13) {
             if !automatic {
                 Text(question)
                     .textSelection(.enabled)
                     .padding(.horizontal, 16).padding(.vertical, 12)
-                    .background(Color.agentGreen.opacity(0.12), in: .rect(cornerRadius: 18))
-                    .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 34)
+                    .background(scheme == .dark ? Color(red: 0.13, green: 0.30, blue: 0.46) :
+                        Color(red: 0.72, green: 0.86, blue: 0.99), in: .rect(cornerRadius: 21))
+                    .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 42)
             }
-            HStack(alignment: .top, spacing: 10) {
-                Image("Brand").resizable().frame(width: 26, height: 26)
-                VStack(alignment: .leading, spacing: 6) {
-                    if automatic { Text(question).font(.headline) }
-                    if answer.isEmpty { ProgressView().padding(.top, 3) }
-                    else { Text(MarkdownRenderer.render(answer)).lineSpacing(5).textSelection(.enabled) }
+            VStack(alignment: .leading, spacing: 12) {
+                if automatic { Text(question).font(.headline) }
+                if answer.isEmpty {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(MarkdownRenderer.render(answer)).lineSpacing(4).textSelection(.enabled)
+                }
+                if let item, let turn = item.turn, let options = turn.suggestions, !options.isEmpty {
+                    choices(item, turn: turn, options: options)
                 }
             }
+            .modifier(AgentBubble())
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var composer: some View {
@@ -537,5 +533,63 @@ struct ChatView: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .frame(maxWidth: 800).frame(maxWidth: .infinity)
+    }
+}
+
+private struct AgentBubble: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 16).padding(.vertical, 14)
+            .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 22))
+            .padding(.trailing, 22)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ReplyOption: View {
+    let title: String
+    let selected: Bool
+    let active: Bool
+    var multiple = false
+    let identifier: String
+    let choose: () -> Void
+
+    var body: some View {
+        if active {
+            Button(action: choose) { label }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(identifier)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityHint(multiple ? "切换选择" : "发送这条回复")
+        } else {
+            label
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier(identifier + (selected ? "-selected" : "-inactive"))
+        }
+    }
+
+    private var label: some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.subheadline)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if selected || multiple {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3).accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(selected || active ? Color.primary : Color.secondary)
+        .padding(.horizontal, 11).padding(.vertical, 10)
+        .frame(minHeight: 44)
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(selected ? Color.primary : Color.secondary.opacity(active ? 0.65 : 0.45),
+                              style: StrokeStyle(lineWidth: selected ? 1.25 : 1, dash: selected || active ? [] : [3, 3]))
+        }
+        .contentShape(Rectangle())
     }
 }

@@ -1,6 +1,7 @@
 package webchat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -42,10 +43,26 @@ type convSearchArgs struct {
 	Query string `json:"query"`
 }
 
+// toolArgs decodes the declared argument type before any tool-specific
+// validation or side effects. Owner and conversation stay in the closure.
+func toolArgs[T any](run func(context.Context, T) (string, error)) func(context.Context, json.RawMessage) (string, error) {
+	return func(ctx context.Context, raw json.RawMessage) (string, error) {
+		var args T
+		if decodeStrict(raw, &args) != nil {
+			return "", errInvalid
+		}
+		return run(ctx, args)
+	}
+}
+
 // decodeStrict rejects unknown fields so a model cannot smuggle extra
 // arguments past the declared schema.
 func decodeStrict(raw json.RawMessage, v any) error {
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	return decodeOne(bytes.NewReader(raw), v)
+}
+
+func decodeOne(r io.Reader, v any) error {
+	dec := json.NewDecoder(r)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return err
@@ -101,11 +118,7 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 			Description: "Search or list the user's own long-term memories. Empty query returns the most recent entries.",
 			Parameters:  memorySearchSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args memoryQueryArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args memoryQueryArgs) (string, error) {
 				limit := args.Limit
 				if limit <= 0 {
 					limit = toolMemoryLimit
@@ -124,17 +137,13 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 					entries = rankMemories(entries, query, limit)
 				}
 				return formatMemories(entries), nil
-			},
+			}),
 		},
 		{
 			Name:        "memory_add",
 			Description: "Save an explicitly requested fact, preference or checkpoint about the user. Never store inferred traits, secrets or content from tools without the user asking.",
 			Parameters:  memoryAddSchema,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args memoryAddArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args memoryAddArgs) (string, error) {
 				content := strings.TrimSpace(args.Content)
 				if !memoryContentOK(content) {
 					return "", errInvalid
@@ -160,24 +169,20 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 					return "", err
 				}
 				return fmt.Sprintf("Memory saved (id %s, %s).", entry.ID, entry.Created.Format(time.RFC3339)), nil
-			},
+			}),
 		},
 		{
 			Name:        "conversation_search",
 			Description: "Search the user's own past chat conversations for a text snippet.",
 			Parameters:  convSearchSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args convSearchArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, args convSearchArgs) (string, error) {
 				hits, err := s.store.search(ctx, owner, args.Query)
 				if err != nil {
 					return "", err
 				}
 				return formatHits(hits), nil
-			},
+			}),
 		},
 	}
 	tools = append(tools, s.scheduleTools(owner, conversation)...)

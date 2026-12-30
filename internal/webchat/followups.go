@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -30,6 +29,7 @@ type followupOption struct {
 }
 
 type agentEvent struct {
+	Outcome    string           `json:"outcome,omitempty"`
 	Title      string           `json:"title,omitempty"`
 	Detail     string           `json:"detail,omitempty"`
 	Options    []followupOption `json:"options,omitempty"`
@@ -54,14 +54,15 @@ func ensureFollowups(ctx context.Context, tx pgx.Tx, owner int64) error {
 }
 
 func (s *store) recordAgentEvent(ctx context.Context, tx pgx.Tx, owner int64, id string, visible, push bool, data agentEvent) error {
-	raw, err := json.Marshal(data)
+	sealed, err := s.sealJSON(eventBinding(owner, id), data)
 	if err != nil {
 		return err
 	}
-	sealed := s.aead.Seal(nil, nil, raw, eventBinding(owner, id))
-	res, err := tx.Exec(ctx, `INSERT INTO webchat.agent_events(owner_id,id,visible,payload) VALUES($1,$2,$3,$4)
-		ON CONFLICT (owner_id,id) DO NOTHING`, owner, id, visible, sealed)
-	if err != nil || res.RowsAffected() == 0 || !push {
+	bark := push && owner > 0 && owner == s.barkOwner && data.Outcome != ""
+	res, err := tx.Exec(ctx, `INSERT INTO webchat.agent_events(owner_id,id,visible,payload,bark_due,delivery)
+		VALUES($1,$2,$3,$4,CASE WHEN $5 THEN clock_timestamp() END,$6)
+		ON CONFLICT (owner_id,id) DO NOTHING`, owner, id, visible, sealed, bark, data.Outcome != "")
+	if err != nil || res.RowsAffected() == 0 || !push || bark {
 		return err
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO webchat.push_queue(owner_id,event_id,device_id)
@@ -71,13 +72,9 @@ func (s *store) recordAgentEvent(ctx context.Context, tx pgx.Tx, owner int64, id
 }
 
 func (s *store) agentEventOpen(owner int64, id string, sealed []byte) (agentEvent, error) {
-	var out agentEvent
-	raw, err := s.aead.Open(nil, nil, sealed, eventBinding(owner, id))
-	if err != nil {
-		return out, err
-	}
-	err = json.Unmarshal(raw, &out)
-	return out, err
+	var v agentEvent
+	err := s.openJSON(eventBinding(owner, id), sealed, &v)
+	return v, err
 }
 
 func (s *store) activeFollowup(ctx context.Context, owner int64, id string) (agentEvent, error) {
@@ -173,48 +170,33 @@ func quietUntil(now time.Time, start, end int) time.Time {
 	return now
 }
 
-func (s *server) followupsAPI(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
+func (s *server) followupsAPI(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
+	var err error
 	if r.Method == "POST" {
 		var q struct {
 			Kind    string `json:"kind"`
 			Account string `json:"account,omitempty"`
 			Event   string `json:"event,omitempty"`
 		}
-		if !readV2Body(w, r, &q) {
-			return
+		if !decodeBody(r, &q) {
+			return nil, errInvalid
 		}
 		switch q.Kind {
 		case "dismiss":
 			if q.Account != "" || !validID.MatchString(q.Event) {
-				reply(w, 400, nil)
-				return
+				return nil, errInvalid
 			}
 			err = st.scoped(ctx, owner, func(tx pgx.Tx) error { return selectFollowup(ctx, tx, owner, q.Event, -1) })
 		case "gmail", "calendar":
 			if q.Event != "" || q.Account != "" && !validID.MatchString(q.Account) {
-				reply(w, 400, nil)
-				return
+				return nil, errInvalid
 			}
 			if q.Account != "" {
 				if s.googleApps == nil {
-					reply(w, 403, nil)
-					return
+					return nil, errDenied
 				}
 				if _, err = s.googleConn(ctx, owner, q.Kind, q.Account); err != nil {
-					reply(w, status(err), nil)
-					return
+					return nil, err
 				}
 			}
 			err = st.scoped(ctx, owner, func(tx pgx.Tx) error {
@@ -229,31 +211,10 @@ func (s *server) followupsAPI(w http.ResponseWriter, r *http.Request) {
 			err = errInvalid
 		}
 		if err != nil {
-			reply(w, status(err), nil)
-			return
+			return nil, err
 		}
 	}
-	value, err := st.followupSettings(ctx, owner)
-	reply(w, status(err), value)
-}
-
-func (s *server) startFollowups(st *store) func() {
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		tick := time.NewTicker(30 * time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				s.followupTick(ctx, st, time.Now())
-			}
-		}
-	}()
-	return func() { cancel(); <-done }
+	return st.followupSettings(ctx, owner)
 }
 
 func (s *server) followupTick(ctx context.Context, st *store, now time.Time) {
@@ -332,14 +293,14 @@ func goalFollowups(ctx context.Context, st *store, owner int64, now time.Time) [
 	if err != nil || dismissed >= 2 {
 		return nil
 	}
-	rows, payload, err := st.goalList(ctx, owner)
+	rows, err := st.goalList(ctx, owner)
 	if err != nil {
 		return nil
 	}
 	var result []pendingFollowup
 	today := now.In(beijing).Format(time.DateOnly)
 	inThree := now.In(beijing).AddDate(0, 0, 3).Format(time.DateOnly)
-	for i, g := range rows {
+	for _, g := range rows {
 		if g.Status != "active" {
 			continue
 		}
@@ -351,7 +312,7 @@ func goalFollowups(ctx context.Context, st *store, owner int64, now time.Time) [
 			}
 		}
 		if kind == "" && g.Updated.Before(now.AddDate(0, 0, -7)) {
-			for _, step := range payload[i].Steps {
+			for _, step := range g.Payload.Steps {
 				if step.Status == "pending" {
 					kind, key, detail = "这个目标可以继续了", fmt.Sprintf("%s/%d", g.ID, g.Updated.Unix()), "下一步 "+clipRunes(step.Title, 100)
 					break

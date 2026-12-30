@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -83,11 +82,8 @@ func (s *store) loadDigest(ctx context.Context, j *digestJob) (digestProgress, e
 			WHERE owner_id=$1 AND account_id=$2 AND lease=$3`, j.owner, j.account, j.lease).Scan(&j.cutoff, &data); err != nil {
 			return err
 		}
-		if data != nil {
-			plain, err := s.aead.Open(nil, nil, data, j.aad())
-			if err != nil || json.Unmarshal(plain, &progress) != nil {
-				return errDenied
-			}
+		if data != nil && s.openJSON(j.aad(), data, &progress) != nil {
+			return errDenied
 		}
 		return nil
 	})
@@ -123,12 +119,8 @@ func (s *store) loadDigestCarry(ctx context.Context, j digestJob) ([]carryItem, 
 	if data == nil {
 		return nil, nil
 	}
-	plain, err := s.aead.Open(nil, nil, data, carryAAD(j.owner, j.account))
-	if err != nil {
-		return nil, errDenied
-	}
 	var items []carryItem
-	if json.Unmarshal(plain, &items) != nil {
+	if s.openJSON(carryAAD(j.owner, j.account), data, &items) != nil {
 		return nil, errDenied
 	}
 	return items, nil
@@ -141,22 +133,21 @@ func (s *store) loadDigestCarry(ctx context.Context, j digestJob) ([]carryItem, 
 func (s *store) saveDigest(ctx context.Context, j digestJob, p digestProgress, report turn, carry []carryItem) error {
 	return s.scoped(ctx, j.owner, func(tx pgx.Tx) error {
 		if p.Page != "" {
-			raw, err := json.Marshal(p)
+			data, err := s.sealJSON(j.aad(), p)
 			if err != nil {
 				return err
 			}
-			data := s.aead.Seal(nil, nil, raw, j.aad())
 			_, err = tx.Exec(ctx, `UPDATE webchat.mail_digests SET lease=NULL, next_run=now(), state=$4, problem=''
 				WHERE owner_id=$1 AND account_id=$2 AND lease=$3`, j.owner, j.account, j.lease, data)
 			return err
 		}
 		var carryData []byte
 		if len(carry) > 0 {
-			raw, err := json.Marshal(carry)
+			var err error
+			carryData, err = s.sealJSON(carryAAD(j.owner, j.account), carry)
 			if err != nil {
 				return err
 			}
-			carryData = s.aead.Seal(nil, nil, raw, carryAAD(j.owner, j.account))
 		}
 		id := randomID()
 		tag, err := tx.Exec(ctx, `UPDATE webchat.mail_digests SET lease=NULL, cutoff=$4, next_run=$4,
@@ -169,7 +160,7 @@ func (s *store) saveDigest(ctx context.Context, j digestJob, p digestProgress, r
 			return err
 		}
 		return s.recordAgentEvent(ctx, tx, j.owner, eventID("digest", id), false, true,
-			agentEvent{Target: id, TargetKind: "turn", Revision: report.Revision})
+			agentEvent{Target: id, TargetKind: "turn", Outcome: "completed", Revision: report.Revision})
 	})
 }
 

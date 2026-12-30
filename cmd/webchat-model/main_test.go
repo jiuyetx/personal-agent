@@ -162,6 +162,7 @@ func TestRelayAcceptsCombinedWebchatToolSet(t *testing.T) {
 		"goal_list", "goal_update", "goal_create", "mail_rule_add", "workflow_start", "gmail_daily_brief",
 		"google_accounts", "gmail_search", "gmail_read", "gmail_digest", "google_calendar",
 		"gmail_send", "calendar_event", "gmail_modify", "device_activity", "device_events", "device_reminders",
+		"personal_task_create", "personal_task_list", "personal_task_control", "work_search", "work_result", "work_continue",
 	}
 	testSpec := func(name string) json.RawMessage {
 		return json.RawMessage(fmt.Sprintf(`{"type":"function","function":{"name":%q,"description":"test","parameters":{"type":"object"}}}`, name))

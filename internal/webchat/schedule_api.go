@@ -3,17 +3,10 @@ package webchat
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"mime"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
-
-	"github.com/jackc/pgx/v5"
-
-	"personal-agent/internal/schedule"
 )
 
 // REST surface for the iOS task center and today view. The chat tools in
@@ -44,53 +37,16 @@ func apiSched(x schedRow, text string) apiSchedule {
 	return out
 }
 
-// scheduledPayloads lists the owner's tasks newest-first and opens each
-// sealed payload for its text. Bounded at 100 rows like scheduledList.
 func (s *store) scheduledPayloads(ctx context.Context, owner int64) ([]apiSchedule, error) {
-	var rows []schedRow
-	var sealed [][]byte
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		q, err := tx.Query(ctx, "SELECT "+schedFields+",payload FROM webchat.scheduled WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100", owner)
-		if err != nil {
-			return err
-		}
-		defer q.Close()
-		for q.Next() {
-			var x schedRow
-			var p []byte
-			if err := scanSched(q, &x, &p); err != nil {
-				return err
-			}
-			rows = append(rows, x)
-			sealed = append(sealed, p)
-		}
-		return q.Err()
-	})
+	rows, err := s.scheduledList(ctx, owner, 100)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]apiSchedule, 0, len(rows))
+	out := make([]apiSchedule, len(rows))
 	for i, x := range rows {
-		var p schedPayload
-		plain, err := s.aead.Open(nil, nil, sealed[i], schedBinding(owner, x.ID))
-		if err == nil && json.Unmarshal(plain, &p) == nil {
-			out = append(out, apiSched(x, p.Text))
-			continue
-		}
-		out = append(out, apiSched(x, ""))
+		out[i] = apiSched(x.schedRow, x.Text)
 	}
 	return out, nil
-}
-
-func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	dec.DisallowUnknownFields()
-	if media != "application/json" || dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF {
-		reply(w, 400, nil)
-		return false
-	}
-	return true
 }
 
 type scheduleCreateBody struct {
@@ -100,96 +56,55 @@ type scheduleCreateBody struct {
 	ConversationID string `json:"conversation_id"`
 }
 
-func (s *server) scheduled(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
+func (s *server) scheduled(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
 	id := r.PathValue("id")
 	switch {
 	case r.Method == "GET" && id == "":
-		data, err := st.scheduledPayloads(ctx, owner)
-		reply(w, status(err), data)
+		return st.scheduledPayloads(ctx, owner)
 	case r.Method == "POST" && id == "":
 		var body scheduleCreateBody
-		if !decodeBody(w, r, &body) {
-			return
+		if !decodeBody(r, &body) {
+			return nil, errInvalid
 		}
-		data, err := s.createSchedule(ctx, st, owner, body)
-		reply(w, status(err), data)
+		return s.createSchedule(ctx, st, owner, body)
 	case r.Method == "POST" && id != "":
 		var body struct {
 			Action string `json:"action"`
 		}
-		if !decodeBody(w, r, &body) {
-			return
+		if !decodeBody(r, &body) {
+			return nil, errInvalid
 		}
 		if !validID.MatchString(id) {
-			reply(w, 404, nil)
-			return
+			return nil, errMissing
 		}
 		if _, err := st.scheduledUpdate(ctx, owner, id, body.Action); err != nil {
-			reply(w, status(err), nil)
-			return
+			return nil, err
 		}
 		row, plain, err := st.scheduledGet(ctx, owner, id)
 		if err != nil {
-			reply(w, status(err), nil)
-			return
+			return nil, err
 		}
 		var p schedPayload
 		text := ""
 		if json.Unmarshal(plain, &p) == nil {
 			text = p.Text
 		}
-		reply(w, 200, apiSched(row, text))
+		return apiSched(row, text), nil
 	default:
-		reply(w, 405, nil)
+		return nil, errMethod
 	}
 }
 
 func (s *server) createSchedule(ctx context.Context, st *store, owner int64, body scheduleCreateBody) (apiSchedule, error) {
-	var out apiSchedule
-	kind := strings.TrimSpace(body.Kind)
-	if !schedule.ValidKind(kind) {
-		return out, errInvalid
-	}
-	text := strings.TrimSpace(body.Text)
-	if text == "" || utf8.RuneCountInString(text) > schedTextRunes {
-		return out, errInvalid
-	}
 	conv := strings.TrimSpace(body.ConversationID)
 	if conv == "" {
 		conv = randomID()
 	} else if !validID.MatchString(conv) {
-		return out, errInvalid
+		return apiSchedule{}, errInvalid
 	}
-	sch, err := schedule.Parse(body.When, time.Now())
-	if err != nil {
-		return out, errInvalid
-	}
-	next, ok := sch.First(time.Now())
-	if !ok {
-		return out, errInvalid
-	}
-	id := randomID()
-	sealed, err := st.scheduledSeal(owner, id, schedPayload{Text: text})
-	if err != nil {
-		return out, err
-	}
-	row, err := st.scheduledCreate(ctx, owner, id, kind, sch.String(), conv, sealed, next)
-	if err != nil {
-		return out, err
-	}
-	return apiSched(row, text), nil
+	args := scheduleCreateArgs{Kind: body.Kind, When: body.When, Text: body.Text}
+	row, err := args.create(ctx, st, owner, conv)
+	return apiSched(row, strings.TrimSpace(args.Text)), err
 }
 
 // todayDigest describes one connected Gmail account's digest subscription for
@@ -205,25 +120,12 @@ type todayDigest struct {
 
 // today aggregates what the app can show without a model call: upcoming
 // scheduled tasks and per-account digest state.
-func (s *server) today(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
+func (s *server) today(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
 	digests := []todayDigest{}
 	if s.googleApps != nil {
 		grants, err := st.connectionList(ctx, owner, "")
 		if err != nil {
-			reply(w, status(err), nil)
-			return
+			return nil, err
 		}
 		for _, g := range grants {
 			if g.Account.Kind != "gmail" {
@@ -231,8 +133,7 @@ func (s *server) today(w http.ResponseWriter, r *http.Request) {
 			}
 			setting, err := st.digestSetting(ctx, owner, g, "status")
 			if err != nil {
-				reply(w, status(err), nil)
-				return
+				return nil, err
 			}
 			digests = append(digests, todayDigest{Account: g.Account.ID, Email: g.Account.Email,
 				Enabled: setting.Enabled, Cutoff: setting.Cutoff, Latest: setting.Latest, Problem: setting.Problem})
@@ -240,8 +141,7 @@ func (s *server) today(w http.ResponseWriter, r *http.Request) {
 	}
 	tasks, err := st.scheduledPayloads(ctx, owner)
 	if err != nil {
-		reply(w, status(err), nil)
-		return
+		return nil, err
 	}
 	soon := time.Now().Add(24 * time.Hour)
 	upcoming := []apiSchedule{}
@@ -254,9 +154,9 @@ func (s *server) today(w http.ResponseWriter, r *http.Request) {
 	if len(upcoming) > 8 {
 		upcoming = upcoming[:8]
 	}
-	reply(w, 200, map[string]any{
+	return map[string]any{
 		"digests":   digests,
 		"scheduled": upcoming,
 		"tasks":     len(tasks),
-	})
+	}, nil
 }

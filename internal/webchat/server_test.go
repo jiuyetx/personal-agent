@@ -378,3 +378,37 @@ func TestConversationTitle(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreHandlerContract(t *testing.T) {
+	db := &store{}
+	s := testServer(t, db, "")
+	token := signIn(s, 42)
+	handler := s.withStore(time.Second, 4, func(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
+		if _, ok := ctx.Deadline(); !ok || st != db || owner != 42 {
+			t.Fatal("missing handler deadline or wrong store/owner")
+		}
+		if !decodeBody(r, &struct{}{}) {
+			return nil, errInvalid
+		}
+		if r.URL.Path == "/conflict" {
+			return nil, conflictError{Conflicts: []string{"overlap"}}
+		}
+		return noContent{}, nil
+	})
+	for _, tc := range []struct {
+		path, body, token string
+		status            int
+	}{
+		{"/", "{}", "", 401},
+		{"/", "{}{}", token, 400},
+		{"/", "{}   ", token, 400},
+		{"/", "{}", token, 204},
+		{"/conflict", "{}", token, 409},
+	} {
+		got := request(handler, "POST", tc.path, tc.body, tc.token)
+		if got.Code != tc.status || (tc.status == 204 && got.Body.Len() != 0) ||
+			(tc.status == 409 && !strings.Contains(got.Body.String(), `"conflicts":["overlap"]`)) {
+			t.Errorf("%s %q: expected %d, got %d %s", tc.path, tc.body, tc.status, got.Code, got.Body)
+		}
+	}
+}

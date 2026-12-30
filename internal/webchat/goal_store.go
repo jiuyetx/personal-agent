@@ -2,7 +2,6 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -41,55 +40,28 @@ func goalBinding(owner int64, id string) []byte {
 }
 
 func (s *store) goalSeal(owner int64, id string, p goalPayload) ([]byte, error) {
-	plain, err := json.Marshal(p)
-	if err != nil {
-		return nil, err
-	}
-	return s.aead.Seal(nil, nil, plain, goalBinding(owner, id)), nil
-}
-
-func (s *store) goalOpen(owner int64, id string, sealed []byte) (goalPayload, error) {
-	var p goalPayload
-	plain, err := s.aead.Open(nil, nil, sealed, goalBinding(owner, id))
-	if err != nil {
-		return p, err
-	}
-	return p, json.Unmarshal(plain, &p)
+	return s.sealJSON(goalBinding(owner, id), p)
 }
 
 const goalFields = "id,title,status,target_date,created_at,updated_at"
 
-func (s *store) goalList(ctx context.Context, owner int64) ([]goalRow, []goalPayload, error) {
-	var rows []goalRow
-	var sealed [][]byte
-	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		q, err := tx.Query(ctx, "SELECT "+goalFields+",payload FROM webchat.goals WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100", owner)
-		if err != nil {
-			return err
+type goalWithSteps struct {
+	goalRow
+	Payload goalPayload
+}
+
+func (s *store) goalList(ctx context.Context, owner int64) ([]goalWithSteps, error) {
+	return ownerRows(ctx, s, owner, `SELECT `+goalFields+`,payload FROM webchat.goals
+		WHERE owner_id=$1 ORDER BY created_at DESC LIMIT 100`, func(row pgx.CollectableRow) (goalWithSteps, error) {
+		var x goalWithSteps
+		var sealed []byte
+		if err := row.Scan(&x.ID, &x.Title, &x.Status, &x.TargetDate, &x.Created, &x.Updated, &sealed); err != nil {
+			return x, err
 		}
-		defer q.Close()
-		for q.Next() {
-			var x goalRow
-			var p []byte
-			if err := q.Scan(&x.ID, &x.Title, &x.Status, &x.TargetDate, &x.Created, &x.Updated, &p); err != nil {
-				return err
-			}
-			rows = append(rows, x)
-			sealed = append(sealed, p)
-		}
-		return q.Err()
+		// The list can still display the metadata of an unreadable goal.
+		_ = s.openJSON(goalBinding(owner, x.ID), sealed, &x.Payload)
+		return x, nil
 	})
-	if err != nil {
-		return nil, nil, err
-	}
-	out := make([]goalPayload, len(rows))
-	for i, p := range sealed {
-		plain, err := s.aead.Open(nil, nil, p, goalBinding(owner, rows[i].ID))
-		if err == nil {
-			_ = json.Unmarshal(plain, &out[i])
-		}
-	}
-	return rows, out, nil
 }
 
 // goalGet loads one goal with its decrypted payload.
@@ -106,7 +78,8 @@ func (s *store) goalGet(ctx context.Context, owner int64, id string) (goalRow, g
 	if err != nil {
 		return x, goalPayload{}, err
 	}
-	p, err := s.goalOpen(owner, id, sealed)
+	var p goalPayload
+	err = s.openJSON(goalBinding(owner, id), sealed, &p)
 	return x, p, err
 }
 
@@ -133,26 +106,16 @@ func (s *store) goalCreate(ctx context.Context, owner int64, id, title string, t
 
 // goalSave writes status and/or payload under a status guard so concurrent
 // edits cannot resurrect a finished goal.
-func (s *store) goalSave(ctx context.Context, owner int64, id, status string, payload []byte, allowStatuses string) (goalRow, error) {
+func (s *store) goalSave(ctx context.Context, owner int64, id, status string, payload []byte, allowStatuses ...string) (goalRow, error) {
 	var x goalRow
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		query := `UPDATE webchat.goals SET status=$3, payload=$4, updated_at=now() WHERE owner_id=$1 AND id=$2`
-		args := []any{owner, id, status, payload}
-		if allowStatuses != "" {
-			query += " AND status IN (" + allowStatuses + ")"
-		}
-		tag, err := tx.Exec(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return errConflict
-		}
-		return tx.QueryRow(ctx, "SELECT "+goalFields+" FROM webchat.goals WHERE owner_id=$1 AND id=$2", owner, id).
+		return tx.QueryRow(ctx, `UPDATE webchat.goals SET status=$3,payload=$4,updated_at=now()
+			WHERE owner_id=$1 AND id=$2 AND ($5::text[] IS NULL OR status=ANY($5))
+			RETURNING `+goalFields, owner, id, status, payload, allowStatuses).
 			Scan(&x.ID, &x.Title, &x.Status, &x.TargetDate, &x.Created, &x.Updated)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return x, errMissing
+		return x, errConflict
 	}
 	return x, err
 }

@@ -25,32 +25,19 @@ type feedItem struct {
 
 var feedReadID = regexp.MustCompile(`^(digest|workflow|action|schedule|suggestion|followup):[0-9a-f]{32}(:[0-9]{1,12})?$`)
 
-func (s *server) feedAPI(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	st, ok := s.store.(*store)
-	if !ok {
-		reply(w, 503, nil)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-	defer cancel()
+func (s *server) feedAPI(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
 	if r.Method == http.MethodPost {
 		var q struct {
 			ID          string `json:"id"`
 			Disposition string `json:"disposition,omitempty"`
 		}
-		if !readV2Body(w, r, &q) {
-			return
+		if !decodeBody(r, &q) {
+			return nil, errInvalid
 		}
 		if !feedReadID.MatchString(q.ID) || q.Disposition != "" &&
 			(!(strings.HasPrefix(q.ID, "suggestion:") || strings.HasPrefix(q.ID, "followup:")) ||
 				(q.Disposition != "accepted" && q.Disposition != "dismissed")) {
-			reply(w, 400, nil)
-			return
+			return nil, errInvalid
 		}
 		err := st.scoped(ctx, owner, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `INSERT INTO webchat.feed_reads(owner_id,id,disposition) VALUES($1,$2,nullif($3,''))
@@ -62,11 +49,9 @@ func (s *server) feedAPI(w http.ResponseWriter, r *http.Request) {
 				(SELECT id FROM webchat.feed_reads WHERE owner_id=$1 ORDER BY read_at DESC,id OFFSET 1000)`, owner)
 			return err
 		})
-		reply(w, status(err), struct{}{})
-		return
+		return struct{}{}, err
 	}
-	items, err := st.feedItems(ctx, owner, time.Now())
-	reply(w, status(err), items)
+	return st.feedItems(ctx, owner, time.Now())
 }
 
 func (s *store) feedItems(ctx context.Context, owner int64, now time.Time) ([]feedItem, error) {
@@ -177,7 +162,7 @@ func (s *store) feedItems(ctx context.Context, owner int64, now time.Time) ([]fe
 		return nil, err
 	}
 	if dismissedFollowups < 2 {
-		rows, payloads, err := s.goalList(ctx, owner)
+		rows, err := s.goalList(ctx, owner)
 		if err != nil {
 			return nil, err
 		}
@@ -187,11 +172,11 @@ func (s *store) feedItems(ctx context.Context, owner int64, now time.Time) ([]fe
 				already[item.Target] = true
 			}
 		}
-		for i, goal := range rows {
+		for _, goal := range rows {
 			if goal.Status != "active" || already[goal.ID] || goal.Updated.After(since) {
 				continue
 			}
-			for _, step := range payloads[i].Steps {
+			for _, step := range goal.Payload.Steps {
 				if step.Status != "pending" {
 					continue
 				}

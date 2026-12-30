@@ -2,10 +2,7 @@ package webchat
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -105,11 +102,7 @@ func (s *server) deviceTools(t *trace, owner int64, events func(string, any) err
 			Name:        name,
 			Description: spec.description,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args struct{}
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, _ struct{}) (string, error) {
 				var result string
 				// Keep the metric, tool name and device response out of the trace.
 				err := t.step("device.roundtrip", func() error {
@@ -118,7 +111,7 @@ func (s *server) deviceTools(t *trace, owner int64, events func(string, any) err
 					return err
 				})
 				return result, err
-			},
+			}),
 		})
 	}
 	return tools
@@ -132,22 +125,9 @@ type deviceResultBody struct {
 // deviceResult receives the text a device tool produced on the client. The
 // pending call must belong to the same owner and is removed before delivery,
 // so a result can never be replayed or cross accounts.
-func (s *server) deviceResult(w http.ResponseWriter, r *http.Request) {
-	owner, err := s.authorize(r)
-	if err != nil {
-		reply(w, status(err), nil)
-		return
-	}
-	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" {
-		reply(w, 400, nil)
-		return
-	}
+func (s *server) deviceResult(w http.ResponseWriter, r *http.Request, owner int64) {
 	var body deviceResultBody
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 40<<10))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF ||
-		!validID.MatchString(body.RequestID) || len(body.Result) > deviceResultLimit {
+	if readJSON(w, r, 40<<10, &body) != nil || !validID.MatchString(body.RequestID) || len(body.Result) > deviceResultLimit {
 		reply(w, 400, nil)
 		return
 	}

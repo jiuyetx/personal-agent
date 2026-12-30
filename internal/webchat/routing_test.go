@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"personal-agent/internal/chat"
 	"personal-agent/internal/observe"
 )
 
@@ -96,7 +97,7 @@ func TestRouteHonorsUpstreamAdmissionAndContext(t *testing.T) {
 	defer upstream.Close()
 	s := testServer(t, nil, upstream.URL)
 	s.fast = "fast"
-	for _, history := range [][]turn{nil, {{Question: "x", Answer: "y"}}} {
+	for _, history := range [][]chat.Turn{nil, {{Question: "x", Answer: "y"}}} {
 		tr := &trace{ID: randomID(), Start: time.Now()}
 		_, err := s.infer(t.Context(), tr, 1, history, nil, "hi", "", nil, nil, false)
 		if !errors.Is(err, errBusy) || len(tr.Calls) != 1 || tr.Calls[0].Failure != "busy" || (tr.Calls[0].Tier == "fast") != (len(history) == 0) {

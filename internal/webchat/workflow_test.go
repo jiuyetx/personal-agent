@@ -129,6 +129,16 @@ func checkV2Workflows(t *testing.T, st *store) {
 		t.Fatal("web workflow did not recover and finish", out.Body)
 	}
 	call("POST", "/v1/workflows/"+id, `{"action":"rate","useful":true}`, 200)
+	const search = "/v1/workflows?q=PiLoT%20OuTcOmE"
+	if got := call("GET", search, "", 200).Body.String(); !strings.Contains(got, id) || strings.Contains(got, "Pilot outcome") {
+		t.Fatal("summary must be searchable without exposing the artifact in the list", got)
+	}
+	if got := request(h, "GET", search, "", other); got.Code != 200 || strings.TrimSpace(got.Body.String()) != "[]" {
+		t.Fatal("cross-owner search", got.Code, got.Body)
+	}
+	if got := call("GET", "/v1/workflows?q=unrelated", "", 200); strings.Contains(got.Body.String(), id) {
+		t.Fatal("unrelated workflow matched", got.Body)
+	}
 
 	goalID := randomID()
 	sealed, err := st.goalSeal(owner, goalID, goalPayload{Steps: []goalStep{{ID: randomID(), Title: "Send portfolio draft", Status: "pending"}}})

@@ -95,9 +95,6 @@ struct MailRuleEditor: View {
     let session: CloudSession
     let categories: [String]
     let saved: () -> Void
-    var presetMatch: String = "sender"
-    var presetValue: String = ""
-    var presetCategory: String = ""
     @Environment(\.dismiss) private var dismiss
     @State private var match: String
     @State private var value: String

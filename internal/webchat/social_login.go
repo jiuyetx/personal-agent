@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
-	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -82,10 +80,8 @@ func (s *server) loginRequest(w http.ResponseWriter, r *http.Request, dst any) b
 		reply(w, 501, nil)
 		return false
 	}
-	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
-	dec.DisallowUnknownFields()
-	if media != "application/json" || dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF {
+	r.Body = http.MaxBytesReader(w, r.Body, 2048)
+	if !decodeBody(r, dst) {
 		reply(w, 400, nil)
 		return false
 	}

@@ -18,32 +18,24 @@ func (s *server) delegationTools(st *store, owner int64) []chat.Tool {
 			Name:        "goal_create",
 			Description: "Create and plan a goal that the user explicitly delegates, with a weekly Sunday 20:00 Beijing review. Use goal_list first to avoid duplicating an existing goal.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"title":{"type":"string"},"detail":{"type":"string"},"target_date":{"type":"string","description":"YYYY-MM-DD if the user provided a target date"}},"required":["title"],"additionalProperties":false}`),
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var q struct {
-					Title      string `json:"title"`
-					Detail     string `json:"detail"`
-					TargetDate string `json:"target_date"`
-				}
-				if decodeStrict(raw, &q) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, q struct {
+				Title      string `json:"title"`
+				Detail     string `json:"detail"`
+				TargetDate string `json:"target_date"`
+			}) (string, error) {
 				goal, err := s.createGoal(ctx, st, owner, goalCreateBody{Title: q.Title, Detail: q.Detail, TargetDate: q.TargetDate, Plan: true})
 				if err != nil {
 					return "", err
 				}
 				out, err := json.Marshal(goal)
 				return toolResultHint + "\n" + string(out), err
-			},
+			}),
 		},
 		{
 			Name:        "mail_rule_add",
 			Description: "Save an explicitly requested Gmail classification correction, for a sender or a keyword. This updates classification, not the device's notification permission.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"match":{"type":"string","enum":["sender","keyword"]},"value":{"type":"string"},"category":{"type":"string","enum":["求职","工作","财务","出行","安全","个人","资讯","社交","论坛","推广","其他"]}},"required":["match","value","category"],"additionalProperties":false}`),
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var q mailRuleRequest
-				if decodeStrict(raw, &q) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, q mailRuleRequest) (string, error) {
 				match, value, category, err := checkMailRule(q)
 				if err != nil {
 					return "", err
@@ -53,25 +45,21 @@ func (s *server) delegationTools(st *store, owner int64) []chat.Tool {
 					return "", err
 				}
 				return "分类规则已保存（" + rule.ID + "）。可在 Gmail 分类规则中移除。", nil
-			},
+			}),
 		},
 		{
 			Name:        "workflow_start",
-			Description: "Start a recoverable background report only when requested. inbox_agenda reads authorized Gmail and Google Calendar; goal_review uses a saved goal and private knowledge; web_brief accepts only go-releases or go-security. Completion and recovery appear in 进展. Use summary only if an AI summary is needed.",
+			Description: "Start a recoverable background report only when requested. inbox_agenda reads authorized Gmail and Google Calendar; goal_review uses a saved goal and private knowledge; web_brief accepts only go-releases or go-security. Completion is posted in chat. Use summary only if an AI summary is needed.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"kind":{"type":"string","enum":["inbox_agenda","goal_review","web_brief"]},"gmail_account":{"type":"string"},"calendar_account":{"type":"string"},"goal_id":{"type":"string"},"page":{"type":"string","enum":["go-releases","go-security"]},"query":{"type":"string"},"summary":{"type":"boolean"}},"required":["kind"],"additionalProperties":false}`),
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var q struct {
-					Kind     string `json:"kind"`
-					Gmail    string `json:"gmail_account"`
-					Calendar string `json:"calendar_account"`
-					Goal     string `json:"goal_id"`
-					Page     string `json:"page"`
-					Query    string `json:"query"`
-					Summary  bool   `json:"summary"`
-				}
-				if decodeStrict(raw, &q) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, q struct {
+				Kind     string `json:"kind"`
+				Gmail    string `json:"gmail_account"`
+				Calendar string `json:"calendar_account"`
+				Goal     string `json:"goal_id"`
+				Page     string `json:"page"`
+				Query    string `json:"query"`
+				Summary  bool   `json:"summary"`
+			}) (string, error) {
 				in := workflowInput{ID: randomID(), Kind: q.Kind, Gmail: q.Gmail, Calendar: q.Calendar, Goal: q.Goal, Page: q.Page, Query: strings.TrimSpace(q.Query), Summary: q.Summary}
 				v, err := s.newWorkflow(ctx, st, owner, in)
 				if err != nil {
@@ -80,8 +68,8 @@ func (s *server) delegationTools(st *store, owner int64) []chat.Tool {
 				if _, err = st.workflowCreate(ctx, workflowRef{owner, in.ID}, v); err != nil {
 					return "", err
 				}
-				return fmt.Sprintf("已在后台开始%s（%s）。可在「进展」查看、暂停或取消，完成后在「今日」查看。", workflowLabel(in.Kind), in.ID), nil
-			},
+				return fmt.Sprintf("已在后台开始%s（%s）。可以在对话里查看、暂停或取消，完成后会在这里交付。", workflowLabel(in.Kind), in.ID), nil
+			}),
 		},
 	}
 	if s.googleApps != nil {
@@ -89,14 +77,10 @@ func (s *server) delegationTools(st *store, owner int64) []chat.Tool {
 			Name:        "gmail_daily_brief",
 			Description: "Enable, disable or check the built-in Gmail briefing at 08:30 Beijing time. Enabling reads the inbox daily in the background even when the app is closed. Only enable after an explicit request for this recurring read. Use schedule_create for another time.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Gmail connection ID if more than one is connected"},"action":{"type":"string","enum":["on","off","status"]}},"required":["action"],"additionalProperties":false}`),
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var q struct {
-					Account string `json:"account"`
-					Action  string `json:"action"`
-				}
-				if decodeStrict(raw, &q) != nil {
-					return "", errInvalid
-				}
+			Run: toolArgs(func(ctx context.Context, q struct {
+				Account string `json:"account"`
+				Action  string `json:"action"`
+			}) (string, error) {
 				if work, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && q.Action == "on" {
 					original := strings.ToLower(work.originalQuestion)
 					if !containsAny(original, "日报", "每天", "daily") || !containsAny(original, "开启", "启用", "打开", "帮我", "请", "enable", "turn on") {
@@ -111,8 +95,8 @@ func (s *server) delegationTools(st *store, owner int64) []chat.Tool {
 				if err != nil {
 					return "", err
 				}
-				return fmt.Sprintf("Gmail 每日 08:30（北京时间）摘要，已开启=%t。可在「今日」查看成果；不修改邮箱内容。", setting.Enabled), nil
-			},
+				return fmt.Sprintf("Gmail 每日 08:30（北京时间）摘要，已开启=%t。成果会发到对话；不修改邮箱内容。", setting.Enabled), nil
+			}),
 		})
 	}
 	return tools

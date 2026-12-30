@@ -34,6 +34,25 @@ type scheduleCreateArgs struct {
 	Text string `json:"text"`
 }
 
+// Both the tool and the REST endpoint validate the same inputs. Only the
+// REST caller may supply a conversation ID, outside the model's schema.
+func (a scheduleCreateArgs) create(ctx context.Context, st *store, owner int64, conv string) (schedRow, error) {
+	kind, text := strings.TrimSpace(a.Kind), strings.TrimSpace(a.Text)
+	if !schedule.ValidKind(kind) || text == "" || utf8.RuneCountInString(text) > schedTextRunes {
+		return schedRow{}, errInvalid
+	}
+	now := time.Now()
+	sch, err := schedule.Parse(a.When, now)
+	if err != nil {
+		return schedRow{}, fmt.Errorf("%w: %v", errInvalid, err)
+	}
+	next, ok := sch.First(now)
+	if !ok {
+		return schedRow{}, fmt.Errorf("%w: the expression has no future fire time", errInvalid)
+	}
+	return st.scheduledCreate(ctx, owner, kind, sch.String(), conv, text, next)
+}
+
 type scheduleUpdateArgs struct {
 	ID     string `json:"id"`
 	Action string `json:"action"`
@@ -54,64 +73,30 @@ func formatSched(x schedRow) string {
 // scheduleTools returns the create/list/update tools bound to one owner and
 // the conversation that receives deliveries.
 func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
-	st, ok := s.store.(interface {
-		scheduledCreate(context.Context, int64, string, string, string, string, []byte, time.Time) (schedRow, error)
-		scheduledList(context.Context, int64) ([]schedRow, error)
-		scheduledUpdate(context.Context, int64, string, string) (schedRow, error)
-		scheduledSeal(int64, string, schedPayload) ([]byte, error)
-	})
+	st, ok := s.store.(*store)
 	if !ok {
 		return nil
 	}
-	tools := []chat.Tool{
+	return []chat.Tool{
 		{
 			Name:        "schedule_create",
 			Description: "Create a scheduled task that fires at a future time: a reminder text, or a prompt executed as a chat turn whose answer is delivered back. Times are Asia/Shanghai; 'when' accepts in 30m, once YYYY-MM-DD HH:MM, every 2h, @daily HH:MM, @weekdays HH:MM, @weekly mon HH:MM, @monthly D HH:MM, or a five-field cron expression.",
 			Parameters:  scheduleCreateSchema,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args scheduleCreateArgs
-				if decodeStrict(raw, &args) != nil {
-					return "", errInvalid
-				}
-				kind := strings.TrimSpace(args.Kind)
-				if !schedule.ValidKind(kind) {
-					return "", errInvalid
-				}
-				text := strings.TrimSpace(args.Text)
-				if text == "" || utf8.RuneCountInString(text) > schedTextRunes {
-					return "", errInvalid
-				}
-				sch, err := schedule.Parse(args.When, time.Now())
-				if err != nil {
-					return "", err
-				}
-				next, ok := sch.First(time.Now())
-				if !ok {
-					return "", errors.New("the expression has no future fire time")
-				}
-				// The id is needed for the payload binding before insert.
-				id := randomID()
-				sealed, err := st.scheduledSeal(owner, id, schedPayload{Text: text})
-				if err != nil {
-					return "", err
-				}
-				row, err := st.scheduledCreate(ctx, owner, id, kind, sch.String(), conversation, sealed, next)
+			Run: toolArgs(func(ctx context.Context, args scheduleCreateArgs) (string, error) {
+				row, err := args.create(ctx, st, owner, conversation)
 				if err != nil {
 					return "", err
 				}
 				return fmt.Sprintf("Scheduled %s. %s", formatSched(row), "It will fire in this conversation."), nil
-			},
+			}),
 		},
 		{
 			Name:        "schedule_list",
 			Description: "List the user's scheduled tasks with ids, kinds, expressions and next run times.",
 			Parameters:  scheduleListSchema,
 			ReadOnly:    true,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				if decodeStrict(raw, &struct{}{}) != nil {
-					return "", errInvalid
-				}
-				rows, err := st.scheduledList(ctx, owner)
+			Run: toolArgs(func(ctx context.Context, _ struct{}) (string, error) {
+				rows, err := st.scheduledList(ctx, owner, schedListLimit)
 				if err != nil {
 					return "", err
 				}
@@ -121,31 +106,22 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 				var b strings.Builder
 				b.WriteString(toolResultHint)
 				b.WriteByte('\n')
-				for i, x := range rows {
-					if i >= schedListLimit {
-						break
-					}
-					fmt.Fprintf(&b, "- %s", formatSched(x))
-					if store, ok := s.store.(*store); ok {
-						if _, raw, err := store.scheduledGet(ctx, owner, x.ID); err == nil {
-							var p schedPayload
-							if json.Unmarshal(raw, &p) == nil {
-								fmt.Fprintf(&b, " — %q", clipRunes(p.Text, 180))
-							}
-						}
+				for _, x := range rows {
+					fmt.Fprintf(&b, "- %s", formatSched(x.schedRow))
+					if x.Text != "" {
+						fmt.Fprintf(&b, " — %q", clipRunes(x.Text, 180))
 					}
 					b.WriteByte('\n')
 				}
 				return strings.TrimSuffix(b.String(), "\n"), nil
-			},
+			}),
 		},
 		{
 			Name:        "schedule_update",
 			Description: "Pause, resume or cancel a scheduled task by id.",
 			Parameters:  scheduleUpdateSchema,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args scheduleUpdateArgs
-				if decodeStrict(raw, &args) != nil || !validID.MatchString(args.ID) {
+			Run: toolArgs(func(ctx context.Context, args scheduleUpdateArgs) (string, error) {
+				if !validID.MatchString(args.ID) {
 					return "", errInvalid
 				}
 				row, err := st.scheduledUpdate(ctx, owner, args.ID, args.Action)
@@ -153,20 +129,17 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 					return "", err
 				}
 				return fmt.Sprintf("Task %s is now %s.", row.ID, row.Status), nil
-			},
+			}),
 		},
-	}
-	if db, ok := s.store.(*store); ok {
-		tools = append(tools, chat.Tool{
+		{
 			Name:        "schedule_reschedule",
 			Description: "Change the run time or recurrence of an existing task explicitly selected by the user. Preserves its contents, delivery conversation and paused state.",
 			Parameters:  scheduleMoveSchema,
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var args struct {
-					ID   string `json:"id"`
-					When string `json:"when"`
-				}
-				if decodeStrict(raw, &args) != nil || !validID.MatchString(args.ID) {
+			Run: toolArgs(func(ctx context.Context, args struct {
+				ID   string `json:"id"`
+				When string `json:"when"`
+			}) (string, error) {
+				if !validID.MatchString(args.ID) {
 					return "", errInvalid
 				}
 				now := time.Now()
@@ -178,42 +151,20 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 				if !ok {
 					return "", errInvalid
 				}
-				row, err := db.scheduledReschedule(ctx, owner, args.ID, spec.String(), next)
+				row, err := st.scheduledReschedule(ctx, owner, args.ID, spec.String(), next)
 				if err != nil {
 					return "", err
 				}
 				return formatSched(row), nil
-			},
-		})
+			}),
+		},
 	}
-	return tools
 }
 
 // The scheduler runs inside the webchat process. It leases due tasks through
 // claim_scheduled, then executes each inside its owner's scope: reminders are
 // appended as a turn, prompts go through the normal chat pipeline and commit
 // their own turn. Deliveries land in the conversation that created the task.
-func (s *server) startScheduler() func() {
-	st, ok := s.store.(*store)
-	if !ok {
-		return func() {}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		tick := time.NewTicker(20 * time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				s.scheduleTick(ctx, st)
-			}
-		}
-	}()
-	return cancel
-}
-
 func (s *server) scheduleTick(ctx context.Context, st *store) {
 	claims, err := st.claimScheduled(ctx, 4)
 	if err != nil {
@@ -332,16 +283,10 @@ func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64,
 	default:
 		return err
 	}
-	service := s.chatService(t, owner, conv, &snap, prompt, nil, nil, false)
+	service := s.chatService(t, owner, conv, snap, nil, nil, false)
 	service.Store = scheduledConversation{
 		convStore: convStore{s.store, owner, conv}, store: st, task: task, next: next, terminal: terminal,
 	}
 	_, _, err = service.Reply(ctx, prompt, nil)
 	return err
-}
-
-func (s *server) release(owner int64) {
-	s.mu.Lock()
-	delete(s.active, owner)
-	s.mu.Unlock()
 }

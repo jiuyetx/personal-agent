@@ -40,7 +40,21 @@ function Copy({ text, children }) {
   </button>
 }
 
-function Turn({ item, operator, retry }) {
+function Replies({ item, selected, choose, disabled }) {
+  if (!item.suggestions?.length) return null
+  return <div className="pa-replies" role="group" aria-label="建议回复">
+    {item.suggestions.map(({title, reason}, i) => {
+      const picked = selected?.includes(i + 1) ?? false
+      return <button key={title} disabled={disabled || !choose} aria-pressed={picked}
+        onClick={() => choose(title, {revision: item.revision, options: [i + 1]})}>
+        <span>{title}{choose && i === 0 && reason && <small>{reason}</small>}</span>
+        {picked && <Check size={20} aria-hidden="true"/>}
+      </button>
+    })}
+  </div>
+}
+
+function Turn({ item, operator, retry, selected, choose, busy }) {
   return (
     <article className="pa-turn">
       <div className="pa-question"><Message text={item.question}/></div>
@@ -51,6 +65,7 @@ function Turn({ item, operator, retry }) {
             {item.answer && <Message text={item.answer}/>}
             {item.pending && (item.answer ? <span className="pa-cursor"/> : <span className="pa-thinking"><LoaderCircle className="pa-spin" size={15}/>正在思考</span>)}
           </div>
+          <Replies item={item} selected={selected} choose={choose} disabled={busy}/>
           {item.error && <p className="pa-error" role="alert">{item.error}</p>}
           {!item.pending && <div className="pa-actions">
             {item.answer && <Copy text={item.answer}>复制</Copy>}
@@ -75,6 +90,43 @@ function ConfirmDelete({ remove, close }) {
       <button className="pa-danger" onClick={remove}>确认删除</button>
     </div>
   </dialog>
+}
+
+function WorkUpdates({ session, onUnauthorized, openWorkflow, empty }) {
+  const [items, setItems] = useState([])
+  useEffect(() => {
+    const ctrl = new AbortController()
+    let loading = false
+    async function refresh() {
+      if (document.hidden || loading) return
+      loading = true
+      try {
+        const response = await request('/v1/timeline?include=work', session, {signal: ctrl.signal})
+        const results = await response.json()
+        if (!ctrl.signal.aborted && Array.isArray(results)) setItems(results)
+      } catch (e) {
+        if (e.status === 401 && !ctrl.signal.aborted) onUnauthorized()
+      } finally { loading = false }
+    }
+    refresh()
+    const timer = setInterval(refresh, 15000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      ctrl.abort()
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [session, onUnauthorized])
+
+  if (!items.length) return null
+  return <section className="pa-deliveries" aria-label="最近的工作结果" aria-live="polite">
+    {items.map(({target, at, followup: work}, index) =>
+      <details key={target} open={empty && index === 0}>
+        <summary><time>{conversationTime({updated_at: at / 1000})}</time>{work.title || '工作已完成'}</summary>
+        <p>{work.detail}</p>
+        {work.target_kind === 'workflow' && <button onClick={() => openWorkflow(work.target)}>查看任务详情</button>}
+      </details>)}
+  </section>
 }
 
 export default function Chat({ session, onLogout, onUnauthorized }) {
@@ -211,19 +263,19 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
     refresh()
   }
 
-  async function send(message = draft) {
+  async function send(message = draft, choice) {
     const question = message.trim()
     if (!question || busy || (active && !turns.length) || new TextEncoder().encode(question).length > 8192) return
     const ctrl = start('stream')
     stick.current = true
-    setDraft('')
-    let turn = {question, answer:'', pending:true}
+    if (!choice) setDraft('')
+    let turn = {question, answer:'', pending:true, choice}
     setPendingTurn(turn)
     try {
       const response = await request('/v1/chat', session, {
         method:'POST', signal:ctrl.signal,
         headers:{'Content-Type':'application/json', Accept:'text/event-stream'},
-        body:JSON.stringify({ message:question, conversation_id:active || undefined }),
+        body:JSON.stringify({ message:question, conversation_id:active || undefined, autonomy:session.work_updates || undefined, choice }),
       })
       const done = await streamChat(response, ({trace, text}) => {
         if (ctrl.signal.aborted) return
@@ -231,7 +283,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
         setPendingTurn(turn)
       })
       if (ctrl.signal.aborted) return
-      setTurns(prev => [...prev, {...turn, revision:done.revision, pending:false}])
+      setTurns(prev => [...prev, {...turn, revision:done.revision, suggestions:done.suggestions, choice:done.choice ?? choice, pending:false}])
       setPendingTurn(null)
       setActive(done.conversation_id)
       refresh()
@@ -283,6 +335,8 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
           <button className="pa-task-open" aria-haspopup="dialog" onClick={() => setTasksOpen(true)}><ListChecks size={17}/>任务与授权</button>
           <button aria-label="新建对话" onClick={() => select('')}><SquarePen size={18}/></button>
         </header>
+        {session.work_updates && <WorkUpdates session={session} onUnauthorized={onUnauthorized}
+          empty={empty} openWorkflow={setWorkflowsOpen}/>}
         <div className={'pa-workspace' + (empty ? ' pa-empty' : '')}>
           {empty ? <section className="pa-welcome">
             <div className="pa-art" aria-hidden="true"/>
@@ -296,8 +350,15 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
             <div className="pa-column">
               {turns[0]?.revision > 1 && <button className="pa-more" disabled={busy} onClick={() => load(active, turns[0].revision)}>加载更早的消息</button>}
               {phase === 'loading' && <div className="pa-thinking"><LoaderCircle className="pa-spin" size={16}/>正在读取对话</div>}
-              {turns.map(item => <Turn key={item.revision} item={item} operator={session.operator}/>)}
-              {pendingTurn && <Turn item={pendingTurn} operator={session.operator} retry={() => send(pendingTurn.question)}/>}
+              {turns.map((item, index) => {
+                const next = turns[index + 1] ?? (pendingTurn?.pending ? pendingTurn : null)
+                const selected = next?.choice?.revision === item.revision ? next.choice.options : null
+                const activeChoice = !next && !item.suggestions_dismissed && session.work_updates
+                return <Turn key={item.revision} item={item} operator={session.operator} busy={busy}
+                  selected={selected} choose={activeChoice ? send : undefined}/>
+              })}
+              {pendingTurn && <Turn item={pendingTurn} operator={session.operator}
+                retry={() => send(pendingTurn.question, pendingTurn.choice)}/>}
             </div>
           </div>}
           <div className="pa-column pa-compose">
@@ -323,7 +384,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
           </div>
         </div>
       </main>
-      {workflowsOpen && <Workflows session={session} onUnauthorized={onUnauthorized} close={() => setWorkflowsOpen(false)}/>}
+      {workflowsOpen && <Workflows initialID={typeof workflowsOpen === 'string' ? workflowsOpen : ''} session={session} onUnauthorized={onUnauthorized} close={() => setWorkflowsOpen(false)}/>}
       {tasksOpen && <Tasks session={session} onUnauthorized={onUnauthorized} close={() => setTasksOpen(false)}
         conversations={list} active={active} revision={!busy && turns.at(-1)?.revision}/>}
       {deleting && <ConfirmDelete close={() => setDeleting('')} remove={remove}/>}

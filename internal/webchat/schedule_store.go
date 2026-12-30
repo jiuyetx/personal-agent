@@ -48,6 +48,14 @@ func (s *store) claimScheduled(ctx context.Context, limit int) ([]schedClaim, er
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[schedClaim])
 }
 
+func (s *store) claimInterestScheduled(ctx context.Context, limit int) ([]schedClaim, error) {
+	rows, err := s.db.Query(ctx, "SELECT owner_id,id FROM webchat.claim_interest_scheduled($1)", limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[schedClaim])
+}
+
 func schedBinding(owner int64, id string) []byte {
 	return []byte(fmt.Sprintf("webchat/schedule/v1/%d/%s", owner, id))
 }

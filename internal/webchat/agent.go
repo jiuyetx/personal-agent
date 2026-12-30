@@ -47,7 +47,9 @@ func (c convStore) Commit(ctx context.Context, _ string, rev int64, ct *chat.Tur
 func snapshotOf(h []turn) chat.Snapshot {
 	snap := chat.Snapshot{History: make([]chat.Turn, 0, len(h))}
 	for _, t := range h {
-		snap.History = append(snap.History, chat.Turn{Question: t.Question, Answer: t.Answer})
+		if !isInterestTurn(t) {
+			snap.History = append(snap.History, chat.Turn{Question: t.Question, Answer: t.Answer})
+		}
 		snap.Revision = t.Revision
 	}
 	return snap

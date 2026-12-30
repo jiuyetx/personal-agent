@@ -140,7 +140,7 @@ func (s *server) barkTick(ctx context.Context, st *store) {
 		guardErr := s.withInterestNotice(send, st, owner, data, func(guard context.Context) {
 			attempted = true
 			err = s.notifier.Push(guard, notice)
-		})
+		}, interestNoticeClaim{event: id, attempt: attempt, bark: true})
 		if errors.Is(guardErr, errDenied) || errors.Is(guardErr, pgx.ErrNoRows) {
 			err = nil
 		} else if guardErr != nil && !(attempted && err == nil) {

@@ -77,7 +77,8 @@ func client(timeout time.Duration) *http.Client {
 func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	interest, err := newInterestReader(os.Getenv("WEBCHAT_INTEREST_GRANTS"))
 	if err != nil {
-		return nil, nil, errors.New("invalid interest grants")
+		fmt.Fprintln(os.Stderr, "兴趣简报配置无效，已关闭该功能。")
+		interest = nil
 	}
 	apns, err := newAPNS()
 	if err != nil {
@@ -159,6 +160,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		})
 	}
 	every(20*time.Second, s.scheduleTick)
+	every(20*time.Second, s.interestScheduleTick)
 	every(2*time.Second, s.workflowTick)
 	every(30*time.Second, func(ctx context.Context, st *store) { s.followupTick(ctx, st, time.Now()) })
 	if s.apns != nil {

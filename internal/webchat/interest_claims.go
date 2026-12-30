@@ -31,13 +31,13 @@ var interestClaims = []interestClaim{
 	{"agent_benchmark", "文章给出了智能体基准测试的量化结果", "可先核对评测任务和对照版本", claimPatterns(`\b(agent|agents|agentic)\b`, `\b(benchmark|benchmarks)\b`, `\b(achieved|scored|scores?|results?)\b`, `[0-9]+(?:\.[0-9]+)?\s*%`)},
 }
 
-var interestUncertainClaim = regexp.MustCompile(`(?i)\b(no|not|never|cannot|can't|could|might|may|would|should|planned|proposed|wish|hypothetical|fails?|unable|without)\b`)
-var interestEnglishSentences = regexp.MustCompile(`(?:[.!?]\s+|\n+)`)
+var interestUncertainClaim = regexp.MustCompile(`(?i)\b(no|not|never|cannot|can.t|could|might|may|would|should|planned|proposed|wish|hypothetical|fails?|unable|without|doesn.t|don.t|isn.t|aren.t|won.t|didn.t|hasn.t|haven.t|unavailable|unless|instead)\b`)
+var interestEnglishSentences = regexp.MustCompile(`(?:[.!]\s+|\n+)`)
 var interestCodeReview = regexp.MustCompile(`(?i)code review`)
 var interestAgentWebUI = regexp.MustCompile(`(?i)(web (ui|interface).*agent|agent.*web (ui|interface))`)
 
 func checkedInterestClaim(id, evidence, body string) (interestClaim, bool) {
-	if len([]rune(evidence)) < 15 || len([]rune(evidence)) > 220 || !strings.Contains(body, evidence) || unsafeInterest(evidence) || interestUncertainClaim.MatchString(evidence) {
+	if len([]rune(evidence)) < 15 || len([]rune(evidence)) > 220 || !strings.Contains(body, evidence) || unsafeInterest(evidence) || interestUncertainClaim.MatchString(evidence) || strings.ContainsAny(evidence, "?？") {
 		return interestClaim{}, false
 	}
 	for _, c := range interestClaims {

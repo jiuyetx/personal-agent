@@ -32,8 +32,9 @@ const (
 )
 
 type contextNote struct {
-	Text    string `json:"text"`
-	Through int64  `json:"through"`
+	Text             string `json:"text"`
+	Through          int64  `json:"through"`
+	InterestFiltered bool   `json:"interest_filtered,omitempty"`
 }
 
 func contextBinding(owner int64, conv string) []byte {
@@ -124,7 +125,9 @@ func (s *store) recallTurns(ctx context.Context, owner int64, conv string, floor
 		}
 		var value turn
 		err := s.openJSON(binding(owner, hit.Conversation, hit.Revision), data, &value)
-		hit.Question, hit.Answer = value.Question, value.Answer
+		if !isInterestTurn(value) {
+			hit.Question, hit.Answer = value.Question, value.Answer
+		}
 		return hit, err
 	}, recallScan+1)
 	if err != nil {
@@ -155,6 +158,9 @@ func (s *server) summarizeContext(ctx context.Context, owner int64, conv string,
 	if err != nil && !errors.Is(err, errMissing) {
 		return contextNote{}
 	}
+	if !note.InterestFiltered {
+		note = contextNote{InterestFiltered: true}
+	}
 	through := revision - contextWindow
 	if through <= note.Through {
 		return note
@@ -179,7 +185,7 @@ func (s *server) summarizeContext(ctx context.Context, owner int64, conv string,
 	if err != nil || answer == "" || utf8.RuneCountInString(answer) > contextNoteRunes || !memory.AllowSummary(answer) {
 		return note
 	}
-	note = contextNote{Text: answer, Through: through}
+	note = contextNote{Text: answer, Through: through, InterestFiltered: true}
 	_ = st.contextNoteSave(ctx, owner, conv, note)
 	return note
 }
@@ -215,7 +221,7 @@ func summaryMessages(previous string, batch []turn) []message {
 		i--
 	}
 	for _, t := range batch[i:] {
-		if !memory.AllowSummary(t.Question) || !memory.AllowSummary(t.Answer) {
+		if isInterestTurn(t) || !memory.AllowSummary(t.Question) || !memory.AllowSummary(t.Answer) {
 			continue
 		}
 		if strings.TrimSpace(t.Question) != "" && strings.TrimSpace(t.Answer) != "" {

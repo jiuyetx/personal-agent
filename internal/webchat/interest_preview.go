@@ -129,7 +129,7 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 		Jobs        bool `json:"jobs"`
 		IncludeJobs bool `json:"include_jobs"`
 	}
-	if !decodeBody(r, &body) || body.Days < 0 || body.Days > 7 || (body.Jobs || body.IncludeJobs) && !g.Jobs || body.Jobs && body.IncludeJobs {
+	if !decodeBody(r, &body) || body.Days < 0 || body.Days > 7 || (body.Jobs || body.IncludeJobs) && !g.Jobs || body.Jobs && body.IncludeJobs || body.Days > 0 && (body.Jobs || body.IncludeJobs) {
 		return nil, errInvalid
 	}
 	now := time.Now()
@@ -151,7 +151,7 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 		items = append(items, interestSelect(snap, from, end, true)...)
 		slices.SortStableFunc(items, interestCompare)
 	}
-	if g.Model {
+	if g.Model && s.checkInterestGrant(owner, &g) == nil {
 		var modelErr error
 		items, modelErr = s.interestSummarize(ctx, owner, items)
 		if modelErr != nil {

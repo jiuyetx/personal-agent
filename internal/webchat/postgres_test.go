@@ -65,6 +65,39 @@ func TestIsolatedPostgres(t *testing.T) {
 	if res.Code != 401 || !validID.MatchString(res.Header().Get("X-Trace-Id")) {
 		t.Fatal("server wiring")
 	}
+	t.Run("InterestInvalidConfiguration", func(t *testing.T) {
+		t.Setenv("WEBCHAT_INTEREST_GRANTS", `[{"owner":123,"jobs":true,"unexpected":true}]`)
+		handler, closeInvalid, err := Open(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("invalid interest grant stopped unrelated services: %v", err)
+		}
+		defer closeInvalid()
+		if r := request(handler, "GET", "/v1/scheduled", "", ""); r.Code != 401 {
+			t.Fatalf("unrelated API unavailable: %d", r.Code)
+		}
+	})
+	t.Run("InterestMigrationAndPrivileges", func(t *testing.T) {
+		if _, err := adminDB.Exec(ctx, "REVOKE UPDATE(interest_progress) ON webchat.scheduled FROM pa_webchat"); err != nil {
+			t.Fatal(err)
+		}
+		if unsafe, err := openStore(ctx, runtimeDSN, key); err == nil {
+			unsafe.db.Close()
+			t.Fatal("accepted missing interest column privilege")
+		}
+		if _, err := adminDB.Exec(ctx, "GRANT UPDATE(interest_progress) ON webchat.scheduled TO pa_webchat"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat.scheduled RENAME COLUMN interest_checked_at TO interest_checked_at_missing"); err != nil {
+			t.Fatal(err)
+		}
+		if unsafe, err := openStore(ctx, runtimeDSN, key); err == nil {
+			unsafe.db.Close()
+			t.Fatal("accepted missing interest migration")
+		}
+		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat.scheduled RENAME COLUMN interest_checked_at_missing TO interest_checked_at"); err != nil {
+			t.Fatal(err)
+		}
+	})
 	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories", "google_connections", "social_identities", "sessions", "mail_digests", "scheduled", "actions", "mail_rules", "goals", "knowledge_files", "workflows", "feed_reads", "followup_settings", "agent_events", "push_devices", "push_queue"} {
 		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat."+table+" DISABLE ROW LEVEL SECURITY"); err != nil {
 			t.Fatal(err)
@@ -114,6 +147,9 @@ func TestIsolatedPostgres(t *testing.T) {
 		defer parallel.db.Close()
 		checkScheduledInterest(t, parallel, runtimeDSN, key)
 		checkInterestPartialFailure(t, parallel)
+		checkInterestStaleBarkClaim(t, parallel)
+		checkInterestRevokedNoRecall(t, parallel)
+		checkInterestPreviewDeliveryQuota(t, parallel)
 	})
 	t.Run("ScheduledReceipt", func(t *testing.T) { checkScheduledReceipt(t, db) })
 	t.Run("ScheduleAPI", func(t *testing.T) { checkScheduleAPI(t, db) })

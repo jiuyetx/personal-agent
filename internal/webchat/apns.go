@@ -296,7 +296,7 @@ func (s *server) sendPush(ctx context.Context, st *store, r pushRef, now time.Ti
 			guardErr := s.withInterestNotice(ctx, st, r.owner, value, func(send context.Context) {
 				attempted = true
 				result = s.apns.deliver(send, string(plain), mode, r.event, value, now)
-			})
+			}, interestNoticeClaim{event: r.event, device: r.device, lease: lease})
 			if errors.Is(guardErr, errDenied) || errors.Is(guardErr, pgx.ErrNoRows) {
 				result = pushRejected
 			} else if guardErr != nil && !(attempted && result == pushDelivered) {

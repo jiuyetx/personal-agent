@@ -115,6 +115,29 @@ func checkScheduledInterest(t *testing.T, db *store, dsn string, key []byte) {
 		return row
 	}
 	first := due()
+	regular, err := db.scheduledCreate(ctx, owner, "reminder", "0 8 * * *", randomID(), "合成提醒", time.Now().Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalClaims, err := db.claimScheduled(ctx, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRegular := false
+	for _, c := range normalClaims {
+		if c.Owner == owner && c.ID == task.ID {
+			t.Fatal("interest claim entered Gmail queue")
+		}
+		if c.Owner == owner && c.ID == regular.ID {
+			foundRegular = true
+		}
+	}
+	if !foundRegular {
+		t.Fatal("normal task not claimed independently")
+	}
+	if _, err = db.scheduledUpdate(ctx, owner, regular.ID, "cancel"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.scheduledReschedule(ctx, owner, task.ID, "every 1h", time.Now().Add(time.Hour)); !errors.Is(err, errInvalid) {
 		t.Fatalf("invalid reschedule %v", err)
 	}
@@ -138,7 +161,7 @@ func checkScheduledInterest(t *testing.T, db *store, dsn string, key []byte) {
 		claims.Add(1)
 		go func() {
 			defer claims.Done()
-			rows, e := db.claimScheduled(ctx, 16)
+			rows, e := db.claimInterestScheduled(ctx, 16)
 			if e != nil {
 				t.Error(e)
 				return
@@ -216,6 +239,16 @@ func checkScheduledInterest(t *testing.T, db *store, dsn string, key []byte) {
 		t.Fatal(err)
 	}
 	db.barkOwner = owner
+	barkID := eventID("interest-brief", fmt.Sprintf("%s/%d", task.ID, first.NextRunAt.UnixMicro()))
+	if err = db.scoped(ctx, owner, func(tx pgx.Tx) error {
+		if _, e := tx.Exec(ctx, "UPDATE webchat.agent_events SET bark_attempts=1 WHERE owner_id=$1 AND id=$2", owner, barkID); e != nil {
+			return e
+		}
+		_, e := tx.Exec(ctx, "UPDATE webchat.push_queue SET lease='synthetic-lease' WHERE owner_id=$1 AND event_id=$2", owner, eventIDForQueue)
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
 	event := agentEvent{Outcome: "interest_brief", ScheduleID: task.ID}
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
@@ -261,6 +294,12 @@ func checkScheduledInterest(t *testing.T, db *store, dsn string, key []byte) {
 	}
 	if _, err = db.scheduledUpdate(ctx, owner, task.ID, "resume"); err != nil {
 		t.Fatal(err)
+	}
+	for _, claim := range []interestNoticeClaim{{event: barkID, attempt: 1, bark: true}, {event: eventIDForQueue, device: device, lease: "synthetic-lease"}} {
+		sent = false
+		if err = s.withInterestNotice(ctx, db, owner, event, func(context.Context) { sent = true }, claim); !errors.Is(err, errDenied) || sent {
+			t.Fatal("stale claim sent after pause/resume", err)
+		}
 	}
 	third := due()
 	inFlight, err := db.interestState(ctx, owner, third)

@@ -202,7 +202,7 @@ func (s *server) fireInterestBrief(parent context.Context, db *store, owner int6
 		return
 	}
 	items := prepareInterest(snap, &p, now)
-	if payload.Interest.Model {
+	if payload.Interest.Model && s.checkInterestGrant(owner, payload.Interest) == nil {
 		var modelErr error
 		items, modelErr = s.interestSummarize(ctx, owner, items)
 		if modelErr != nil {
@@ -210,6 +210,7 @@ func (s *server) fireInterestBrief(parent context.Context, db *store, owner int6
 		}
 	}
 	var ready []interestItem
+	jobsReady := 0
 	linkCtx, stopLinks := context.WithTimeout(ctx, 35*time.Second)
 	for _, x := range items {
 		if linkCtx.Err() != nil {
@@ -220,11 +221,17 @@ func (s *server) fireInterestBrief(parent context.Context, db *store, owner int6
 			snap.reasons["缺乏可核实的中文摘要"]++
 			continue
 		}
+		if x.record.source == jobsSource && jobsReady >= 2 {
+			continue
+		}
 		if s.interest.linkOK == nil || !s.interest.linkOK(linkCtx, x.record.link) {
 			snap.reasons["链接未验证"]++
 			continue
 		}
 		ready = append(ready, x)
+		if x.record.source == jobsSource {
+			jobsReady++
+		}
 		if len(ready) == 12 {
 			break
 		}
@@ -339,7 +346,7 @@ func (s *server) commitInterest(ctx context.Context, db *store, owner int64, row
 			return err
 		}
 		if len(items) > 0 {
-			t := turn{Revision: rev, Question: "个人兴趣简报 · " + row.NextRunAt.In(beijing).Format("01-02 15:04"), Answer: interestFormat(items), Automatic: true}
+			t := turn{Revision: rev, Question: "个人兴趣简报 · " + row.NextRunAt.In(beijing).Format("01-02 15:04"), Answer: interestFormat(items), Automatic: true, InterestBrief: true}
 			if err = db.appendTurnTx(ctx, tx, owner, row.Conv, t); err != nil {
 				return err
 			}
@@ -366,7 +373,13 @@ func interestJobVersion(r interestRecord) string {
 // Keep the task row locked until a previously queued notice is handed to the
 // provider. A successful pause or cancellation therefore cannot overtake an
 // in-flight send, and a notice queued before a pause is discarded.
-func (s *server) withInterestNotice(ctx context.Context, db *store, owner int64, event agentEvent, send func(context.Context)) error {
+type interestNoticeClaim struct {
+	event, device, lease string
+	attempt              int
+	bark                 bool
+}
+
+func (s *server) withInterestNotice(ctx context.Context, db *store, owner int64, event agentEvent, send func(context.Context), claims ...interestNoticeClaim) error {
 	if event.Outcome != "interest_brief" || !validID.MatchString(event.ScheduleID) {
 		return errDenied
 	}
@@ -384,6 +397,25 @@ func (s *server) withInterestNotice(ctx context.Context, db *store, owner int64,
 		var payload schedPayload
 		if db.openJSON(schedBinding(owner, event.ScheduleID), sealed, &payload) != nil || s.checkInterestGrant(owner, payload.Interest) != nil {
 			return errDenied
+		}
+		if len(claims) > 0 {
+			c := claims[0]
+			var valid bool
+			var err error
+			if c.bark {
+				err = tx.QueryRow(ctx, `SELECT true FROM webchat.agent_events WHERE owner_id=$1 AND id=$2 AND interest_schedule_id=$3 AND bark_due IS NOT NULL AND bark_attempts=$4 FOR SHARE`, owner, c.event, event.ScheduleID, c.attempt).Scan(&valid)
+			} else {
+				err = tx.QueryRow(ctx, `SELECT true FROM webchat.push_queue WHERE owner_id=$1 AND event_id=$2 AND device_id=$3 AND lease=$4 FOR SHARE`, owner, c.event, c.device, c.lease).Scan(&valid)
+			}
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errDenied
+			}
+			if err != nil {
+				return err
+			}
+			if !valid {
+				return errDenied
+			}
 		}
 		send(ctx)
 		return nil

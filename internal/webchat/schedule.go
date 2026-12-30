@@ -176,6 +176,16 @@ func (s *server) scheduleTick(ctx context.Context, st *store) {
 	}
 }
 
+func (s *server) interestScheduleTick(ctx context.Context, st *store) {
+	claims, err := st.claimInterestScheduled(ctx, 4)
+	if err != nil {
+		return
+	}
+	for _, c := range claims {
+		s.fireScheduled(ctx, st, c.Owner, c.ID)
+	}
+}
+
 func (s *server) fireScheduled(ctx context.Context, st *store, owner int64, id string) {
 	row, plain, err := st.scheduledGet(ctx, owner, id)
 	if err != nil {

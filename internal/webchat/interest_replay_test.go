@@ -103,7 +103,7 @@ func TestInterestReplay(t *testing.T) {
 		items := interestSelect(snap, start, end, false)
 		dedup := len(items)
 		modelEvidence := 0
-		if localModel.model.model != "" {
+		if localModel.model.model != "" && grant.Model {
 			var modelErr error
 			items, modelErr = localModel.interestSummarize(context.Background(), 1, items)
 			if modelErr != nil {
@@ -122,7 +122,7 @@ func TestInterestReplay(t *testing.T) {
 			}
 		}
 		modelState := "未启用，仅规则降级"
-		if localModel.model.model != "" {
+		if localModel.model.model != "" && grant.Model {
 			modelState = "本机模型，证据仍需规则核验"
 		}
 		fmt.Printf("\n文章 %s - %s\n索引窗口=%d 已读正文=%d 硬过滤=%d 主题候选=%d 去重后=%d 规则事实=%d 模型后事实=%d 链接通过=%d 最终=%d 模型=%s\n%s\n", start.Format(time.RFC3339), end.Format(time.RFC3339), indexed, details, hard, topic, dedup, facts, modelEvidence, len(verified), len(interestLimit(verified, false)), modelState, interestFormat(interestLimit(verified, false)))

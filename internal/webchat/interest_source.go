@@ -191,7 +191,7 @@ func (r *interestReader) snapshot(ctx context.Context, g interestGrant, now, fro
 func (r *interestReader) articles(ctx context.Context, out *interestSnapshot, sources []interestSource, at, from time.Time) {
 	data, err := r.read(false, "", 8<<20)
 	var rows [][]json.RawMessage
-	if err != nil || json.Unmarshal(data, &rows) != nil || len(rows) > 50000 {
+	if err != nil || json.Unmarshal(data, &rows) != nil || rows == nil || len(rows) > 50000 {
 		return
 	}
 	allowed := map[string]interestSource{}
@@ -199,6 +199,7 @@ func (r *interestReader) articles(ctx context.Context, out *interestSnapshot, so
 		allowed[s.key()] = s
 	}
 	bad := map[string]bool{}
+	present := map[string]bool{}
 	var total int
 	for _, row := range rows {
 		if len(row) != 5 || ctx.Err() != nil {
@@ -219,7 +220,7 @@ func (r *interestReader) articles(ctx context.Context, out *interestSnapshot, so
 		if !ok || bad[k] {
 			continue
 		}
-		out.checked[k] = at
+		present[k] = true
 		id := string(row[0])
 		if !interestID.MatchString(id) || json.Unmarshal(row[3], &d) != nil || json.Unmarshal(row[4], &t) != nil {
 			bad[k] = true
@@ -252,7 +253,7 @@ func (r *interestReader) articles(ctx context.Context, out *interestSnapshot, so
 		out.records = append(out.records, interestRecord{k, id, t, pair[1], link, pub})
 	}
 	for key := range allowed {
-		if !bad[key] {
+		if !bad[key] && present[key] {
 			out.checked[key] = at
 		}
 	}

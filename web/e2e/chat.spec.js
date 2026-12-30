@@ -179,6 +179,7 @@ test('workflow and pending action cards open their dialogs', async ({ context, p
   await page.route('**/v1/workflows', route => route.fulfill({json:[]}))
   await page.route('**/v1/workflows/**', route => route.fulfill({json:{
     id, kind:'web_brief', status:'completed', title:'面试准备',
+    steps:[], artifacts:[], usage:{calls:0, tokens:0, estimated:false},
   }}))
   await page.goto('/chat')
   await page.getByText('面试准备').click()

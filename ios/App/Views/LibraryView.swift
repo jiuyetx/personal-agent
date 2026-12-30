@@ -94,7 +94,9 @@ struct LibraryView: View {
                     }
                 }
                 if loaded && problem == nil && files.isEmpty && reports.isEmpty && hits.isEmpty && scheduled.isEmpty && goals.isEmpty {
-                    ContentUnavailableView(term.isEmpty ? "暂无资料与报告" : "没有匹配结果", systemImage: "tray")
+                    EmptyState(image: "IlluFiles",
+                               title: term.isEmpty ? "暂无资料与报告" : "没有匹配结果",
+                               message: term.isEmpty ? "导入 TXT 或 Markdown，或让 Agent 把成果存到这里。" : nil)
                 }
             }
             .searchable(text: $query, prompt: "搜索资料、报告或对话")

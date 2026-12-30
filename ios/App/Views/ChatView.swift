@@ -34,7 +34,7 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             if empty {
-                introduction
+                emptyState
             } else {
                 GeometryReader { bounds in
                     transcript(minHeight: bounds.size.height)
@@ -78,54 +78,16 @@ struct ChatView: View {
         }
     }
 
-    private var introduction: some View {
+    private var emptyState: some View {
         GeometryReader { bounds in
             ScrollView {
-                VStack(spacing: 0) {
-                    Spacer(minLength: 12)
-                    if bounds.size.height > 365 { AgentAvatar().padding(.bottom, 26) }
-                    Text("有什么可以交给我？")
-                        .font(.system(.title, design: .rounded, weight: .semibold))
-                        .multilineTextAlignment(.center)
-                    if model.draft.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            suggestion("帮我安排今天的工作", symbol: "calendar", tint: .agentGreen)
-                            suggestion("帮我整理重要邮件", symbol: "envelope", tint: .indigo)
-                            suggestion("帮我跟进一个目标", symbol: "target", tint: .orange)
-                        }
-                        .padding(.top, 30)
-                    }
-                    Spacer(minLength: 20)
-                }
-                .padding(.horizontal, 24)
-                .frame(maxWidth: .infinity, minHeight: bounds.size.height)
-                .background {
-                    Color.clear.contentShape(Rectangle()).onTapGesture { focused = false }
-                }
+                EmptyState(image: "IlluChat",
+                           title: model.session == nil ? "登录后开始对话" : "有什么可以交给我？",
+                           message: model.session == nil ? "登录后即可发送消息，在不同设备上继续对话。" : nil)
+                    .frame(maxWidth: .infinity, minHeight: bounds.size.height)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .scrollDismissesKeyboard(.interactively)
         }
-    }
-
-    private func suggestion(_ title: String, symbol: String, tint: Color) -> some View {
-        Button {
-            model.draft = title
-            focused = true
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: symbol).foregroundStyle(tint).frame(width: 22)
-                Text(title).multilineTextAlignment(.leading)
-                Spacer(minLength: 8)
-                Image(systemName: "arrow.up.left").font(.footnote).foregroundStyle(.secondary)
-            }
-            .font(.subheadline.weight(.medium))
-            .padding(.horizontal, 16).padding(.vertical, 14)
-            .frame(maxWidth: 314)
-            .background(.background.opacity(0.82), in: .rect(cornerRadius: 18))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func transcript(minHeight: CGFloat) -> some View {
@@ -353,7 +315,8 @@ struct ChatView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.background, in: .rect(cornerRadius: 14))
+            .background(.background, in: .rect(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.hairline, lineWidth: 0.5))
         }
         .buttonStyle(.plain)
     }
@@ -440,8 +403,8 @@ struct ChatView: View {
                 Text(question)
                     .textSelection(.enabled)
                     .padding(.horizontal, 16).padding(.vertical, 12)
-                    .background(scheme == .dark ? Color(red: 0.13, green: 0.30, blue: 0.46) :
-                        Color(red: 0.72, green: 0.86, blue: 0.99), in: .rect(cornerRadius: 21))
+                    .background(Color.agentGreen.opacity(scheme == .dark ? 0.30 : 0.13),
+                                in: .rect(cornerRadius: 20, style: .continuous))
                     .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 42)
             }
             VStack(alignment: .leading, spacing: 12) {
@@ -449,7 +412,7 @@ struct ChatView: View {
                 if answer.isEmpty {
                     ProgressView().controlSize(.small)
                 } else {
-                    Text(MarkdownRenderer.render(answer)).lineSpacing(4).textSelection(.enabled)
+                    MarkdownContent(text: answer)
                 }
                 if let item, let turn = item.turn, let options = turn.suggestions, !options.isEmpty {
                     choices(item, turn: turn, options: options)
@@ -504,10 +467,20 @@ struct ChatView: View {
                     .accessibilityIdentifier("voiceDraft")
                 }
                 if model.generating {
-                    Button("停止", systemImage: "stop.circle.fill") { model.stop() }
-                        .font(.system(size: 34)).labelStyle(.iconOnly).frame(width: 46, height: 46)
+                    Button {
+                        model.stop()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 36)
+                            .background(Color.secondary.opacity(0.16), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("停止")
                 } else {
-                    Button("发送", systemImage: "arrow.up.circle.fill") {
+                    Button {
                         focused = false
                         if model.session == nil { signIn() }
                         else if model.session?.tag == account.session?.tag {
@@ -518,14 +491,23 @@ struct ChatView: View {
                                 }
                             } else { model.send() }
                         }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(model.canSend && !account.busy && !voice.recording && !voice.starting
+                                        ? Color.agentGreen : Color.secondary.opacity(0.3), in: Circle())
+                            .contentShape(Circle())
                     }
-                    .font(.system(size: 35)).labelStyle(.iconOnly).frame(width: 46, height: 46)
+                    .buttonStyle(.plain)
                     .disabled(!model.canSend || account.busy || voice.recording || voice.starting).accessibilityIdentifier("sendMessage")
                 }
             }
             .padding(6)
-            .background(.background, in: .rect(cornerRadius: 29))
-            .shadow(color: .black.opacity(0.06), radius: 10, y: 3)
+            .background(.background, in: .rect(cornerRadius: 28, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).stroke(Color.hairline, lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.05), radius: 12, y: 4)
             if empty && !focused {
                 Label(model.session == nil ? "登录后发送，草稿仅保留在当前窗口" : "对话保存在当前云端账号", systemImage: "cloud")
                     .font(.caption).foregroundStyle(.secondary)
@@ -540,7 +522,7 @@ private struct AgentBubble: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(.horizontal, 16).padding(.vertical, 14)
-            .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 22))
+            .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 20, style: .continuous))
             .padding(.trailing, 22)
             .frame(maxWidth: .infinity, alignment: .leading)
     }

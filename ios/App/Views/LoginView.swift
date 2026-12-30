@@ -10,7 +10,10 @@ struct LoginView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                Image("Brand").resizable().frame(width: 58, height: 58).accessibilityHidden(true)
+                Image("IlluWelcome")
+                    .resizable().scaledToFit().frame(maxWidth: 190)
+                    .padding(.top, forConnectors ? 10 : 0)
+                    .accessibilityHidden(true)
                 Text("登录 Personal Agent").font(.title2.bold()).padding(.top, 6)
                 Text(forConnectors ? "登录后，再单独选择要连接的 Google 账号和权限。" : "登录后即可发送消息，在不同设备上继续对话。")
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -40,7 +43,7 @@ struct LoginView: View {
                     .font(.footnote).foregroundStyle(.secondary).padding(.top, 4)
             }
             .multilineTextAlignment(.center).frame(maxWidth: 390)
-            .padding(.horizontal, 30).padding(.top, forConnectors ? 70 : 20).padding(.bottom, 20)
+            .padding(.horizontal, 30).padding(.top, forConnectors ? 24 : 8).padding(.bottom, 20)
             .frame(maxWidth: .infinity)
         }
         .scrollBounceBehavior(.basedOnSize)
@@ -95,9 +98,9 @@ struct LoginView: View {
             }
             .foregroundStyle(.primary)
             .frame(maxWidth: .infinity, minHeight: 52)
-            .background(.background, in: Capsule())
-            .overlay(Capsule().stroke(Color.gray.opacity(0.55), lineWidth: 1))
-            .contentShape(Capsule())
+            .background(.background, in: .rect(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.hairline, lineWidth: 0.5))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

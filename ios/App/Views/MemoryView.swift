@@ -20,8 +20,8 @@ struct MemoryView: View {
                 }
                 if let memories {
                     if memories.isEmpty {
-                        ContentUnavailableView("还没有记忆", systemImage: "brain",
-                                               description: Text("在对话中说「记住我喜欢简短汇报」，或在这里添加。"))
+                        EmptyState(image: "IlluMemory", title: "还没有记忆",
+                                   message: "在对话中说「记住我喜欢简短汇报」，或在这里添加。")
                     }
                     ForEach(MemoryKind.allCases) { kind in
                         let entries = memories.filter { ($0.kind ?? .note) == kind }

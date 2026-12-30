@@ -38,6 +38,7 @@ type interestReader struct {
 	grants map[int64]interestGrant
 	read   func(bool, string, int64) ([]byte, error)
 	check  func(context.Context, bool) (time.Time, error)
+	linkOK func(context.Context, string) bool
 }
 
 var (
@@ -54,7 +55,7 @@ func newInterestReader(raw string) (*interestReader, error) {
 	if decodeOne(strings.NewReader(raw), &grants) != nil {
 		return nil, errInterest
 	}
-	r := &interestReader{map[int64]interestGrant{}, readInterestFile, interestExportStatus}
+	r := &interestReader{grants: map[int64]interestGrant{}, read: readInterestFile, check: interestExportStatus, linkOK: interestPublicLink}
 	for _, g := range grants {
 		if g.Owner <= 0 || g.Owner >= 1<<53 || r.grants[g.Owner].Owner != 0 || len(g.Sources) > 64 || len(g.Sources) == 0 && !g.Jobs {
 			return nil, errInterest

@@ -59,7 +59,7 @@ func TestInterestSourceAndMissingJobs(t *testing.T) {
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	src := interestSource{"AI", "Example", []string{"github.com"}}
 	list, _ := json.Marshal([]any{[]any{1, "AI", "Example", now.In(beijing).Format("2006-01-02 15:04"), "Agent 发布"}})
-	detail, _ := json.Marshal([]string{"https://github.com/test/project", "Agent 发布并介绍工具调用的工程实现和示例"})
+	detail, _ := json.Marshal([]string{"https://github.com/test/project", "Agent 的上下文压缩后仍然可以检索原始对话用于核查"})
 	reader := &interestReader{read: func(j bool, id string, _ int64) ([]byte, error) {
 		if j {
 			return nil, errInterest
@@ -200,5 +200,28 @@ func TestInterestOldRepostsAndJobRemoval(t *testing.T) {
 	}
 	if interestPublicLink(context.Background(), "http://127.0.0.1/private") {
 		t.Fatal("unsafe link accepted")
+	}
+}
+
+func TestInterestHighRelevanceAndReadmeSecondaryWord(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, beijing)
+	chinese := interestRecord{"s", "10", "Agent Harness 实测", "Agent Harness 的工程经验。用到六成就在后台悄悄做交接，不耽误继续发消息。", "https://example.com/a", now}
+	item, reason := classifyInterest(chinese, now)
+	if reason != "" || !item.evidence || !strings.Contains(item.summary, "后台") {
+		t.Fatalf("Chinese body missed %+v %s", item, reason)
+	}
+	english := interestRecord{"s", "11", "sample/session-web", "Web UI for the pi coding agent. The application lets users browse and resume conversations, run agent turns, and inspect project files from a browser.", "https://github.com/sample/session-web", now}
+	item, reason = classifyInterest(english, now)
+	if reason != "" || !item.evidence || !strings.Contains(item.summary, "恢复") {
+		t.Fatalf("English project missed %+v %s", item, reason)
+	}
+	review := interestRecord{"s", "13", "example/code-review", "Secure code review tool with LLM agent. The code review system reads Git diffs, sends changed files to an agent with tool-use capabilities, and generates review comments.", "https://github.com/example/code-review", now}
+	item, reason = classifyInterest(review, now)
+	if reason != "" || !item.evidence || !strings.Contains(item.summary, "Git") {
+		t.Fatalf("code review main purpose missed %+v %s", item, reason)
+	}
+	unrelated := interestRecord{"s", "12", "sample/painting", "A painting editor. Later a testing helper says the agent resumes a long-running task from checkpoints.", "https://github.com/sample/painting", now}
+	if x, _ := classifyInterest(unrelated, now); x.evidence {
+		t.Fatal("README secondary words promoted an unrelated project")
 	}
 }

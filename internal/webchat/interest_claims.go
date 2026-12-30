@@ -22,6 +22,8 @@ func claimPatterns(parts ...string) []*regexp.Regexp {
 }
 
 var interestClaims = []interestClaim{
+	{"code_review_agent", "项目使用具备工具调用能力的智能体分析 Git 差异并生成审查意见", "可用合成差异验证审查结果", claimPatterns(`\breads? git diffs?\b`, `\bagent\b`, `\btool[- ]use\b`, `\breview comments?\b`)},
+	{"session_resume", "项目提供浏览并恢复智能体会话的网页界面", "可在测试会话中检查恢复后的上下文", claimPatterns(`\b(agent|agents)\b`, `\bbrowse\b`, `\bresume\b`, `\b(conversations|sessions)\b`)},
 	{"resume_checkpoint", "文章称智能体可从检查点恢复任务", "可在测试任务中模拟中断并检查恢复步骤", claimPatterns(`\b(agent|agents|agentic)\b`, `\b(resume|resumes|resuming|restart|restarts|restore|restores)\b`, `\b(checkpoint|checkpoints)\b`)},
 	{"progress_file", "文章称智能体使用进度文件记录任务状态", "可在测试任务中记录进度并检查恢复步骤", claimPatterns(`\b(agent|agents|agentic)\b`, `\b(progress|status)\b`, `\b(file|files)\b`, `\b(write|writes|record|records|track|tracks|save|saves|use|uses)\b`)},
 	{"context_compaction", "文章讨论压缩智能体上下文", "可比较压缩前后的约束保留情况", claimPatterns(`\b(agent|agents|agentic)\b`, `\bcontext\b`, `\b(compact|compacts|compaction|compress|compresses|compression)\b`)},
@@ -33,7 +35,7 @@ var interestUncertainClaim = regexp.MustCompile(`(?i)\b(no|not|never|cannot|can'
 var interestEnglishSentences = regexp.MustCompile(`(?:[.!?]\s+|\n+)`)
 
 func checkedInterestClaim(id, evidence, body string) (interestClaim, bool) {
-	if len([]rune(evidence)) < 15 || len([]rune(evidence)) > 160 || !strings.Contains(body, evidence) || unsafeInterest(evidence) || interestUncertainClaim.MatchString(evidence) {
+	if len([]rune(evidence)) < 15 || len([]rune(evidence)) > 220 || !strings.Contains(body, evidence) || unsafeInterest(evidence) || interestUncertainClaim.MatchString(evidence) {
 		return interestClaim{}, false
 	}
 	wholeSentence := false
@@ -49,6 +51,12 @@ func checkedInterestClaim(id, evidence, body string) (interestClaim, bool) {
 	for _, c := range interestClaims {
 		if c.id != id {
 			continue
+		}
+		if c.id == "code_review_agent" && !regexp.MustCompile(`(?i)code review`).MatchString(clipRunes(body, 300)) {
+			return interestClaim{}, false
+		}
+		if c.id == "session_resume" && !regexp.MustCompile(`(?i)(web (ui|interface).*agent|agent.*web (ui|interface))`).MatchString(clipRunes(body, 250)) {
+			return interestClaim{}, false
 		}
 		for _, p := range c.patterns {
 			if !p.MatchString(evidence) {

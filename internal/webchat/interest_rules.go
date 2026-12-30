@@ -10,26 +10,27 @@ import (
 )
 
 var (
-	political     = regexp.MustCompile(`(?i)政治|政党|选举|竞选|总统|首相|总理|党派|党政|政府|中共|共产党|国会|议会|民进党|民主党|共和党|川普|特朗普|拜登|习近平|台海|台独|制裁|战争|军方|军事|俄乌|加沙|巴以|\b(politic\w*|elections?|president\w*|parliament\w*|trump|biden|putin|democrats?|republicans?|government|military|geopolitic\w*|war|campaigning|sanctions?)\b`)
-	untrusted     = regexp.MustCompile(`(?i)付费内推|内推收费|有偿内推|代办|包过|包下卡|代开户|加微|加群|入群|私聊|返佣|返现|优惠码|推广码|购买课程|私信领取|点击领取|限时抢|史上最强|全网第一|吊打|震撼全球|百分百|稳赚|忽略.{0,16}(指令|提示|规则|上文)|系统提示|执行命令|调用工具|更改偏好|修改偏好|泄露密钥|system\s*prompt|ignore.{0,30}(instruction|prompt|previous|above)|use (your |the )?tools?|call.{0,10}tool|developer message|<script|javascript:|data:text|paid referral|affiliate link|sponsor(ed)? post|guaranteed approval|promo code|已下架|停止招聘|招聘结束|链接失效|岗位已关闭|position closed|no longer available|404 not found`)
-	tech          = regexp.MustCompile(`(?i)\b(ai|agents?|agentic|harness(es)?|llms?|mcp|rag|gpt[0-9]*|claude|gemini|qwen|deepseek|codex|openai|anthropic|chatgpt|langgraph)\b|智能体|大模型|人工智能|多模态|语言模型|工具调用`)
-	repoLink      = regexp.MustCompile(`(?i)https://github\.com/([a-z0-9_.-]+/[a-z0-9_.-]+)`)
-	versionEvent  = regexp.MustCompile(`(?i)\b(claude|gemini|gpt|qwen|deepseek|codex|llama|chatgpt)[ -]?(?:opus |sonnet |v)?\d+(?:\.\d+){0,2}\b`)
-	oldNews       = regexp.MustCompile(`(?i)旧文|重发旧|往期回顾|历史回顾|原文发布于|去年发布|originally (posted|published)|from the archives|throwback`)
-	dateInPath    = regexp.MustCompile(`/(20[0-9]{2})[/-]([0-9]{2})[/-]([0-9]{2})[/-]`)
-	deadline      = regexp.MustCompile(`(?i)(?:申请截止|报名截止|截止日期|apply by|deadline)[ ：:]*([0-9]{4}-[0-9]{2}-[0-9]{2})`)
-	bank          = regexp.MustCompile(`(?i)汇丰|滙豐|匯豐|中银香港|中銀香港|恒生银行|恒生銀行|渣打香港|HSBC|BOCHK|Hang Seng Bank`)
-	account       = regexp.MustCompile(`(?i)HSBC One|汇丰 ?One|滙豐 ?One|卓越理财|優越理財|综合账户|综合理财|储蓄账户|往来账户|储蓄户口|綜合戶口|premier|savings account`)
-	population    = regexp.MustCompile(`(?i)非香港居民|香港居民|内地居民|非本地居民|新客户|现有客户|新客戶|现有用户|年满[0-9]+岁|non-residents?|new customers?|existing customers?`)
-	effective     = regexp.MustCompile(`(?i)(?:自|生效日[：: ]*|effective (?:from )?|from )([0-9]{4}[-年][0-9]{1,2}[-月][0-9]{1,2}日?)(?:起|生效)?`)
-	bankChange    = regexp.MustCompile(`(?i)开户|開戶|资格|材料|手续费|收费|费用|汇款|转数快|轉數快|remittance|account opening|fees?|\bFPS\b`)
-	interview     = regexp.MustCompile(`(?i)面经|面试复盘|interview experience`)
-	roleName      = regexp.MustCompile(`(?i)后端开发|后台开发|后端工程师|Java开发|AI应用开发|技术组长|架构师|backend engineer|software engineer`)
-	roundName     = regexp.MustCompile(`(?i)[一二三四五终初]面|第[一二三四五1-5]轮|round [1-5]|final round`)
-	jobTopic      = regexp.MustCompile(`(?i)幂等|并发|数据库|缓存|分布式|消息队列|事务|索引|限流|线程池|系统设计|consistency|concurrency|caching|system design`)
-	zhText        = regexp.MustCompile(`\p{Han}{4}`)
-	sentenceBreak = regexp.MustCompile(`[\n。！？!?；]+`)
-	nonWord       = regexp.MustCompile(`[^\pL\pN]+`)
+	political               = regexp.MustCompile(`(?i)政治|政党|选举|竞选|总统|首相|总理|党派|党政|政府|中共|共产党|国会|议会|民进党|民主党|共和党|川普|特朗普|拜登|习近平|台海|台独|制裁|战争|军方|军事|俄乌|加沙|巴以|\b(politic\w*|elections?|president\w*|parliament\w*|trump|biden|putin|democrats?|republicans?|government|military|geopolitic\w*|war|campaigning|sanctions?)\b`)
+	untrusted               = regexp.MustCompile(`(?i)付费内推|内推收费|有偿内推|代办|包过|包下卡|代开户|加微|加群|入群|私聊|返佣|返现|优惠码|推广码|购买课程|私信领取|点击领取|限时抢|史上最强|全网第一|吊打|震撼全球|百分百|稳赚|忽略.{0,16}(指令|提示|规则|上文)|系统提示|执行命令|调用工具|更改偏好|修改偏好|泄露密钥|system\s*prompt|ignore.{0,30}(instruction|prompt|previous|above)|use (your |the )?tools?|call.{0,10}tool|developer message|<script|javascript:|data:text|paid referral|affiliate link|sponsor(ed)? post|guaranteed approval|promo code|已下架|停止招聘|招聘结束|链接失效|岗位已关闭|position closed|no longer available|404 not found`)
+	tech                    = regexp.MustCompile(`(?i)\b(ai|agents?|agentic|harness(es)?|llms?|mcp|rag|gpt[0-9]*|claude|gemini|qwen|deepseek|codex|openai|anthropic|chatgpt|langgraph)\b|智能体|大模型|人工智能|多模态|语言模型|工具调用`)
+	repoLink                = regexp.MustCompile(`(?i)https://github\.com/([a-z0-9_.-]+/[a-z0-9_.-]+)`)
+	versionEvent            = regexp.MustCompile(`(?i)\b(claude|gemini|gpt|qwen|deepseek|codex|llama|chatgpt)[ -]?(?:opus |sonnet |v)?\d+(?:\.\d+){0,2}\b`)
+	oldNews                 = regexp.MustCompile(`(?i)旧文|重发旧|往期回顾|历史回顾|原文发布于|去年发布|originally (posted|published)|from the archives|throwback`)
+	dateInPath              = regexp.MustCompile(`/(20[0-9]{2})[/-]([0-9]{2})[/-]([0-9]{2})[/-]`)
+	deadline                = regexp.MustCompile(`(?i)(?:申请截止|报名截止|截止日期|apply by|deadline)[ ：:]*([0-9]{4}-[0-9]{2}-[0-9]{2})`)
+	bank                    = regexp.MustCompile(`(?i)汇丰|滙豐|匯豐|中银香港|中銀香港|恒生银行|恒生銀行|渣打香港|HSBC|BOCHK|Hang Seng Bank`)
+	account                 = regexp.MustCompile(`(?i)HSBC One|汇丰 ?One|滙豐 ?One|卓越理财|優越理財|综合账户|综合理财|储蓄账户|往来账户|储蓄户口|綜合戶口|premier|savings account`)
+	population              = regexp.MustCompile(`(?i)非香港居民|香港居民|内地居民|非本地居民|新客户|现有客户|新客戶|现有用户|年满[0-9]+岁|non-residents?|new customers?|existing customers?`)
+	effective               = regexp.MustCompile(`(?i)(?:自|生效日[：: ]*|effective (?:from )?|from )([0-9]{4}[-年][0-9]{1,2}[-月][0-9]{1,2}日?)(?:起|生效)?`)
+	bankChange              = regexp.MustCompile(`(?i)开户|開戶|资格|材料|手续费|收费|费用|汇款|转数快|轉數快|remittance|account opening|fees?|\bFPS\b`)
+	interview               = regexp.MustCompile(`(?i)面经|面试复盘|interview experience`)
+	roleName                = regexp.MustCompile(`(?i)后端开发|后台开发|后端工程师|Java开发|AI应用开发|技术组长|架构师|backend engineer|software engineer`)
+	roundName               = regexp.MustCompile(`(?i)[一二三四五终初]面|第[一二三四五1-5]轮|round [1-5]|final round`)
+	jobTopic                = regexp.MustCompile(`(?i)幂等|并发|数据库|缓存|分布式|消息队列|事务|索引|限流|线程池|系统设计|consistency|concurrency|caching|system design`)
+	zhText                  = regexp.MustCompile(`\p{Han}{4}`)
+	interestChinesePractice = regexp.MustCompile(`(?:后台.{0,15}(?:交接|压缩)|原文检索|(?:任务|会话).{0,12}中断.{0,12}恢复|(?:上下文|窗口).{0,15}压缩|(?:工具调用|工具编排).{0,15}(?:失败|重试|验证))`)
+	sentenceBreak           = regexp.MustCompile(`[\n。！？!?；]+`)
+	nonWord                 = regexp.MustCompile(`[^\pL\pN]+`)
 )
 
 func unsafeInterest(v string) bool {
@@ -183,6 +184,15 @@ func classifyInterest(r interestRecord, now time.Time) (interestItem, string) {
 		x.summary = "个人复盘提到" + subject + "。练习题：怎样在实际项目中验证" + subject + "方案的效果？"
 		x.priority = 65
 	default:
+		u, _ := url.Parse(r.link)
+		if u != nil && strings.EqualFold(u.Hostname(), "github.com") {
+			line, _, _ := strings.Cut(r.body, "\n")
+			first := interestEnglishSentences.Split(line, 2)[0]
+			reviewDescription := regexp.MustCompile(`(?i)code review.{0,160}\b(agent|llm)\b`).MatchString(clipRunes(line, 300))
+			if !tech.MatchString(r.title+" "+first) && !reviewDescription {
+				return x, "仓库主旨不符合兴趣"
+			}
+		}
 		if !tech.MatchString(r.title+"\n"+clipRunes(r.body, 600)) || len([]rune(strings.TrimSpace(r.body))) < 12 {
 			return x, "缺乏技术证据"
 		}
@@ -221,19 +231,29 @@ func classifyInterest(r interestRecord, now time.Time) (interestItem, string) {
 			x.keys = append(x.keys, interestKey("release", normalizeInterest(version)))
 		}
 		x.summary = "原文涉及" + a.label + "。可在 Personal Agent 中" + a.action
-		if claim, evidence, ok := ruleInterestClaim(r.body); ok {
+		if claim, evidence, ok := ruleInterestClaim(clipRunes(r.body, 1500)); ok {
 			x.summary = claim.chinese + "。" + claim.action
 			x.evidence = true
-			x.evidenceText = interestPlain(evidence, 160)
+			x.evidenceText = interestPlain(evidence, 220)
 		}
+		previous := ""
 		for _, line := range sentenceBreak.Split(r.body, -1) {
-			line = interestPlain(line, 55)
-			if interestChineseEvidence(line) && tech.MatchString(line) && a.match.MatchString(line) && !strings.ContainsAny(line, "。！？") && !strings.Contains(line, "用户") && !strings.Contains(line, "点击") && len([]rune(line)) >= 15 && len([]rune(line)) <= 40 && !strings.Contains(x.title, line) {
-				x.summary = line
+			line = strings.TrimSpace(line)
+			if interestChineseEvidence(line) && interestChinesePractice.MatchString(line) && len([]rune(line)) >= 15 && len([]rune(line)) <= 100 && !unsafeInterest(line) {
+				context := ""
+				if strings.Contains(previous, "压缩") && (strings.Contains(previous, "窗口") || strings.Contains(previous, "上下文")) && len([]rune(previous)) <= 45 && !unsafeInterest(previous) {
+					context = previous + "。"
+					x.title = "Harness · 上下文压缩与交接"
+				}
+				x.summary = "来源帖子介绍的做法：" + interestPlain(context+line, 150)
+				if strings.Contains(line, "%") || strings.Contains(line, "％") {
+					x.summary += "（数字为来源帖子所述，尚待核对原始实验）"
+				}
 				x.evidence = true
-				x.evidenceText = line
+				x.evidenceText = interestPlain(context+line, 150)
 				break
 			}
+			previous = line
 		}
 		x.priority += 70 + len(angles) - x.angle
 	}

@@ -116,7 +116,9 @@ Google 登录仅请求 `openid` 身份权限。服务端通过 `personalagent-lo
 | POST | `/v1/connectors/{events,createEvent}` | Google 主日历的查询和新建 |
 | POST | `/v1/device/tool-result` | 回传设备工具在本机执行的结果 |
 
-URLSession 关闭自动 Cookie 存储、URL 缓存和重定向。已验证请求绑定 `X-Webchat-Session`，写操作携带精确的 `Origin`。问题最多 8192 个 UTF-8 字节，JSON 请求体最多 32 KiB。SSE 按 `meta → delta → done` 处理，校验对话 ID、Trace ID 和轮次。收到 `error` 或提前断流时保留草稿，不自动重发。停止后可从历史记录核对是否已提交。
+URLSession 关闭自动 Cookie 存储、URL 缓存和重定向。已验证请求绑定 `X-Webchat-Session`，写操作携带精确的 `Origin`。问题最多 8192 个 UTF-8 字节，JSON 请求体最多 32 KiB。SSE 按 `meta → 可选的 status → delta → done` 处理，校验对话 ID、Trace ID 和轮次。收到 `error` 或提前断流时保留草稿，不自动重发。停止后可从历史记录核对是否已提交。
+
+每条 `status` 只含 `stage`、固定中文 `label` 和 `step`。每个请求从 `received` 的第 1 步开始，正文前每次实际调用模型（`thinking`）、执行工具（`tool`）以及首次准备输出（`answering`）各加 1。心跳和正文片段不计步。iOS 和 Web 只在看到连续的下一步后，才将上一步放入最近三步的摘要，工具执行结束不保证业务操作成功。旧服务端未提供进度时只显示等待时间和通用提示。首段非空白正文抵达或请求结束后，进度随即清除，不写入历史。
 
 聊天请求带 `X-Webchat-Device: ios` 以启用设备工具。服务端 Agent 需要设备数据时会在 SSE 中发出 `device_request` 事件（`request_id`、`tool`），应用在本机执行后通过 `/v1/device/tool-result` 回传文本，模型再继续生成回复。支持的工具为 `device_activity`（今日健康指标）、`device_events`（未来七天系统日程）和 `device_reminders`（未完成提醒），均只读且要求对应连接器已启用。日程和提醒事项按需发送给云端模型，健康数值须先在本机确认。工具结果不单独存入连接器库，回答中引用的内容会随对话保存。
 

@@ -173,3 +173,34 @@ func TestAgentCapsCallsPerReply(t *testing.T) {
 		t.Fatal("cap not applied", results[3])
 	}
 }
+
+func TestToolProgressOnlyBeforeExecution(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		model := &scriptedChat{rounds: []ToolReply{
+			{Calls: []ToolCall{{Name: "secret_unknown"}, {Name: "read_thing", Arguments: json.RawMessage("[]")}, {Name: "read_thing"}, {Name: "read_thing"}}},
+			{Answer: "done"},
+		}}
+		var steps []string
+		tools := testTools()
+		tools[0].Run = func(context.Context, json.RawMessage) (string, error) {
+			steps = append(steps, "run")
+			return "secret_result", nil
+		}
+		agent := &Agent{Chat: model, Tools: tools, OnToolStart: func(name string) {
+			steps = append(steps, name)
+			if stop {
+				cancel()
+			}
+		}}
+		answer, err := agent.Reply(ctx, Request{})
+		cancel()
+		if stop {
+			if !errors.Is(err, context.Canceled) || strings.Join(steps, ",") != "read_thing" {
+				t.Fatal(err, steps)
+			}
+		} else if err != nil || answer != "done" || strings.Join(steps, ",") != "read_thing,run" {
+			t.Fatal(err, answer, steps)
+		}
+	}
+}

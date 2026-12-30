@@ -3,8 +3,10 @@ package webchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -28,13 +30,87 @@ func wantsStream(accept string) bool {
 	return false
 }
 
-// One writer for model deltas and keep-alive comments. Before start, errors
+// Progress belongs to a single streaming request. The request goroutine
+// increments step for each status, starting at 1 (received), including each
+// model attempt, each executed tool and the first answer. No status follows
+// answering, even if commit generates suggestions with another model call.
+type progressKey struct{}
+
+type streamProgress struct {
+	send      func(string, any) error
+	cancel    context.CancelFunc
+	step      int
+	answering bool
+}
+
+type chatStatus struct {
+	Stage string `json:"stage"`
+	Label string `json:"label"`
+	Step  int    `json:"step"`
+}
+
+func progressFor(ctx context.Context) *streamProgress {
+	p, _ := ctx.Value(progressKey{}).(*streamProgress)
+	return p
+}
+
+func (p *streamProgress) report(stage, tool string) {
+	if p == nil || p.answering {
+		return
+	}
+	var label string
+	switch stage {
+	case "received":
+		label = "已收到，正在准备处理…"
+	case "thinking":
+		label = "正在思考"
+	case "tool":
+		label = toolProgressLabel(tool)
+	case "answering":
+		p.answering = true
+		label = "正在生成回答"
+	default:
+		return
+	}
+	p.step++
+	// Optional notifications cannot fail a turn. A broken SSE transport
+	// still cancels upstream work, just like a failed heartbeat.
+	if err := p.send("status", chatStatus{stage, label, p.step}); errors.Is(err, context.Canceled) {
+		p.cancel()
+	}
+}
+
+func toolProgressLabel(name string) string {
+	switch name {
+	case "gmail_search":
+		return "正在搜索邮件"
+	case "gmail_read":
+		return "正在读取邮件内容"
+	case "gmail_digest":
+		return "正在汇总邮件"
+	case "schedule_list":
+		return "正在查看定时任务"
+	case "schedule_create":
+		return "正在创建定时任务"
+	case "memory_search", "memory_recall":
+		return "正在回忆相关信息"
+	case "conversation_search":
+		return "正在查找历史对话"
+	}
+	if strings.HasPrefix(name, "device_") {
+		return "正在读取本机信息"
+	}
+	return "正在处理相关数据"
+}
+
+// One writer for progress, model deltas and keep-alive comments. Before start, errors
 // use the existing HTTP/JSON contract. After start the terminal event carries
 // the business outcome because HTTP headers have already been flushed.
 type eventStream struct {
-	w       http.ResponseWriter
-	started bool
-	mu      sync.Mutex
+	w        http.ResponseWriter
+	started  bool
+	mu       sync.Mutex
+	deadline time.Time
 }
 
 func (s *eventStream) start(traceID, id string) error {
@@ -46,13 +122,26 @@ func (s *eventStream) start(traceID, id string) error {
 	return s.event("meta", map[string]string{"trace_id": traceID, "conversation_id": id})
 }
 
-func (s *eventStream) write(frame string) error {
+func (s *eventStream) write(frame string, optional bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := io.WriteString(s.w, frame); err != nil {
+	rc := http.NewResponseController(s.w)
+	// Bound backpressure from status and heartbeat writes. Restore the
+	// request deadline (with time for a terminal error) under the same lock.
+	if optional && !s.deadline.IsZero() && rc.SetWriteDeadline(time.Now().Add(2*time.Second)) == nil {
+		defer rc.SetWriteDeadline(s.deadline)
+	}
+	if n, err := io.WriteString(s.w, frame); err != nil {
+		// A local writer can reject an optional frame without affecting
+		// subsequent writes. A partial frame or broken connection is fatal.
+		var transport net.Error
+		if optional && n == 0 && !errors.As(err, &transport) &&
+			!errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			return err
+		}
 		return context.Canceled
 	}
-	if err := http.NewResponseController(s.w).Flush(); err != nil {
+	if err := rc.Flush(); err != nil {
 		return context.Canceled
 	}
 	return nil
@@ -63,7 +152,7 @@ func (s *eventStream) event(name string, value any) error {
 	if err != nil {
 		return err
 	}
-	return s.write("event: " + name + "\ndata: " + string(data) + "\n\n")
+	return s.write("event: "+name+"\ndata: "+string(data)+"\n\n", name == "status")
 }
 
 func (s *eventStream) delta(text string) error {
@@ -83,6 +172,9 @@ func (s *eventStream) finish(t *trace, result *chatResult) {
 // the next write. Join the ticker before emitting a terminal event.
 func (s *eventStream) heartbeat(parent context.Context, interval time.Duration) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
+	if deadline, ok := ctx.Deadline(); ok {
+		s.deadline = deadline.Add(5 * time.Second)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -93,7 +185,7 @@ func (s *eventStream) heartbeat(parent context.Context, interval time.Duration) 
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := s.write(": keep-alive\n\n"); err != nil {
+				if err := s.write(": keep-alive\n\n", true); err != nil {
 					cancel()
 					return
 				}

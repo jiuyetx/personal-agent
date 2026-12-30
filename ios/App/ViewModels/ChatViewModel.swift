@@ -43,6 +43,7 @@ final class ChatViewModel {
     private(set) var loading = false
     private(set) var question = ""
     private(set) var partial = ""
+    private(set) var progress: ChatProgress?
     private(set) var expired = false
     private(set) var needsRefresh = false
     private(set) var healthPreview: String?
@@ -124,6 +125,7 @@ final class ChatViewModel {
         pendingChoice = choice
         pendingFollowup = followup
         partial = ""
+        progress = ChatProgress()
         problem = nil
         generating = true
         sendVersion += 1
@@ -135,6 +137,7 @@ final class ChatViewModel {
                 pendingFollowup = nil
                 question = ""
                 partial = ""
+                progress = nil
                 task = nil
             }
             do {
@@ -147,8 +150,15 @@ final class ChatViewModel {
                         let result = await device.deviceTool(call.tool, question: message, approveHealth: approveHealth)
                         if call.tool == "device_activity" { healthResult = result }
                         return result
-                    }, connection: { request = $0 }) { [weak self] text in
-                    self?.partial += text
+                    }, connection: { request = $0 }, status: { [weak self] update in
+                        guard !Task.isCancelled else { return }
+                        self?.progress?.advance(update)
+                    }) { [weak self] text in
+                    guard let self, !Task.isCancelled else { return }
+                    if self.progress != nil && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.progress = nil
+                    }
+                    self.partial += text
                 }
                 try Task.checkCancellation()
                 conversationID = receipt.conversationId
@@ -187,7 +197,10 @@ final class ChatViewModel {
         }
     }
 
-    func stop() { task?.cancel() }
+    func stop() {
+        progress = nil
+        task?.cancel()
+    }
 
     func sync(reset: Bool = false) async {
         guard !syncing, !loading, !paging, !generating, let api, let session else { return }

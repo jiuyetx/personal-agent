@@ -11,6 +11,11 @@ private let header = #"{"conversation_id":"\#(id)","trace_id":"\#(trace)"}"#
 private let meta = "event: meta\ndata: \(header)\n\n"
 private let done = "event: done\ndata: {\"conversation_id\":\"\(id)\",\"trace_id\":\"\(trace)\",\"revision\":1}\n\n"
 private let chunk = "event: delta\ndata: {\"text\":\"中文🌱\\n\"}\n\n"
+private func statusFrame(_ json: String) -> String { "event: status\ndata: \(json)\n\n" }
+private let received = statusFrame(#"{"stage":"received","label":"已收到，正在准备处理…","step":1}"#)
+private let thinking = statusFrame(#"{"stage":"thinking","label":"正在思考","step":2}"#)
+private let tool = statusFrame(#"{"stage":"tool","label":"正在搜索邮件","step":3}"#)
+private let progressFrames = received + thinking + tool
 private let fixture = CloudSession(cookie: token, tag: trace)
 
 private func parse(_ input: String, expectedID: String? = nil) throws -> [ChatStream.Event] {
@@ -24,6 +29,54 @@ private func parse(_ input: String, expectedID: String? = nil) throws -> [ChatSt
         let events = try parse(input.replacingOccurrences(of: "\n", with: newline))
         #expect(events == [.text("中文🌱\n"), .done(Receipt(conversationId: id, traceId: trace, revision: 1))])
     }
+}
+
+@Test func progressIsBoundedAndOnlyFollowsValidMeta() throws {
+    let bad = [
+        "broken", "null", "[]", #"{"stage":"other","label":"正在思考","step":2}"#,
+        #"{"stage":"thinking","label":"secret","step":2}"#,
+        #"{"stage":"thinking","label":false,"step":2}"#,
+        #"{"stage":"tool","label":"正在搜索邮件","step":"3"}"#,
+        #"{"stage":"tool","label":"正在搜索邮件","step":1.5}"#,
+        #"{"stage":"tool","label":"正在搜索邮件","step":0}"#,
+        #"{"stage":"tool","label":"正在搜索邮件","step":65}"#,
+        #"{"stage":"received","label":"已收到，正在准备处理…","step":2}"#,
+        #"{"stage":"tool","label":"\#(String(repeating: "字", count: 100))","step":3}"#,
+        String(repeating: "x", count: 257 * 1024),
+    ].map(statusFrame).joined()
+    let stream = received + meta + bad + progressFrames + tool + thinking + chunk +
+        statusFrame(#"{"stage":"thinking","label":"正在思考","step":4}"#) + done
+    let events = try parse(stream.replacingOccurrences(of: "\n", with: "\r\n"))
+    #expect(events == [
+        .status(.init(stage: .received, label: "已收到，正在准备处理…", step: 1)),
+        .status(.init(stage: .thinking, label: "正在思考", step: 2)),
+        .status(.init(stage: .tool, label: "正在搜索邮件", step: 3)),
+        .text("中文🌱\n"), .done(.init(conversationId: id, traceId: trace, revision: 1)),
+    ])
+    #expect(throws: AgentError.invalidResponse) { try parse(meta + progressFrames, expectedID: trace) }
+}
+
+@Test func progressSummaryOnlyCountsObservedTransitions() throws {
+    let start = Date.now
+    var state = ChatProgress(started: start)
+    #expect(state.current == nil && state.completed.isEmpty)
+    let next = statusFrame(#"{"stage":"thinking","label":"正在思考","step":4}"#)
+    let final = statusFrame(#"{"stage":"answering","label":"正在生成回答","step":5}"#)
+    let late = statusFrame(#"{"stage":"thinking","label":"正在思考","step":6}"#)
+    for event in try parse(meta + progressFrames + next + final + late) {
+        if case .status(let update) = event { state.advance(update) }
+    }
+    #expect(state.completed == ["思考", "搜索邮件", "思考"])
+    #expect(state.current?.stage == .answering)
+    #expect(state.seconds(at: start.addingTimeInterval(16.5)) == 16)
+    #expect(state.seconds(at: start.addingTimeInterval(-1)) == 0)
+    var gap = ChatProgress()
+    for event in try parse(meta + received + tool) {
+        if case .status(let update) = event { gap.advance(update) }
+    }
+    #expect(gap.completed.isEmpty)
+    let create = ChatStream.Status(stage: .tool, label: "正在创建定时任务", step: 3)
+    #expect(create.summary == "尝试创建定时任务")
 }
 
 @Test func multipleDataLinesAndIncompleteFrames() throws {
@@ -245,10 +298,15 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
                 }
             case "denied.example.org": code = 401
             case "offline.example.org", "slow.example.org": body = meta + chunk
+            case "progress.example.org": body = meta + progressFrames + chunk + done
+            case "waiting.example.org": body = meta + progressFrames + "event: delta\ndata: {\"text\":\"  \"}\n\n"
+            case "partial.example.org": body = meta + progressFrames + chunk
+            case "progress-error.example.org": body = meta + progressFrames + "event: error\ndata: {\"status\":429}\n\n"
             case "device.example.org":
                 body = meta + "event: device_request\ndata: {\"request_id\":\"\(id)\",\"tool\":\"device_activity\"}\n\n" + chunk + done
             case "changed.example.org": body = meta + "event: error\ndata: {\"status\":409}\n\n"
-            case "busy.example.org": body = meta + chunk + "event: error\ndata: {\"status\":429}\n\n"
+            case "busy.example.org", "choice-busy.example.org":
+                body = meta + chunk + "event: error\ndata: {\"status\":429}\n\n"
             case "html.example.org": type = "text/html"
             default: body = meta + chunk + done
             }
@@ -262,7 +320,9 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         let http = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: ["Content-Type": type])!
         client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
         for byte in body.utf8 { client?.urlProtocol(self, didLoad: Data([byte])) }
-        if url.host != "slow.example.org" { client?.urlProtocolDidFinishLoading(self) }
+        if !["slow.example.org", "waiting.example.org", "partial.example.org"].contains(url.host) {
+            client?.urlProtocolDidFinishLoading(self)
+        }
     }
 }
 
@@ -314,6 +374,17 @@ private func client(_ name: String = "chat") -> Webchat {
     #expect(receipt.conversationId == id)
 }
 
+@Test @MainActor func progressReachesClientBeforeText() async throws {
+    var steps: [Int] = []
+    var answer = ""
+    _ = try await client("progress").chat(fixture, id: id, message: "hello", status: {
+        #expect(answer.isEmpty)
+        steps.append($0.step)
+    }) { answer += $0 }
+    #expect(steps == [1, 2, 3])
+    #expect(answer == "中文🌱\n")
+}
+
 @Test @MainActor func deviceRoundTrip() async throws {
     var calls: [ChatStream.DeviceCall] = []
     var answer = ""
@@ -343,6 +414,45 @@ private func waitUntil(_ condition: () -> Bool) async throws {
     Issue.record("View model failed to reach the expected state")
 }
 
+@Test @MainActor func pendingProgressClearsOnStopTextErrorCompletionAndRetry() async throws {
+    let waiting = ChatViewModel(api: client("waiting"), session: fixture)
+    waiting.draft = "hello"
+    waiting.send()
+    #expect(waiting.progress?.current == nil)
+    try await waitUntil { waiting.partial == "  " }
+    #expect(waiting.progress?.current?.label == "正在搜索邮件")
+    #expect(waiting.progress?.completed == ["接收请求", "思考"])
+    waiting.stop()
+    #expect(waiting.progress == nil)
+    try await waitUntil { !waiting.busy }
+    #expect(waiting.items.isEmpty)
+
+    let partial = ChatViewModel(api: client("partial"), session: fixture)
+    partial.draft = "hello"
+    partial.send()
+    try await waitUntil { !partial.partial.isEmpty }
+    #expect(partial.progress == nil && partial.generating)
+    partial.stop()
+    try await waitUntil { !partial.busy }
+
+    for host in ["progress-error", "progress"] {
+        let model = ChatViewModel(api: client(host), session: fixture)
+        model.draft = "hello"
+        model.send()
+        try await waitUntil { !model.busy }
+        #expect(model.progress == nil)
+        if host == "progress-error" {
+            #expect(model.items.isEmpty && model.problem != nil)
+            model.send()
+            #expect(model.progress?.current == nil && model.progress?.completed == [])
+            try await waitUntil { !model.busy }
+            #expect(model.progress == nil)
+        } else {
+            #expect(model.items.first?.turn?.answer == "中文🌱\n")
+        }
+    }
+}
+
 @Test @MainActor func cancellationDoesNotCommitAPartialResponse() async throws {
     let model = ChatViewModel(api: client("slow"), session: fixture)
     model.draft = "hello"
@@ -369,11 +479,14 @@ private func waitUntil(_ condition: () -> Bool) async throws {
 
 @Test @MainActor func expiredSessionAndChangedRevisionAreDistinct() async throws {
     for host in ["denied", "changed", "busy"] {
-        let model = ChatViewModel(api: client(host), session: fixture)
+        let api = client(host)
+        TimelineCache(endpoint: api.endpoint).clear()
+        let model = ChatViewModel(api: api, session: fixture)
         model.draft = "hello"
         model.send()
         try await waitUntil { !model.busy }
         #expect(model.expired == (host == "denied"))
+        #expect(model.progress == nil)
         #expect(model.needsRefresh == (host == "changed"))
         #expect(model.items.isEmpty)
         #expect(model.problem != nil)
@@ -684,7 +797,11 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
 }
 
 @Test @MainActor func failedChoiceClearsPendingCheckmarkAndKeepsDraft() async throws {
-    let model = ChatViewModel(api: client("busy"), session: fixture)
+    // This fixture persists a page. Keep it isolated from the empty-history
+    // 429 case across repeated simulator runs.
+    let api = client("choice-busy")
+    defer { TimelineCache(endpoint: api.endpoint).clear() }
+    let model = ChatViewModel(api: api, session: fixture)
     await model.sync()
     let source = try #require(model.items.first)
     model.draft = "接着写"
@@ -692,6 +809,7 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
     #expect(model.selectedOptions(for: source) == [1])
     try await waitUntil { !model.busy }
     #expect(model.problem != nil && model.selectedOptions(for: source).isEmpty)
+    #expect(model.progress == nil)
     #expect(model.draft == "接着写")
 }
 

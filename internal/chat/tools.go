@@ -109,6 +109,9 @@ const defaultToolSchema = `{"type":"object","additionalProperties":false}`
 type Agent struct {
 	Chat  ToolChat
 	Tools []Tool
+	// OnToolStart is an optional synchronous progress notification. Only the
+	// registered name is passed, and only for calls about to enter Run.
+	OnToolStart func(name string)
 	// MaxRounds bounds rounds that may request tools. Zero uses
 	// DefaultToolRounds. The loop always ends with one tool-less round.
 	MaxRounds int
@@ -210,6 +213,9 @@ func (a *Agent) Reply(ctx context.Context, req Request) (string, error) {
 func (a *Agent) execute(ctx context.Context, index map[string]Tool, calls []ToolCall, remaining *int) []ToolResult {
 	results := make([]ToolResult, 0, len(calls))
 	for i, call := range calls {
+		if ctx.Err() != nil {
+			break
+		}
 		res := ToolResult{Call: call}
 		tool, ok := index[call.Name]
 		switch {
@@ -225,6 +231,12 @@ func (a *Agent) execute(ctx context.Context, index map[string]Tool, calls []Tool
 			if len(args) > maxToolArgsBytes || !isJSONObject(args) {
 				res.Failed, res.Output = true, "error: arguments must be a JSON object"
 			} else {
+				if a.OnToolStart != nil {
+					a.OnToolStart(tool.Name)
+					if ctx.Err() != nil {
+						return results
+					}
+				}
 				start := time.Now()
 				out, err := tool.Run(ctx, args)
 				observe.Step(ctx, "tool", start, err, len(out))

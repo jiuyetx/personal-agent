@@ -599,7 +599,16 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		var stop func()
 		ctx, stop = stream.heartbeat(ctx, 10*time.Second)
 		defer stop()
-		emit = stream.delta
+		progress := &streamProgress{send: stream.event, cancel: stop}
+		progress.report("received", "")
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ctx = context.WithValue(ctx, progressKey{}, progress)
+		emit = func(text string) error {
+			progress.report("answering", "")
+			return stream.delta(text)
+		}
 		events = stream.event
 		if timeline != nil {
 			events = func(name string, value any) error {

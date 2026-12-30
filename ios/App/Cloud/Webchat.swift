@@ -864,6 +864,7 @@ struct Webchat: Sendable {
               choice: SuggestionChoice? = nil, followup: FollowupChoice? = nil,
               device: (@MainActor @Sendable (ChatStream.DeviceCall) async -> String)? = nil,
               connection: (@MainActor @Sendable (ChatStream.ConnectionRequest) -> Void)? = nil,
+              status: (@MainActor @Sendable (ChatStream.Status) -> Void)? = nil,
               delta: @MainActor @Sendable (String) -> Void) async throws -> Receipt {
         let req = try chatRequest(session, id: id, message: message, timeline: timeline, choice: choice, followup: followup)
         let (bytes, response) = try await network.bytes(for: req)
@@ -874,6 +875,7 @@ struct Webchat: Sendable {
             guard let event = try parser.push(byte) else { continue }
             try Task.checkCancellation()
             switch event {
+            case .status(let update): await status?(update)
             case .text(let text): await delta(text)
             case .device(let call):
                 let result = await device?(call) ?? "error: device tools are not available on this client"

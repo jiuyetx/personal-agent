@@ -44,6 +44,7 @@ type mailRow struct {
 	Category               string `json:"category"`
 	Priority               string `json:"priority"`
 	thread, reference      string
+	history                uint64
 	important, promotional bool
 }
 type mailPage struct {
@@ -69,7 +70,7 @@ func (b mailbox) get(ctx context.Context, id string, full bool) (mailRow, error)
 		return mailRow{}, errModel
 	}
 	header := func(k string) string { return mailtext.Clean(mailtext.Header(m, k), 300) }
-	row := mailRow{ID: id, From: header("From"), Subject: header("Subject"), Preview: mailtext.Clean(html.UnescapeString(m.Snippet), 300),
+	row := mailRow{ID: id, history: m.HistoryId, From: header("From"), Subject: header("Subject"), Preview: mailtext.Clean(html.UnescapeString(m.Snippet), 300),
 		Received: m.InternalDate, Unread: slices.Contains(m.LabelIds, "UNREAD"), Starred: slices.Contains(m.LabelIds, "STARRED"),
 		Inbox: slices.Contains(m.LabelIds, "INBOX"), thread: m.ThreadId, reference: header("Message-ID")}
 	label := mailtext.Classify(m)
@@ -112,11 +113,16 @@ func (b mailbox) list(ctx context.Context, in connectorRequest) (mailPage, error
 		return result, err
 	}
 	result.Next = items.NextPageToken
-	rows := make([]mailRow, len(items.Messages))
+	result.Items, err = b.mailRows(ctx, items.Messages)
+	return result, err
+}
+
+func (b mailbox) mailRows(ctx context.Context, messages []*gmail.Message) ([]mailRow, error) {
+	rows := make([]mailRow, len(messages))
 	problems := make([]error, len(rows))
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 4)
-	for i, m := range items.Messages {
+	for i, m := range messages {
 		if m == nil {
 			problems[i] = errModel
 			continue
@@ -128,18 +134,18 @@ func (b mailbox) list(ctx context.Context, in connectorRequest) (mailPage, error
 		})
 	}
 	wg.Wait()
-	result.Items = []mailRow{}
+	out := []mailRow{}
 	for i, e := range problems {
 		var api *googleapi.Error
 		if errors.As(e, &api) && api.Code == 404 {
 			continue
 		}
 		if e != nil {
-			return mailPage{}, e
+			return nil, e
 		}
-		result.Items = append(result.Items, rows[i])
+		out = append(out, rows[i])
 	}
-	return result, nil
+	return out, nil
 }
 
 func (b mailbox) modify(ctx context.Context, id, action string) (mailRow, error) {

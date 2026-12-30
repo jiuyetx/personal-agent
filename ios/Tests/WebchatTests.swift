@@ -149,6 +149,13 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             }
             if url.host?.hasPrefix("outage-") == true { code = 502 }
             body = #"{"session_id":"\#(trace)","operator":false}"#
+        case "/v1/scheduled":
+            let fields = (try? JSONSerialization.jsonObject(with: Self.requestData(request))) as? [String: Any]
+            if request.httpMethod != "POST" || fields?["kind"] as? String != "gmail_brief" ||
+                fields?["accounts"] as? [String] != [id, trace] || fields?["when"] as? String != "0 9,18 * * *" {
+                code = 400
+            }
+            body = #"{"id":"\#(trace)","kind":"gmail_brief","spec":"0 9,18 * * *","text":"Gmail 早晚报","status":"active","runs":0,"conversation_id":"\#(id)"}"#
         case "/v1/conversations":
             body = #"[{"conversation_id":"\#(id)","title":"计划","revision":3,"updated_at":"2026-08-01T10:00:00Z"}]"#
         case "/v1/conversations/" + id:
@@ -755,3 +762,12 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
     #expect(PushLocation(payload: ["pa_kind": "followup", "pa_target": "../other"]) == nil)
 }
 #endif
+
+@Test func gmailBriefSendsOnlySelectedConnections() async throws {
+    let api = client()
+    let task = try await api.createGmailBrief(fixture, accounts: [trace, id])
+    #expect(task.isActive && task.kind == "gmail_brief" && task.conversationId == id)
+    await #expect(throws: AgentError.invalidResponse) {
+        try await api.createGmailBrief(fixture, accounts: [])
+    }
+}

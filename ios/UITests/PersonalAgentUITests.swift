@@ -94,11 +94,11 @@ final class PersonalAgentUITests: XCTestCase {
     func testUnsignedDraftSurvivesLoginDismissal() {
         let app = launch()
         XCTAssertTrue(app.navigationBars["Personal Agent"].waitForExistence(timeout: 10))
-        let prompt = "帮我安排今天的工作"
-        XCTAssertTrue(app.buttons[prompt].waitForExistence(timeout: 10))
-        app.buttons[prompt].tap()
+        let prompt = "Gmail brief at 09:00 and 18:00"
         let field = app.descendants(matching: .any).matching(identifier: "messageInput").firstMatch
-        field.typeText(" 9")
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        field.tap()
+        field.typeText(prompt)
         let send = app.buttons["sendMessage"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
@@ -106,7 +106,7 @@ final class PersonalAgentUITests: XCTestCase {
         XCTAssertTrue(close.waitForExistence(timeout: 5))
         close.tap()
         XCTAssertTrue(send.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.value as? String, prompt + " 9")
+        XCTAssertEqual(field.value as? String, prompt)
         XCTAssertTrue(send.isEnabled)
         XCTAssertFalse(app.buttons["停止"].exists)
     }

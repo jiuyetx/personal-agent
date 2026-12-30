@@ -59,15 +59,11 @@ type scheduleUpdateArgs struct {
 }
 
 func formatSched(x schedRow) string {
-	kind := "reminder"
-	if x.Kind == schedule.Prompt {
-		kind = "prompt"
-	}
 	next := "-"
 	if x.Status == "active" || x.Status == "paused" {
 		next = x.NextRunAt.In(schedule.China).Format("2006-01-02 15:04")
 	}
-	return fmt.Sprintf("%s [%s %s] schedule=%s, next %s 北京时间, ran %d times", x.ID, kind, x.Status, x.Spec, next, x.Runs)
+	return fmt.Sprintf("%s [%s %s] schedule=%s, next %s 北京时间, ran %d times", x.ID, x.Kind, x.Status, x.Spec, next, x.Runs)
 }
 
 // scheduleTools returns the create/list/update tools bound to one owner and
@@ -87,7 +83,11 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 				if err != nil {
 					return "", err
 				}
-				return fmt.Sprintf("Scheduled %s. %s", formatSched(row), "It will fire in this conversation."), nil
+				if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok {
+					w.schedules = append(w.schedules, scheduledItem{row, args.Text})
+					w.taskCreated = true
+				}
+				return fmt.Sprintf("Scheduled %s. %s", formatSched(row), "The server runs this automatically even if the app is closed, and posts the result in chat. No user message is needed."), nil
 			}),
 		},
 		{
@@ -177,7 +177,7 @@ func (s *server) scheduleTick(ctx context.Context, st *store) {
 
 func (s *server) fireScheduled(ctx context.Context, st *store, owner int64, id string) {
 	row, plain, err := st.scheduledGet(ctx, owner, id)
-	if err != nil || row.Status != "active" {
+	if err != nil || row.Status != "active" || row.NextRunAt.After(time.Now()) {
 		return
 	}
 	var payload schedPayload
@@ -202,6 +202,14 @@ func (s *server) fireScheduled(ctx context.Context, st *store, owner int64, id s
 	}
 	if terminal == "failed" {
 		_ = st.scheduledAdvance(ctx, owner, id, fireAt, next, terminal)
+		return
+	}
+	if row.Kind == gmailBriefKind {
+		// One report per wake-up, including any changes accumulated during downtime.
+		if !next.After(now) && terminal == "" {
+			next, _ = sch.First(now)
+		}
+		s.fireGmailBrief(ctx, st, owner, row, payload, next, terminal)
 		return
 	}
 	if row.Kind == schedule.Prompt {
@@ -289,4 +297,38 @@ func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64,
 	}
 	_, _, err = service.Reply(ctx, prompt, nil)
 	return err
+}
+
+// A persisted schedule is authoritative even when a model later claims it
+// cannot send proactive messages. Report only successful creations, without
+// suppressing the model's response to unrelated operations in a mixed turn.
+func scheduleReceipt(rows []scheduledItem, results []chat.ToolResult) string {
+	if len(rows) == 0 {
+		return ""
+	}
+	failed := 0
+	for _, r := range results {
+		switch r.Call.Name {
+		case "schedule_list", "google_accounts":
+		case "schedule_create":
+			if r.Failed {
+				failed++
+			}
+		default:
+			return ""
+		}
+	}
+	var b strings.Builder
+	b.WriteString("已设置定时任务。服务器会自动执行并把结果发到对话，关闭 App 也能运行。\n")
+	for _, row := range rows {
+		label := "执行任务"
+		if row.Kind == schedule.Reminder {
+			label = "提醒"
+		}
+		fmt.Fprintf(&b, "\n- %s「%s」· 下次执行时间为北京时间 %s", label, digestText(clipRunes(strings.Join(strings.Fields(row.Text), " "), 60)), row.NextRunAt.In(schedule.China).Format("01-02 15:04"))
+	}
+	if failed > 0 {
+		fmt.Fprintf(&b, "\n\n另有 %d 项未能创建，请在定时任务中核对。", failed)
+	}
+	return b.String()
 }

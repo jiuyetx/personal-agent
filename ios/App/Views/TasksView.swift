@@ -64,7 +64,7 @@ struct TasksView: View {
             select(task.conversationId)
         } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: task.kind == "prompt" ? "sparkles" : "bell.fill")
+                Image(systemName: task.kind == "gmail_brief" ? "envelope.fill" : (task.kind == "prompt" ? "sparkles" : "bell.fill"))
                     .foregroundStyle(task.isActive ? Color.agentGreen : Color.secondary)
                     .frame(width: 22)
                 VStack(alignment: .leading, spacing: 5) {
@@ -79,7 +79,7 @@ struct TasksView: View {
                         }
                         Text("已执行 \(task.runs) 次").font(.caption).foregroundStyle(.secondary)
                     }
-                    Text(task.spec).font(.caption2).foregroundStyle(.secondary)
+                    Text(task.spec == "0 9,18 * * *" ? "每天 09:00、18:00 · 北京时间" : task.spec).font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
                 if busyID == task.id { ProgressView() }
@@ -135,7 +135,15 @@ private struct ScheduleEditor: View {
     let session: CloudSession
     let saved: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(Account.self) private var account
+    @State private var google = GoogleConnections()
+    @State private var selected = Set<String>()
     @State private var kind = "reminder"
+    private var isBrief: Bool { kind == "gmail_brief" }
+    private var inboxes: [GoogleLink] { google.accounts.filter { $0.kind == .gmail } }
+    private var canSave: Bool {
+        isBrief ? !selected.isEmpty : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     @State private var frequency = "once"
     @State private var time = Date.now.addingTimeInterval(3600)
     private let beijing = TimeZone(secondsFromGMT: 8 * 3600)!
@@ -158,23 +166,52 @@ private struct ScheduleEditor: View {
                     Picker("类型", selection: $kind) {
                         Text("提醒（原样发送）").tag("reminder")
                         Text("执行（AI 处理后回复）").tag("prompt")
+                        Text("Gmail 早晚报").tag("gmail_brief")
                     }
-                    Picker("重复", selection: $frequency) {
-                        Text("仅一次").tag("once")
-                        Text("每天").tag("@daily")
-                        Text("工作日").tag("@weekdays")
-                    }
-                    if frequency == "once" {
-                        DatePicker("执行时间", selection: $time, in: Date.now...)
-                            .environment(\.timeZone, beijing)
+                    if isBrief {
+                        LabeledContent("每天", value: "09:00、18:00 北京时间")
                     } else {
-                        DatePicker("执行时间", selection: $time, displayedComponents: .hourAndMinute)
-                            .environment(\.timeZone, beijing)
+                        Picker("重复", selection: $frequency) {
+                            Text("仅一次").tag("once")
+                            Text("每天").tag("@daily")
+                            Text("工作日").tag("@weekdays")
+                        }
+                        if frequency == "once" {
+                            DatePicker("执行时间", selection: $time, in: Date.now...)
+                                .environment(\.timeZone, beijing)
+                        } else {
+                            DatePicker("执行时间", selection: $time, displayedComponents: .hourAndMinute)
+                                .environment(\.timeZone, beijing)
+                        }
+                        TextField(kind == "prompt" ? "要执行的指令" : "提醒内容", text: $text, axis: .vertical)
+                            .lineLimit(3...6)
                     }
-                    TextField(kind == "prompt" ? "要执行的指令" : "提醒内容", text: $text, axis: .vertical)
-                        .lineLimit(3...6)
                 } footer: {
-                    Text("执行时间按北京时间显示。也可以在对话中委托更复杂的周期任务。")
+                    if isBrief {
+                        Text("服务器会在后台读取所选收件箱。新增和更新的邮件会合并为一条纯文字摘要，分类只显示在对话中。")
+                    } else {
+                        Text("执行时间按北京时间显示。也可以在对话中委托更复杂的周期任务。")
+                    }
+                }
+                if isBrief {
+                    Section("选择 Gmail 邮箱") {
+                        if google.loading {
+                            ProgressView()
+                        } else if let issue = google.problem {
+                            Text(issue)
+                            Button("重试") { Task { await google.refresh(account) } }
+                        } else if inboxes.isEmpty {
+                            Text("请先在连接器中添加 Gmail 账号。")
+                        } else {
+                            ForEach(inboxes) { link in
+                                Toggle(link.email, isOn: Binding(
+                                    get: { selected.contains(link.id) },
+                                    set: { if $0 { selected.insert(link.id) } else { selected.remove(link.id) } }
+                                ))
+                            }
+                        }
+                    }
+                    .task { await google.refresh(account) }
                 }
                 if let problem { Text(problem).foregroundStyle(.secondary) }
             }
@@ -184,7 +221,7 @@ private struct ScheduleEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("创建") { Task { await create() } }
-                        .disabled(busy || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(busy || !canSave)
                 }
             }
             .interactiveDismissDisabled(busy)
@@ -196,11 +233,16 @@ private struct ScheduleEditor: View {
         problem = nil
         defer { busy = false }
         do {
-            _ = try await api.createSchedule(session, kind: kind,
-                                             when: expression,
-                                             text: text.trimmingCharacters(in: .whitespacesAndNewlines))
+            if isBrief {
+                _ = try await api.createGmailBrief(session, accounts: selected)
+            } else {
+                _ = try await api.createSchedule(session, kind: kind, when: expression,
+                                                 text: text.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
             saved()
             dismiss()
+        } catch AgentError.http(409) where isBrief {
+            problem = "已有一份早晚报。请先恢复或取消原任务，再更换邮箱。"
         } catch { problem = error.localizedDescription }
     }
 }

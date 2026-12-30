@@ -13,15 +13,17 @@ import (
 // schedRow mirrors one webchat.scheduled record. Payload stays sealed until
 // scheduledGet opens it for the owning scope.
 type schedRow struct {
-	ID        string     `json:"id"`
-	Kind      string     `json:"kind"`
-	Spec      string     `json:"spec"`
-	Conv      string     `json:"conversation_id"`
-	NextRunAt time.Time  `json:"next_run_at"`
-	LastRunAt *time.Time `json:"last_run_at,omitempty"`
-	Runs      int        `json:"runs"`
-	Status    string     `json:"status"`
-	Created   time.Time  `json:"created_at"`
+	ID              string     `json:"id"`
+	Kind            string     `json:"kind"`
+	Spec            string     `json:"spec"`
+	Conv            string     `json:"conversation_id"`
+	NextRunAt       time.Time  `json:"next_run_at"`
+	LastRunAt       *time.Time `json:"last_run_at,omitempty"`
+	Runs            int        `json:"runs"`
+	Status          string     `json:"status"`
+	Created         time.Time  `json:"created_at"`
+	InterestChecked *time.Time `json:"interest_checked_at,omitempty"`
+	InterestProblem bool       `json:"interest_problem,omitempty"`
 }
 
 type schedClaim struct {
@@ -29,10 +31,10 @@ type schedClaim struct {
 	ID    string
 }
 
-const schedFields = "id,kind,spec,conversation_id,next_run_at,last_run_at,runs,status,created_at"
+const schedFields = "id,kind,spec,conversation_id,next_run_at,last_run_at,runs,status,created_at,interest_checked_at,interest_problem"
 
 func scanSched(row pgx.Row, x *schedRow, extra ...any) error {
-	fields := []any{&x.ID, &x.Kind, &x.Spec, &x.Conv, &x.NextRunAt, &x.LastRunAt, &x.Runs, &x.Status, &x.Created}
+	fields := []any{&x.ID, &x.Kind, &x.Spec, &x.Conv, &x.NextRunAt, &x.LastRunAt, &x.Runs, &x.Status, &x.Created, &x.InterestChecked, &x.InterestProblem}
 	return row.Scan(append(fields, extra...)...)
 }
 
@@ -51,8 +53,9 @@ func schedBinding(owner int64, id string) []byte {
 }
 
 type schedPayload struct {
-	Text string         `json:"text"`
-	Mail []briefMailbox `json:"mail,omitempty"`
+	Text     string         `json:"text"`
+	Mail     []briefMailbox `json:"mail,omitempty"`
+	Interest *interestGrant `json:"interest,omitempty"`
 }
 
 // scheduledGet reads one task inside the owner's scope and opens its payload.
@@ -77,21 +80,28 @@ func (s *store) scheduledGet(ctx context.Context, owner int64, id string) (sched
 
 type scheduledItem struct {
 	schedRow
-	Text string
+	Text    string
+	Reasons map[string]int
 }
 
 // Read the sealed text with its metadata in one consistent owner-scoped query.
 func (s *store) scheduledList(ctx context.Context, owner int64, limit int) ([]scheduledItem, error) {
-	return ownerRows(ctx, s, owner, `SELECT `+schedFields+`,payload FROM webchat.scheduled
+	return ownerRows(ctx, s, owner, `SELECT `+schedFields+`,payload,interest_progress FROM webchat.scheduled
 		WHERE owner_id=$1 ORDER BY created_at DESC LIMIT $2`, func(row pgx.CollectableRow) (scheduledItem, error) {
 		var item scheduledItem
-		var sealed []byte
-		if err := scanSched(row, &item.schedRow, &sealed); err != nil {
+		var sealed, interestState []byte
+		if err := scanSched(row, &item.schedRow, &sealed, &interestState); err != nil {
 			return item, err
 		}
 		var payload schedPayload
 		if s.openJSON(schedBinding(owner, item.ID), sealed, &payload) == nil {
 			item.Text = payload.Text
+		}
+		if item.Kind == interestBriefKind && interestState != nil {
+			var progress interestProgress
+			if s.openJSON(interestProgressBinding(owner, item.ID), interestState, &progress) == nil {
+				item.Reasons = progress.Reasons
+			}
 		}
 		return item, nil
 	}, limit)
@@ -109,6 +119,18 @@ func (s *store) createScheduledPayload(ctx context.Context, owner int64, kind, s
 		return x, err
 	}
 	err = s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		if kind == interestBriefKind {
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", owner); err != nil {
+				return err
+			}
+			var exists bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM webchat.scheduled WHERE owner_id=$1 AND kind='interest_brief' AND status IN ('active','paused'))`, owner).Scan(&exists); err != nil {
+				return err
+			}
+			if exists {
+				return errConflict
+			}
+		}
 		if kind == gmailBriefKind {
 			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", owner); err != nil {
 				return err
@@ -160,8 +182,20 @@ func (s *store) scheduledUpdate(ctx context.Context, owner int64, id, action str
 		return x, errInvalid
 	}
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
-		return scanSched(tx.QueryRow(ctx, `UPDATE webchat.scheduled SET status=$3
-		WHERE owner_id=$1 AND id=$2 AND status IN ('active','paused') RETURNING `+schedFields, owner, id, target), &x)
+		if err := scanSched(tx.QueryRow(ctx, `UPDATE webchat.scheduled SET status=$3
+		WHERE owner_id=$1 AND id=$2 AND status IN ('active','paused') RETURNING `+schedFields, owner, id, target), &x); err != nil {
+			return err
+		}
+		if x.Kind == interestBriefKind && target != "active" {
+			if _, err := tx.Exec(ctx, `DELETE FROM webchat.push_queue WHERE owner_id=$1 AND event_id IN
+				(SELECT id FROM webchat.agent_events WHERE owner_id=$1 AND interest_schedule_id=$2)`, owner, id); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, `UPDATE webchat.agent_events SET bark_due=NULL
+				WHERE owner_id=$1 AND interest_schedule_id=$2`, owner, id)
+			return err
+		}
+		return nil
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return x, errMissing
@@ -244,6 +278,13 @@ func (s *store) commitScheduled(ctx context.Context, owner int64, id, conv strin
 func (s *store) scheduledReschedule(ctx context.Context, owner int64, id, spec string, next time.Time) (schedRow, error) {
 	var row schedRow
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		var kind string
+		if err := tx.QueryRow(ctx, "SELECT kind FROM webchat.scheduled WHERE owner_id=$1 AND id=$2", owner, id).Scan(&kind); err != nil {
+			return err
+		}
+		if kind == interestBriefKind && !interestDailyCanonical.MatchString(spec) {
+			return errInvalid
+		}
 		return scanSched(tx.QueryRow(ctx, `UPDATE webchat.scheduled SET spec=$3,next_run_at=$4,claimed_until=NULL
 			WHERE owner_id=$1 AND id=$2 AND status IN ('active','paused')
 			RETURNING `+schedFields, owner, id, spec, next.UTC()), &row)

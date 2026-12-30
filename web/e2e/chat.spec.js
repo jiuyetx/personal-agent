@@ -296,3 +296,14 @@ test('a pending answer shows live steps only until text, cancellation or failure
   await expect(page.getByLabel('停止生成')).toHaveCount(0)
   await expect(page.locator('.pa-answer')).not.toContainText(/已收到|已完成|仍在处理中/)
 })
+
+test('an automatic interest briefing can be read with its original link', async ({ context, page }) => {
+  const state = await mockChat(context)
+  state.items = [turnItem(1, '个人兴趣简报 · 12-30 08:00', '【AI 工程】合成项目\n项目支持从检查点恢复智能体任务。\n原文 https://example.org/project', {automatic:true})]
+  await page.goto('/chat')
+  await expect(page.getByText('个人兴趣简报 · 12-30 08:00')).toBeVisible()
+  await expect(page.getByText(/项目支持从检查点恢复智能体任务/)).toBeVisible()
+  await expect(page.getByRole('link', {name: 'https://example.org/project'})).toHaveAttribute('href', 'https://example.org/project')
+  await page.reload()
+  await expect(page.getByText(/项目支持从检查点恢复智能体任务/)).toHaveCount(1)
+})

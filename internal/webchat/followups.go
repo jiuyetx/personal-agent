@@ -37,6 +37,7 @@ type agentEvent struct {
 	Target     string           `json:"target,omitempty"`
 	TargetKind string           `json:"target_kind,omitempty"`
 	Revision   int64            `json:"revision,omitempty"`
+	ScheduleID string           `json:"schedule_id,omitempty"`
 }
 
 func eventID(kind, entity string) string {
@@ -59,9 +60,9 @@ func (s *store) recordAgentEvent(ctx context.Context, tx pgx.Tx, owner int64, id
 		return err
 	}
 	bark := push && owner > 0 && owner == s.barkOwner && data.Outcome != ""
-	res, err := tx.Exec(ctx, `INSERT INTO webchat.agent_events(owner_id,id,visible,payload,bark_due,delivery)
-		VALUES($1,$2,$3,$4,CASE WHEN $5 THEN clock_timestamp() END,$6)
-		ON CONFLICT (owner_id,id) DO NOTHING`, owner, id, visible, sealed, bark, data.Outcome != "")
+	res, err := tx.Exec(ctx, `INSERT INTO webchat.agent_events(owner_id,id,visible,payload,bark_due,delivery,interest_schedule_id)
+		VALUES($1,$2,$3,$4,CASE WHEN $5 THEN clock_timestamp() END,$6,NULLIF($7,''))
+		ON CONFLICT (owner_id,id) DO NOTHING`, owner, id, visible, sealed, bark, data.Outcome != "", data.ScheduleID)
 	if err != nil || res.RowsAffected() == 0 || !push || bark {
 		return err
 	}

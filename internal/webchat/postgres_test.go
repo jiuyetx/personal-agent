@@ -106,6 +106,15 @@ func TestIsolatedPostgres(t *testing.T) {
 	t.Run("InlineChoices", func(t *testing.T) { checkInlineChoices(t, db) })
 	t.Run("TimelineLive", func(t *testing.T) { checkTimelineLive(t, db) })
 	t.Run("ScheduledBrief", func(t *testing.T) { checkScheduledBrief(t, db) })
+	t.Run("ScheduledInterest", func(t *testing.T) {
+		parallel, err := openStore(t.Context(), strings.Replace(runtimeDSN, "pool_max_conns=1", "pool_max_conns=4", 1), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer parallel.db.Close()
+		checkScheduledInterest(t, parallel, runtimeDSN, key)
+		checkInterestPartialFailure(t, parallel)
+	})
 	t.Run("ScheduledReceipt", func(t *testing.T) { checkScheduledReceipt(t, db) })
 	t.Run("ScheduleAPI", func(t *testing.T) { checkScheduleAPI(t, db) })
 	t.Run("ConnectorIsolation", func(t *testing.T) { checkConnectorIsolation(t, db) })

@@ -32,30 +32,7 @@ func interestSelect(snap interestSnapshot, from, end time.Time, jobs bool) []int
 		}
 		candidates = append(candidates, item)
 	}
-	slices.SortStableFunc(candidates, func(a, b interestItem) int {
-		if a.expires.IsZero() != b.expires.IsZero() {
-			if !a.expires.IsZero() {
-				return -1
-			}
-			return 1
-		}
-		if !a.expires.Equal(b.expires) && !a.expires.IsZero() {
-			if a.expires.Before(b.expires) {
-				return -1
-			}
-			return 1
-		}
-		if a.priority != b.priority {
-			return b.priority - a.priority
-		}
-		if a.record.at.After(b.record.at) {
-			return -1
-		}
-		if a.record.at.Before(b.record.at) {
-			return 1
-		}
-		return strings.Compare(a.record.id, b.record.id)
-	})
+	slices.SortStableFunc(candidates, interestCompare)
 	seen := map[string]bool{}
 
 	var selected []interestItem
@@ -81,13 +58,44 @@ func interestSelect(snap interestSnapshot, from, end time.Time, jobs bool) []int
 	return selected
 }
 
+func interestCompare(a, b interestItem) int {
+	if a.expires.IsZero() != b.expires.IsZero() {
+		if !a.expires.IsZero() {
+			return -1
+		}
+		return 1
+	}
+	if !a.expires.Equal(b.expires) && !a.expires.IsZero() {
+		if a.expires.Before(b.expires) {
+			return -1
+		}
+		return 1
+	}
+	if a.evidence != b.evidence {
+		if a.evidence {
+			return -1
+		}
+		return 1
+	}
+	if a.priority != b.priority {
+		return b.priority - a.priority
+	}
+	if a.record.at.After(b.record.at) {
+		return -1
+	}
+	if a.record.at.Before(b.record.at) {
+		return 1
+	}
+	return strings.Compare(a.record.id, b.record.id)
+}
+
 func interestFormat(items []interestItem) string {
 	if len(items) == 0 {
 		return "本期没有达到条件的内容。"
 	}
 	var b strings.Builder
 	for _, x := range items {
-		if !x.evidence || unsafeInterest(x.title+" "+x.summary+" "+x.evidenceText+" "+x.record.link) {
+		if !interestSafeItem(x) {
 			continue
 		}
 		fmt.Fprintf(&b, "【%s】%s\n%s。\n", x.topic, x.title, x.summary)
@@ -104,6 +112,11 @@ func interestFormat(items []interestItem) string {
 		return "本期没有达到条件的内容。"
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func interestSafeItem(x interestItem) bool {
+	return x.evidence && strings.TrimSpace(x.title) != "" && strings.TrimSpace(x.summary) != "" &&
+		!unsafeInterest(x.title+" "+x.summary+" "+x.evidenceText+" "+x.record.link)
 }
 
 func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, r *http.Request) (any, error) {
@@ -136,6 +149,7 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 	items := interestSelect(snap, from, end, body.Jobs)
 	if body.IncludeJobs {
 		items = append(items, interestSelect(snap, from, end, true)...)
+		slices.SortStableFunc(items, interestCompare)
 	}
 	if g.Model {
 		var modelErr error
@@ -147,7 +161,12 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 	verified := items[:0]
 	topics := map[string]int{}
 	jobs := 0
+	linkCtx, stopLinks := context.WithTimeout(ctx, 20*time.Second)
 	for _, item := range items {
+		if linkCtx.Err() != nil {
+			snap.reasons["链接验证超时"]++
+			break
+		}
 		if !item.evidence {
 			snap.reasons["缺乏可核实的中文摘要"]++
 			continue
@@ -155,7 +174,7 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 		if topics[item.topic] >= 3 || body.IncludeJobs && item.record.source == jobsSource && jobs >= 2 {
 			continue
 		}
-		if interestPublicLink(ctx, item.record.link) {
+		if s.interest.linkOK != nil && s.interest.linkOK(linkCtx, item.record.link) {
 			verified = append(verified, item)
 			topics[item.topic]++
 			if item.record.source == jobsSource {
@@ -168,6 +187,7 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 			snap.reasons["链接未验证"]++
 		}
 	}
+	stopLinks()
 	items = interestLimit(verified, body.IncludeJobs)
 	text := interestFormat(items)
 	if len(snap.checked) == 0 && snap.failed > 0 {

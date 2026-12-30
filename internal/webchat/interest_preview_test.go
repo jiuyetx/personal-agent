@@ -53,6 +53,9 @@ func TestInterestFilters(t *testing.T) {
 	if got := interestLink("https://github.com/test/x?utm_source=sample", []string{"github.com"}); got != "https://github.com/test/x" {
 		t.Fatal(got)
 	}
+	if got := interestFormat([]interestItem{{evidence: true, title: "政治选举", summary: "测试", record: base}}); got != "本期没有达到条件的内容。" {
+		t.Fatalf("unsafe generated title survived final filter: %s", got)
+	}
 }
 
 func TestInterestSourceAndMissingJobs(t *testing.T) {

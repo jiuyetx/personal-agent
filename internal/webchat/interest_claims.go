@@ -33,35 +33,37 @@ var interestClaims = []interestClaim{
 
 var interestUncertainClaim = regexp.MustCompile(`(?i)\b(no|not|never|cannot|can't|could|might|may|would|should|planned|proposed|wish|hypothetical|fails?|unable|without)\b`)
 var interestEnglishSentences = regexp.MustCompile(`(?:[.!?]\s+|\n+)`)
+var interestCodeReview = regexp.MustCompile(`(?i)code review`)
+var interestAgentWebUI = regexp.MustCompile(`(?i)(web (ui|interface).*agent|agent.*web (ui|interface))`)
 
 func checkedInterestClaim(id, evidence, body string) (interestClaim, bool) {
 	if len([]rune(evidence)) < 15 || len([]rune(evidence)) > 220 || !strings.Contains(body, evidence) || unsafeInterest(evidence) || interestUncertainClaim.MatchString(evidence) {
-		return interestClaim{}, false
-	}
-	wholeSentence := false
-	for _, sentence := range interestEnglishSentences.Split(body, -1) {
-		if strings.TrimSpace(sentence) == evidence {
-			wholeSentence = true
-			break
-		}
-	}
-	if !wholeSentence {
 		return interestClaim{}, false
 	}
 	for _, c := range interestClaims {
 		if c.id != id {
 			continue
 		}
-		if c.id == "code_review_agent" && !regexp.MustCompile(`(?i)code review`).MatchString(clipRunes(body, 300)) {
+		if c.id == "code_review_agent" && !interestCodeReview.MatchString(clipRunes(body, 300)) {
 			return interestClaim{}, false
 		}
-		if c.id == "session_resume" && !regexp.MustCompile(`(?i)(web (ui|interface).*agent|agent.*web (ui|interface))`).MatchString(clipRunes(body, 250)) {
+		if c.id == "session_resume" && !interestAgentWebUI.MatchString(clipRunes(body, 250)) {
 			return interestClaim{}, false
 		}
 		for _, p := range c.patterns {
 			if !p.MatchString(evidence) {
 				return interestClaim{}, false
 			}
+		}
+		wholeSentence := false
+		for _, sentence := range interestEnglishSentences.Split(body, -1) {
+			if strings.TrimSpace(sentence) == evidence {
+				wholeSentence = true
+				break
+			}
+		}
+		if !wholeSentence {
+			return interestClaim{}, false
 		}
 		return c, true
 	}

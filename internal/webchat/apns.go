@@ -94,6 +94,9 @@ const (
 )
 
 func pushBody(outcome string) string {
+	if outcome == "interest_brief" {
+		return "个人兴趣简报已生成。"
+	}
 	switch outcome {
 	case "completed", "executed":
 		return "工作已完成，打开对话查看结果"
@@ -287,7 +290,21 @@ func (s *server) sendPush(ctx context.Context, st *store, r pushRef, now time.Ti
 		if value.Title != "" || value.Target == "" || value.TargetKind == "schedule" {
 			value.Target, value.TargetKind = r.event, "followup"
 		}
-		result = s.apns.deliver(ctx, string(plain), mode, r.event, value, now)
+		if value.Outcome == "interest_brief" {
+			result = pushRetry
+			attempted := false
+			guardErr := s.withInterestNotice(ctx, st, r.owner, value, func(send context.Context) {
+				attempted = true
+				result = s.apns.deliver(send, string(plain), mode, r.event, value, now)
+			})
+			if errors.Is(guardErr, errDenied) || errors.Is(guardErr, pgx.ErrNoRows) {
+				result = pushRejected
+			} else if guardErr != nil && !(attempted && result == pushDelivered) {
+				result = pushRetry
+			}
+		} else {
+			result = s.apns.deliver(ctx, string(plain), mode, r.event, value, now)
+		}
 	}
 	commit, finish := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer finish()

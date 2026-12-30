@@ -2,6 +2,7 @@ package webchat
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -133,7 +134,21 @@ func (s *server) barkTick(ctx context.Context, st *store) {
 		link += "?revision=" + strconv.FormatInt(data.Revision, 10)
 	}
 	send, cancel := context.WithTimeout(ctx, 15*time.Second)
-	err = s.notifier.Push(send, notify.Notice{ID: "work-" + id, Level: notify.Active, Title: "Personal Agent", Body: pushBody(data.Outcome), URL: link})
+	notice := notify.Notice{ID: "work-" + id, Level: notify.Active, Title: "Personal Agent", Body: pushBody(data.Outcome), URL: link}
+	if data.Outcome == "interest_brief" {
+		attempted := false
+		guardErr := s.withInterestNotice(send, st, owner, data, func(guard context.Context) {
+			attempted = true
+			err = s.notifier.Push(guard, notice)
+		})
+		if errors.Is(guardErr, errDenied) || errors.Is(guardErr, pgx.ErrNoRows) {
+			err = nil
+		} else if guardErr != nil && !(attempted && err == nil) {
+			err = guardErr
+		}
+	} else {
+		err = s.notifier.Push(send, notice)
+	}
 	cancel()
 	if err != nil && attempt < 5 {
 		return

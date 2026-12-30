@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"personal-agent/internal/schedule"
 )
 
 // REST surface for the iOS task center and today view. The chat tools in
@@ -14,15 +16,18 @@ import (
 // list, create and control the same webchat.scheduled rows.
 
 type apiSchedule struct {
-	ID        string `json:"id"`
-	Kind      string `json:"kind"`
-	Spec      string `json:"spec"`
-	Text      string `json:"text"`
-	Status    string `json:"status"`
-	NextRunAt int64  `json:"next_run_at,omitempty"`
-	LastRunAt int64  `json:"last_run_at,omitempty"`
-	Runs      int    `json:"runs"`
-	Conv      string `json:"conversation_id"`
+	ID          string         `json:"id"`
+	Kind        string         `json:"kind"`
+	Spec        string         `json:"spec"`
+	Text        string         `json:"text"`
+	Status      string         `json:"status"`
+	NextRunAt   int64          `json:"next_run_at,omitempty"`
+	LastRunAt   int64          `json:"last_run_at,omitempty"`
+	Runs        int            `json:"runs"`
+	Conv        string         `json:"conversation_id"`
+	CheckedAt   int64          `json:"checked_at,omitempty"`
+	Problem     bool           `json:"problem,omitempty"`
+	SkipReasons map[string]int `json:"skip_reasons,omitempty"`
 }
 
 func apiSched(x schedRow, text string) apiSchedule {
@@ -31,6 +36,10 @@ func apiSched(x schedRow, text string) apiSchedule {
 	if x.Status == "active" || x.Status == "paused" {
 		out.NextRunAt = x.NextRunAt.Unix()
 	}
+	if x.InterestChecked != nil {
+		out.CheckedAt = x.InterestChecked.Unix()
+	}
+	out.Problem = x.InterestProblem
 	if x.LastRunAt != nil {
 		out.LastRunAt = x.LastRunAt.Unix()
 	}
@@ -45,6 +54,7 @@ func (s *store) scheduledPayloads(ctx context.Context, owner int64) ([]apiSchedu
 	out := make([]apiSchedule, len(rows))
 	for i, x := range rows {
 		out[i] = apiSched(x.schedRow, x.Text)
+		out[i].SkipReasons = x.Reasons
 	}
 	return out, nil
 }
@@ -55,6 +65,7 @@ type scheduleCreateBody struct {
 	When           string   `json:"when"`
 	Text           string   `json:"text"`
 	ConversationID string   `json:"conversation_id"`
+	IncludeJobs    bool     `json:"include_jobs"`
 }
 
 func (s *server) scheduled(ctx context.Context, st *store, owner int64, r *http.Request) (any, error) {
@@ -71,6 +82,7 @@ func (s *server) scheduled(ctx context.Context, st *store, owner int64, r *http.
 	case r.Method == "POST" && id != "":
 		var body struct {
 			Action string `json:"action"`
+			When   string `json:"when"`
 		}
 		if !decodeBody(r, &body) {
 			return nil, errInvalid
@@ -78,8 +90,28 @@ func (s *server) scheduled(ctx context.Context, st *store, owner int64, r *http.
 		if !validID.MatchString(id) {
 			return nil, errMissing
 		}
-		if _, err := st.scheduledUpdate(ctx, owner, id, body.Action); err != nil {
-			return nil, err
+		if body.Action == "reschedule" {
+			row, _, err := st.scheduledGet(ctx, owner, id)
+			if err != nil {
+				return nil, err
+			}
+			if row.Kind != interestBriefKind {
+				return nil, errInvalid
+			}
+			spec, next, err := interestDailySchedule(body.When, time.Now())
+			if err != nil {
+				return nil, err
+			}
+			if _, err = st.scheduledReschedule(ctx, owner, id, spec, next); err != nil {
+				return nil, err
+			}
+		} else {
+			if body.When != "" {
+				return nil, errInvalid
+			}
+			if _, err := st.scheduledUpdate(ctx, owner, id, body.Action); err != nil {
+				return nil, err
+			}
 		}
 		row, plain, err := st.scheduledGet(ctx, owner, id)
 		if err != nil {
@@ -97,6 +129,31 @@ func (s *server) scheduled(ctx context.Context, st *store, owner int64, r *http.
 }
 
 func (s *server) createSchedule(ctx context.Context, st *store, owner int64, body scheduleCreateBody) (apiSchedule, error) {
+	if body.Kind == interestBriefKind {
+		if len(body.Accounts) > 0 || body.Text != "" || body.ConversationID != "" {
+			return apiSchedule{}, errInvalid
+		}
+		grant, err := s.interestAccess(owner)
+		if err != nil {
+			return apiSchedule{}, err
+		}
+		if body.IncludeJobs && !grant.Jobs {
+			return apiSchedule{}, errDenied
+		}
+		grant.Jobs = body.IncludeJobs
+		if len(grant.Sources) == 0 && !grant.Jobs {
+			return apiSchedule{}, errInvalid
+		}
+		spec, next, err := interestDailySchedule(body.When, time.Now())
+		if err != nil {
+			return apiSchedule{}, err
+		}
+		row, err := st.createScheduledPayload(ctx, owner, interestBriefKind, spec, randomID(), schedPayload{Text: "个人兴趣简报", Interest: &grant}, next)
+		return apiSched(row, "个人兴趣简报"), err
+	}
+	if body.IncludeJobs {
+		return apiSchedule{}, errInvalid
+	}
 	if body.Kind == gmailBriefKind {
 		if s.googleApps == nil || body.Text != "" || body.ConversationID != "" || body.When != briefSpec {
 			return apiSchedule{}, errInvalid
@@ -169,4 +226,24 @@ func (s *server) today(ctx context.Context, st *store, owner int64, r *http.Requ
 		"scheduled": upcoming,
 		"tasks":     len(tasks),
 	}, nil
+}
+
+// A daily briefing has one Beijing wall-clock time, never an interval or a
+// multi-fire cron. The user can choose the time without changing the source grant.
+func interestDailySchedule(when string, now time.Time) (string, time.Time, error) {
+	if when == "" {
+		when = "@daily 08:00"
+	}
+	if !interestDailyPattern.MatchString(when) {
+		return "", time.Time{}, errInvalid
+	}
+	sch, err := schedule.Parse(when, now)
+	if err != nil {
+		return "", time.Time{}, errInvalid
+	}
+	next, ok := sch.First(now)
+	if !ok {
+		return "", time.Time{}, errInvalid
+	}
+	return sch.String(), next, nil
 }

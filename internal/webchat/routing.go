@@ -290,6 +290,13 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			return receipt, nil
 		}
 	}
+	if err == nil && ctx.Err() == nil {
+		if st, ok := s.store.(*store); ok {
+			if fixed := st.correctScheduleDenial(ctx, owner, answer); fixed != "" {
+				answer = fixed
+			}
+		}
+	}
 	if err == nil && device && events != nil {
 		if required := checkpoint.event(); required != nil {
 			if e := events("connection_required", required); e != nil {

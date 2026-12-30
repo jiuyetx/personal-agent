@@ -6,13 +6,13 @@ const code = 'public class Hello {\n    String msg = "' + '界'.repeat(55) + '";
 
 async function openChat(page, answer, question='测试问题') {
   await page.route('**/v1/session', route => route.fulfill({json:{session_id:'demo',operator:false}}))
-  await page.route('**/v1/conversations', route => route.fulfill({json:[
-    {conversation_id:id,revision:1,updated_at:'2026-12-01T12:00:00Z'},
-  ]}))
-  await page.route('**/v1/conversations/'+id, route => route.fulfill({json:[{revision:1, question, answer}]}))
+  await page.route('**/v1/timeline**', route => route.fulfill({json:{
+    conversation_id:id, revision:1, more:false,
+    items:[{kind:'turn', target:id, at:Date.now() * 1000,
+      turn:{revision:1, question, answer}}],
+  }}))
+  await page.route('**/v1/conversations', route => route.fulfill({json:[]}))
   await page.goto('/chat')
-  if (page.viewportSize().width < 761) await page.getByLabel('打开导航').click()
-  await page.getByText('1 轮').click()
   await expect(page.locator('.pa-answer-text')).toBeVisible()
 }
 

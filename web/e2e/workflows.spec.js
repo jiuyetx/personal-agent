@@ -11,6 +11,7 @@ test('mobile workbench uploads evidence, runs a workflow and records feedback', 
     if (path === '/v1/session') return route.fulfill({json: {session_id: 'workflow-fixture', operator: false}})
     expect(req.headers()['x-webchat-session']).toBe('workflow-fixture')
     if (path === '/v1/conversations') return route.fulfill({json: []})
+    if (path === '/v1/timeline') return route.fulfill({json: {conversation_id: 'e'.repeat(32), revision: 0, more: false, items: []}})
     if (path === '/v1/knowledge') {
       if (req.method() === 'POST') {
         expect(req.postDataJSON()).toEqual({title: 'notes.md', text: 'Synthetic project notes'})

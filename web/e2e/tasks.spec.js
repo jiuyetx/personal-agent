@@ -17,8 +17,12 @@ async function setup(page, {operator=false, seed}={}) {
     const path = new URL(req.url()).pathname
     if (path === '/v1/session') return route.fulfill({json:state.session})
     if (req.headers()['x-webchat-session'] !== state.session.session_id) return route.fulfill({status:401})
+    if (path === '/v1/timeline') return route.fulfill({json:{
+      conversation_id:id, revision:22, more:false,
+      items:[{kind:'turn', target:id, at:Date.now() * 1000,
+        turn:{revision:22, question:'计划', answer:'已完成'}}],
+    }})
     if (path === '/v1/conversations') return route.fulfill({json:[saved]})
-    if (path === '/v1/conversations/'+id) return route.fulfill({json:[{revision:22,question:'计划',answer:'已完成'}]})
     if (req.method() === 'GET') {
       if (path === '/v1/tasks') return route.fulfill({json:{grants:state.grants,tasks:state.tasks}})
       if (path === '/v1/tasks/'+taskID) {
@@ -52,7 +56,6 @@ const open = page => button(page,'任务与授权').click()
 
 test('grant, request for a specific conversation revision, approve once, view and erase', async ({page}) => {
   const state = await setup(page)
-  await page.locator('.pa-thread-title').click()
   await expect(page.getByText('已完成')).toBeVisible()
   await open(page)
   const toggle = page.getByRole('switch',{name:'导出对话授权'})
@@ -91,7 +94,7 @@ test('mobile operator can revoke grants, reject, cancel and retry without replay
   const state = await setup(page,{operator:true,seed:{...record}})
   await open(page)
   await expect(page.getByText('查看链路')).toHaveAttribute('href','/trace?id='+trace)
-  await expect(button(page,'创建任务 导出对话')).toBeDisabled()
+  await expect(button(page,'创建任务 导出对话')).toBeEnabled()
   const toggle = page.getByRole('switch',{name:'导出对话授权'})
   await toggle.click()
   expect(state.writes).toHaveLength(0)

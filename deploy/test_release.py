@@ -34,11 +34,12 @@ class ReleaseTest(unittest.TestCase):
             identity = ["pa_webchat", "simple", ""] if web else ["personal-agent", "notify", ""]
             agent.write_bytes(b"old")
             restart = Mock(side_effect=[RuntimeError(), None] if failed else [None])
-            migrate = Mock(side_effect=RuntimeError() if migrate_fails else None)
+            migrate = Mock(side_effect=[RuntimeError(), None] if migrate_fails else None)
             with (patch.multiple(receiver, ROOT=root, EXE=root / "agent", BACKUP=root / "agent.previous",
                                  WEBCHAT=root / "webchat", restart_webchat=restart if web else Mock(),
                                  restart=Mock() if web else restart, migrate_webchat=migrate,
-                                 systemctl=Mock(side_effect=identity)),
+                                 compatible_webchat=Mock(return_value=True),
+                                 systemctl=Mock(side_effect=identity + [""] * 4)),
                   patch.object(receiver.sys, "stdin", Mock(buffer=packet(mode))),
                   patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
                 ops.umask = Mock()
@@ -68,6 +69,85 @@ class ReleaseTest(unittest.TestCase):
         self.simulate(b"deploy-webchat")
         self.simulate(b"deploy-webchat", True)
         self.simulate(b"deploy-webchat", migrate_fails=True)
+
+    def test_incompatible_candidate_leaves_running_service_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            agent = root / "webchat"
+            agent.write_bytes(b"old")
+            ctl = Mock(side_effect=["pa_webchat", "simple", ""])
+            restart, migrate = Mock(), Mock()
+            with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
+                                 compatible_webchat=Mock(return_value=False),
+                                 migrate_webchat=migrate, restart_webchat=restart),
+                  patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
+                  patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
+                ops.umask = Mock()
+                with self.assertRaisesRegex(RuntimeError, "incompatible webchat candidate"):
+                    receiver.release()
+            self.assertEqual(agent.read_bytes(), b"old")
+            self.assertEqual(ctl.call_count, 3)
+            restart.assert_not_called()
+            migrate.assert_not_called()
+
+    def test_failed_migration_does_not_restart_incompatible_previous(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            agent = root / "webchat"
+            agent.write_bytes(b"old")
+            restart, migrate = Mock(), Mock(side_effect=RuntimeError("migration failure"))
+            ctl = Mock(side_effect=["pa_webchat", "simple", "", "", ""])
+            with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
+                                 compatible_webchat=Mock(side_effect=[True, False]),
+                                 migrate_webchat=migrate, restart_webchat=restart),
+                  patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
+                  patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
+                ops.umask = Mock()
+                with self.assertRaisesRegex(RuntimeError, "incompatible; service stopped"):
+                    receiver.release()
+            self.assertEqual(agent.read_bytes(), ELF)
+            self.assertEqual(agent.with_suffix(".previous").read_bytes(), b"old")
+            restart.assert_not_called()
+            migrate.assert_called_once()
+
+    def test_failed_recovery_migration_leaves_webchat_stopped(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            agent = root / "webchat"
+            agent.write_bytes(b"old")
+            restart = Mock()
+            migrate = Mock(side_effect=[RuntimeError("candidate"), RuntimeError("recovery")])
+            ctl = Mock(side_effect=["pa_webchat", "simple", "", "", ""])
+            with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
+                                 compatible_webchat=Mock(return_value=True),
+                                 migrate_webchat=migrate, restart_webchat=restart),
+                  patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
+                  patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
+                ops.umask = Mock()
+                with self.assertRaisesRegex(RuntimeError, "recovery"):
+                    receiver.release()
+            self.assertEqual(agent.read_bytes(), b"old")
+            self.assertEqual(migrate.call_count, 2)
+            restart.assert_not_called()
+
+    def test_failed_health_and_stop_never_swaps_old_under_running_candidate(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            agent = root / "webchat"
+            agent.write_bytes(b"old")
+            restart, migrate = Mock(side_effect=RuntimeError("health")), Mock()
+            ctl = Mock(side_effect=["pa_webchat", "simple", "", "", RuntimeError("stop failed")])
+            with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
+                                 compatible_webchat=Mock(return_value=True),
+                                 migrate_webchat=migrate, restart_webchat=restart),
+                  patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
+                  patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
+                ops.umask = Mock()
+                with self.assertRaisesRegex(RuntimeError, "stop failed"):
+                    receiver.release()
+            self.assertEqual(agent.read_bytes(), ELF)
+            self.assertEqual(agent.with_suffix(".previous").read_bytes(), b"old")
+            migrate.assert_called_once()
 
     def test_chat_health(self):
         with patch.object(receiver, "systemctl", side_effect=["", "same", "", "same"]), \

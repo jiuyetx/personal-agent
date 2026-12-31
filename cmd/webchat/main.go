@@ -26,6 +26,10 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) == 2 && os.Args[1] == "release-compatibility" {
+		fmt.Println("webchat-atomic-interest-v1")
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
 		if err := migrate(ctx, os.Args[2:]); err != nil {
 			log.Fatal("webchat migrate failed: ", err)

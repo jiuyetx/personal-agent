@@ -77,6 +77,15 @@ func TestIsolatedPostgres(t *testing.T) {
 		}
 	})
 	t.Run("InterestMigrationAndPrivileges", func(t *testing.T) {
+		oldQueue, _ := migrationFiles.ReadFile("migrations/008_schedule.sql")
+		if err := applyMigrationSet(ctx, adminDB, []string{string(oldQueue), "SELECT 1 / 0;"}); err == nil {
+			t.Fatal("injected migration failure succeeded")
+		}
+		if safe, err := openStore(ctx, runtimeDSN, key); err != nil {
+			t.Fatalf("failed migration left mixed queues: %v", err)
+		} else {
+			safe.db.Close()
+		}
 		if _, err := adminDB.Exec(ctx, "REVOKE EXECUTE ON FUNCTION webchat.claim_scheduled(integer) FROM pa_webchat"); err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +96,6 @@ func TestIsolatedPostgres(t *testing.T) {
 		if _, err := adminDB.Exec(ctx, "GRANT EXECUTE ON FUNCTION webchat.claim_scheduled(integer) TO pa_webchat"); err != nil {
 			t.Fatal(err)
 		}
-		oldQueue, _ := migrationFiles.ReadFile("migrations/008_schedule.sql")
 		if _, err := adminDB.Exec(ctx, string(oldQueue)); err != nil {
 			t.Fatal(err)
 		}

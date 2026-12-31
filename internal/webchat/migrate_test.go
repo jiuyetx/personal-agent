@@ -3,6 +3,7 @@ package webchat
 import (
 	"context"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,8 +25,8 @@ func TestApplyMigrationsOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, _ := migrationFiles.ReadDir("migrations")
-	if len(rec.statements) != len(entries) {
-		t.Fatalf("expected %d migrations, got %d", len(entries), len(rec.statements))
+	if len(rec.statements) != 1 {
+		t.Fatalf("expected one atomic batch, got %d", len(rec.statements))
 	}
 	var names []string
 	for i, sql := range rec.statements {
@@ -37,11 +38,13 @@ func TestApplyMigrationsOrder(t *testing.T) {
 		names = append(names, e.Name())
 	}
 	sort.Strings(names)
-	for i, name := range names {
+	var expected []string
+	for _, name := range names {
 		raw, _ := migrationFiles.ReadFile("migrations/" + name)
-		if rec.statements[i] != string(raw) {
-			t.Fatalf("migration %d out of order", i)
-		}
+		expected = append(expected, string(raw))
+	}
+	if rec.statements[0] != strings.Join(expected, "\n") {
+		t.Fatal("migrations missing or out of order")
 	}
 }
 
@@ -52,5 +55,12 @@ func TestApplyMigrationsStopsOnError(t *testing.T) {
 	}
 	if len(rec.statements) != 1 {
 		t.Fatalf("expected stop after first failure, got %d", len(rec.statements))
+	}
+}
+
+func TestMigrationRejectsExplicitCommit(t *testing.T) {
+	rec := &recordedExec{}
+	if err := applyMigrationSet(context.Background(), rec, []string{"SELECT 1;", " COMMIT;"}); err == nil || len(rec.statements) != 0 {
+		t.Fatal("explicit transaction control bypassed atomic batch")
 	}
 }

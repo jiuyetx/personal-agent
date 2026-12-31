@@ -42,6 +42,19 @@ test('operator can compare latency, route, partial cost and legacy traces on mob
   await expect(page.getByText('执行时间线')).toBeVisible()
 })
 
+test('switching traces keeps only the selected ID and one copy button in the detail', async ({ page }) => {
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route('**/v1/traces', r => r.fulfill({ json: rows }))
+  await page.route('**/v1/traces/owners', r => r.fulfill({ json: [] }))
+  await page.goto('/trace')
+  const detail = page.getByLabel('链路详情')
+  for (const row of [rows[1], rows[2], rows[0], rows[1]]) {
+    await page.getByTitle(row.trace_id).click()
+    await expect(detail.locator('.tr-id code')).toHaveText([row.trace_id])
+    await expect(detail.getByRole('button', { name: '复制 Trace ID' })).toHaveCount(1)
+  }
+})
+
 test('architecture follows the selected request, reports partial usage and preserves the waterfall', async ({page}) => {
   const spans = ['session','validate','admission','history','ollama.chat','commit'].map((stage,i) => ({
     stage, duration_us:[240,75,12,5130,1600000,8700][i],

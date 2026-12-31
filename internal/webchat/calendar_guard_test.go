@@ -90,18 +90,21 @@ func TestInferCalendarGuard(t *testing.T) {
 		background, plain, device bool
 	}{
 		{name: "retry removes claim", rounds: []message{say(ghost), say(noData)}, retryAt: 2, want: noData},
-		{name: "still unverified", rounds: []message{say(ghost), say(repeated)}, retryAt: 2, want: repeated + calendarDisclaimer},
-		{name: "background", background: true, rounds: []message{memory, say(ghost), say(ghost)}, retryAt: 3, want: ghost + calendarDisclaimer},
+		{name: "still unverified", rounds: []message{say(ghost), say(repeated)}, retryAt: 2, want: calendarUnverified},
+		{name: "invented lookup without a time", question: "确认会议来源", rounds: []message{say("经查询 iPhone 日历，会议来自共享日历。"), say(noData)}, retryAt: 2, want: noData},
+		{name: "lookup attributed to wrong source", rounds: []message{calendar, say("经查询 iPhone 日历，" + verified), say("经查询 Google 日历，" + verified)}, retryAt: 3, want: "经查询 Google 日历，" + verified},
+		{name: "background", background: true, rounds: []message{memory, say(ghost), say(ghost)}, retryAt: 3, want: calendarUnverified},
 		{name: "past question", question: "昨天的简报", rounds: []message{say(ghost)}, want: ghost},
 		{name: "calendar in earlier round", rounds: []message{calendar, memory, say(verified)}, want: verified},
-		{name: "unrelated calendar event still retries", rounds: []message{calendar, say(ghost), say(ghost)}, retryAt: 3, want: ghost + calendarDisclaimer},
+		{name: "unrelated calendar event still retries", rounds: []message{calendar, say(ghost), say(ghost)}, retryAt: 3, want: calendarUnverified},
 		{name: "device verifies", device: true, rounds: []message{call("device_events", "{}"), say(verified)}, want: verified},
 		{name: "retry verifies", rounds: []message{say(ghost), calendar, say(verified)}, retryAt: 2, want: verified},
 		{name: "retry cannot repeat write", question: "请记住我喜欢绿茶，给我今日简报", rounds: []message{save, say(ghost), save, say(noData)}, retryAt: 3, want: noData},
-		{name: "retry fails after lookup", rounds: []message{say(ghost), calendar, {}}, retryAt: 2, want: ghost + calendarDisclaimer},
+		{name: "retry fails after lookup", rounds: []message{say(ghost), calendar, {}}, retryAt: 2, want: calendarUnverified},
 		{name: "rejected device call", rounds: []message{call("device_events", "{}"), say(ghost), say(noData)}, retryAt: 3, want: noData},
 		{name: "failed calendar call", rounds: []message{call("google_calendar", `{"start":"invalid"}`), say(ghost), say(noData)}, retryAt: 3, want: noData},
-		{name: "plain stream", plain: true, rounds: []message{say(ghost)}, want: ghost + calendarDisclaimer},
+		{name: "plain calendar stream", plain: true, rounds: []message{say(ghost)}, want: calendarUnverified},
+		{name: "plain other stream", question: "你好", plain: true, rounds: []message{say(ghost)}, want: ghost + calendarDisclaimer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := googleFixture(t, 1001, "calendar")

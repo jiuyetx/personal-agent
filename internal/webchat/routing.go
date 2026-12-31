@@ -130,6 +130,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 		}
 	}()
 	reason := observe.Decide("", q, len(h) > 0)
+	verifyCalendar := calendarQuestion.MatchString(q)
 	var messages []message
 	emitted := false
 	if emit != nil {
@@ -140,17 +141,29 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 		if messages == nil {
 			messages = withExtras(promptMessages(h, q, memories, false), chatExtras(ctx))
 		}
-		body, err := oneShotPayload(model, messages, emit != nil)
+		send := emit
+		if verifyCalendar {
+			// Check calendar answers before exposing them as SSE deltas.
+			send = nil
+		}
+		body, err := oneShotPayload(model, messages, send != nil)
 		if err != nil {
 			return "", errModel
 		}
 		answer, err := s.modelRound(ctx, owner, tier, reason, len(body), fallback, &emitted, func(sub context.Context) (string, int, error) {
-			answer, err := s.model.complete(sub, body, emit)
+			answer, err := s.model.complete(sub, body, send)
 			return answer, len(answer), err
 		})
-		// One-shot and protocol fallback requests cannot verify a calendar.
-		// Keep the final streamed text and the persisted answer identical.
-		if err == nil && needsCalendarCheck(q, answer, nil) {
+		if err == nil && verifyCalendar {
+			if unverifiedCalendarAnswer(q, answer, nil) {
+				answer = calendarUnverified
+			}
+			if emit != nil {
+				if err := emit(answer); err != nil {
+					return "", err
+				}
+			}
+		} else if err == nil && needsCalendarCheck(q, answer, nil) {
 			if emit != nil {
 				if err := emit(calendarDisclaimer); err != nil {
 					return "", err
@@ -169,7 +182,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 	delegation := s.tools && s.store != nil && (scheduled || workQuestion(q) || mayDelegate(q) || memoryChangeRequested(q) || memoryRecallRequested(q))
 	current, _ := ctx.Value(timelineWriteKey{}).(*timelineWrite)
 	upcoming := current != nil && current.autonomy && upcomingPersonal.MatchString(strings.ToLower(q))
-	fast := !upcoming && !connectorQuery && !knowledgeQuery && !delegation && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
+	fast := !verifyCalendar && !upcoming && !connectorQuery && !knowledgeQuery && !delegation && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
 	if fast {
 		answer, e := attempt("fast", s.fast, false)
 		if e == nil || emitted || ctx.Err() != nil || !errors.Is(e, errModel) {
@@ -307,17 +320,17 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			return receipt, nil
 		}
 	}
-	evidence := calendarEvidence(lastResults)
-	if err == nil && needsCalendarCheck(q, answer, evidence) {
+	if err == nil && unverifiedCalendarAnswer(q, answer, lastResults) {
 		// Carry forward the original results. Never repeat a write, request
 		// HealthKit approval again, or expand this turn's tool permissions.
-		base = calendarRetryMessages(base, lastResults)
+		priorResults := lastResults
+		base = calendarRetryMessages(base, priorResults)
 		agent.Tools = slices.DeleteFunc(slices.Clone(tools), func(tool chat.Tool) bool {
 			return !tool.ReadOnly || tool.Name != "google_calendar" && tool.Name != "device_events"
 		})
 		// A relay tool round needs an offered tool or an existing tool exchange.
 		// With neither, retain the available read-only tools for a bounded rewrite.
-		if len(agent.Tools) == 0 && len(lastResults) == 0 {
+		if len(agent.Tools) == 0 && len(priorResults) == 0 {
 			agent.Tools = slices.DeleteFunc(tools, func(tool chat.Tool) bool {
 				return !tool.ReadOnly || tool.Name == "device_activity" || tool.Name == "device_reminders"
 			})
@@ -332,13 +345,10 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if retryErr == nil {
+		if retryErr == nil && !unverifiedCalendarAnswer(q, revised, append(priorResults, lastResults...)) {
 			answer = revised
-		}
-		// Even a calendar lookup during a failed retry cannot substantiate
-		// the original answer, which was generated before that lookup.
-		if retryErr != nil || needsCalendarCheck(q, answer, append(evidence, calendarEvidence(lastResults)...)) {
-			answer += calendarDisclaimer
+		} else {
+			answer = calendarUnverified
 		}
 	}
 	if err == nil && ctx.Err() == nil {

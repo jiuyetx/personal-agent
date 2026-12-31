@@ -15,15 +15,18 @@ const (
 	calendarKeyword          = `(?:会议|开会|例会|日程|日历|行程|安排|预约|约见|面试|\b(?:meet(?:ings?)?|calls?|appointments?|calendar|schedule[ds]?|events?)\b)`
 	calendarRetryInstruction = "请用可用的日历工具（google_calendar 或 device_events）核实具体日程。引用查询返回的原始标题与时间，并注明来自 Google 日历或 iPhone 日历。没有工具、查询失败或没有结果时，请说明无法核实，省略未核实的日程，不要猜测原因。不要重复执行其他操作。\n\n"
 	calendarDisclaimer       = "\n\n注：以上日程内容未经日历工具核实，可能不准确。"
+	calendarUnverified       = "本轮未能核实这项日程，无法确认它是否存在或来自哪个日历。"
 )
 
 var (
 	// Match either order, including a heading followed by a list or time range.
-	calendarClaim = regexp.MustCompile(`(?is)(?:` + calendarTime + `.{0,40}` + calendarKeyword + `|` + calendarKeyword + `.{0,40}` + calendarTime + `)`)
-	calendarClock = regexp.MustCompile(`(?i)` + calendarTime)
-	calendarTopic = regexp.MustCompile(`(?i)` + calendarKeyword)
-	pastQuestion  = regexp.MustCompile(`(?i)昨天|昨日|前天|上周|上星期|上个月|之前|历史|上次|过去|\b(?:yesterday|last\s+(?:week|month|year)|previous(?:ly)?|history)\b`)
-	currentPeriod = regexp.MustCompile(`(?i)今日|今[天晚]|明[日天晚]|本[周月]|下[周月]|接下来|未来|\b(?:today|tonight|tomorrow|upcoming|next)\b`)
+	calendarClaim       = regexp.MustCompile(`(?is)(?:` + calendarTime + `.{0,40}` + calendarKeyword + `|` + calendarKeyword + `.{0,40}` + calendarTime + `)`)
+	calendarClock       = regexp.MustCompile(`(?i)` + calendarTime)
+	calendarTopic       = regexp.MustCompile(`(?i)` + calendarKeyword)
+	pastQuestion        = regexp.MustCompile(`(?i)昨天|昨日|前天|上周|上星期|上个月|之前|历史|上次|过去|\b(?:yesterday|last\s+(?:week|month|year)|previous(?:ly)?|history)\b`)
+	currentPeriod       = regexp.MustCompile(`(?i)今日|今[天晚]|明[日天晚]|本[周月]|下[周月]|接下来|未来|\b(?:today|tonight|tomorrow|upcoming|next)\b`)
+	calendarQuestion    = regexp.MustCompile(`(?i)今[日天]简报|每日简报|日历|日程|行程|会议|开会|幽灵事件|\b(?:briefing|calendar|agenda|meetings?)\b`)
+	calendarLookupClaim = regexp.MustCompile(`(?i)(?:经查询|我查[了到]|查询结果|来自\s*(?:iPhone|Google)|根据).{0,30}(?:日历|calendar|device_events)|(?:iPhone\s*|Google\s*)?(?:日历|calendar).{0,15}(?:无相关记录|没有记录|没有找到|查到|显示|shows|found)`)
 )
 
 type calendarEventEvidence struct {
@@ -115,6 +118,36 @@ func needsCalendarCheck(question, answer string, evidence []calendarEventEvidenc
 				return !slices.Contains(event.clocks, clock)
 			})
 		}) {
+			return true
+		}
+	}
+	return false
+}
+
+func unverifiedCalendarAnswer(question, answer string, results []chat.ToolResult) bool {
+	evidence := calendarEvidence(results)
+	if needsCalendarCheck(question, answer, evidence) {
+		return true
+	}
+	if !calendarQuestion.MatchString(question) {
+		return false
+	}
+	var google, iphone bool
+	for _, r := range results {
+		if r.Failed {
+			continue
+		}
+		switch r.Call.Name {
+		case "google_calendar":
+			google = google || strings.HasPrefix(r.Output, "Google Calendar events:\n") || r.Output == "No events in that range."
+		case "device_events":
+			iphone = iphone || strings.HasPrefix(r.Output, "iPhone calendar, next seven days:\n") || r.Output == "iPhone calendar: no events in the next seven days."
+		}
+	}
+	for _, claim := range calendarLookupClaim.FindAllString(strings.ToLower(answer), -1) {
+		sourceGoogle := strings.Contains(claim, "google")
+		sourceDevice := strings.Contains(claim, "iphone") || strings.Contains(claim, "device_events")
+		if sourceGoogle && !google || sourceDevice && !iphone || !google && !iphone {
 			return true
 		}
 	}

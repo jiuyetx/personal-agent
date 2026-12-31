@@ -77,6 +77,28 @@ func TestIsolatedPostgres(t *testing.T) {
 		}
 	})
 	t.Run("InterestMigrationAndPrivileges", func(t *testing.T) {
+		if _, err := adminDB.Exec(ctx, "REVOKE EXECUTE ON FUNCTION webchat.claim_scheduled(integer) FROM pa_webchat"); err != nil {
+			t.Fatal(err)
+		}
+		if unsafe, err := openStore(ctx, runtimeDSN, key); err == nil {
+			unsafe.db.Close()
+			t.Fatal("accepted missing ordinary queue privilege")
+		}
+		if _, err := adminDB.Exec(ctx, "GRANT EXECUTE ON FUNCTION webchat.claim_scheduled(integer) TO pa_webchat"); err != nil {
+			t.Fatal(err)
+		}
+		oldQueue, _ := migrationFiles.ReadFile("migrations/008_schedule.sql")
+		if _, err := adminDB.Exec(ctx, string(oldQueue)); err != nil {
+			t.Fatal(err)
+		}
+		if unsafe, err := openStore(ctx, runtimeDSN, key); err == nil {
+			unsafe.db.Close()
+			t.Fatal("accepted mixed scheduler queue")
+		}
+		newQueue, _ := migrationFiles.ReadFile("migrations/020_interest_queue.sql")
+		if _, err := adminDB.Exec(ctx, string(newQueue)); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := adminDB.Exec(ctx, "REVOKE UPDATE(interest_progress) ON webchat.scheduled FROM pa_webchat"); err != nil {
 			t.Fatal(err)
 		}
@@ -139,6 +161,7 @@ func TestIsolatedPostgres(t *testing.T) {
 	t.Run("InlineChoices", func(t *testing.T) { checkInlineChoices(t, db) })
 	t.Run("TimelineLive", func(t *testing.T) { checkTimelineLive(t, db) })
 	t.Run("ScheduledBrief", func(t *testing.T) { checkScheduledBrief(t, db) })
+	t.Run("InterestReauditDelivery", func(t *testing.T) { checkInterestReauditDelivery(t, db) })
 	t.Run("ScheduledInterest", func(t *testing.T) {
 		parallel, err := openStore(t.Context(), strings.Replace(runtimeDSN, "pool_max_conns=1", "pool_max_conns=4", 1), key)
 		if err != nil {

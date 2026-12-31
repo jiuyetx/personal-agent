@@ -82,7 +82,7 @@ func (s *server) interestSummarize(ctx context.Context, owner int64, items []int
 		}
 		x := &items[o.Index]
 		evidence := strings.TrimSpace(o.Evidence)
-		claim, ok := checkedInterestClaim(o.Claim, evidence, clipRunes(x.record.body, 700))
+		claim, ok := checkedInterestClaim(o.Claim, evidence, x.record.body)
 		if !ok {
 			continue
 		}

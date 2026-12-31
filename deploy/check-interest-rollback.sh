@@ -15,6 +15,9 @@ INSERT INTO webchat.agent_events(owner_id,id,visible,payload,bark_due,interest_s
 INSERT INTO webchat.push_devices(owner_id,id,session_digest,mode,payload) VALUES(1,repeat('e',32),'synthetic','sandbox',decode('01','hex'));
 INSERT INTO webchat.push_queue(owner_id,event_id,device_id) VALUES(1,repeat('c',32),repeat('e',32));
 SQL
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "INSERT INTO webchat.conversations(owner_id,id,revision) VALUES (99,repeat('f',32),1); INSERT INTO webchat.turns(owner_id,conversation_id,revision,payload) VALUES (99,repeat('f',32),1,decode('01','hex'));"
+if psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -f deploy/interest-rollback-archive.sql >"$stage/blocked.log" 2>&1; then echo 'history gate failed' >&2; exit 1; fi
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "DELETE FROM webchat.conversations WHERE owner_id=99;"
 psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -f deploy/interest-rollback-archive.sql >/dev/null
 psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test <<'SQL'
 DO $$ BEGIN IF (SELECT count(*) FROM webchat.scheduled WHERE kind='interest_brief')<>0 OR (SELECT count(*) FROM webchat_interest_archive.scheduled)<>4 OR (SELECT count(DISTINCT status) FROM webchat_interest_archive.scheduled)<>4 THEN RAISE EXCEPTION 'archive'; END IF; IF EXISTS(SELECT 1 FROM webchat.push_queue WHERE owner_id=1) OR EXISTS(SELECT 1 FROM webchat.agent_events WHERE owner_id=1 AND bark_due IS NOT NULL) OR NOT EXISTS(SELECT 1 FROM webchat.agent_events WHERE owner_id=2 AND bark_due IS NOT NULL) THEN RAISE EXCEPTION 'notification isolation'; END IF; END $$;
@@ -39,4 +42,16 @@ psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -f d
 psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test <<'SQL'
 DO $$ BEGIN IF (SELECT count(*) FROM webchat.scheduled WHERE kind='interest_brief' AND status='cancelled')<>4 THEN RAISE EXCEPTION 'restore'; END IF; IF (SELECT count(*) FROM webchat.scheduled WHERE kind='gmail_brief' AND status='active' AND encode(payload,'hex')='040506' AND encode(brief_progress,'hex')='070809')<>1 THEN RAISE EXCEPTION 'gmail'; END IF; END $$;
 SQL
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -f deploy/interest-rollback-archive.sql >/dev/null
+mkdir "$stage/previous"
+git archive 772b77e | tar -xf - -C "$stage/previous"
+(cd "$stage/previous" && go run ./cmd/webchat migrate --db pa_webchat_test --socket "$stage" --port 55180 >/dev/null)
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "DO \$\$ BEGIN IF position('interest_brief' in pg_get_functiondef('webchat.claim_scheduled(integer)'::regprocedure))<>0 THEN RAISE EXCEPTION 'expected legacy mixed claim'; END IF; END \$\$;"
+go run ./cmd/webchat migrate --db pa_webchat_test --socket "$stage" --port 55180 >/dev/null
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "DO \$\$ BEGIN IF position('interest_brief' in pg_get_functiondef('webchat.claim_scheduled(integer)'::regprocedure))=0 THEN RAISE EXCEPTION 'queue not repaired'; END IF; END \$\$;"
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "INSERT INTO webchat.scheduled SELECT (jsonb_populate_record(NULL::webchat.scheduled,to_jsonb(a))).* FROM webchat_interest_archive.scheduled a WHERE batch_id=(SELECT max(id) FROM webchat_interest_archive.batches) LIMIT 1;"
+if psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -f deploy/interest-rollback-restore.sql >"$stage/conflict.log" 2>&1; then echo 'conflict gate failed' >&2; exit 1; fi
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "DELETE FROM webchat.scheduled WHERE kind='interest_brief';"
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -f deploy/interest-rollback-restore.sql >/dev/null
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "DO \$\$ BEGIN IF (SELECT count(*) FROM webchat_interest_archive.batches WHERE restored_at IS NOT NULL)<>2 OR (SELECT count(*) FROM webchat_interest_archive.scheduled)<>8 OR (SELECT count(*) FROM webchat.scheduled WHERE kind='interest_brief' AND status='cancelled')<>4 THEN RAISE EXCEPTION 'second round'; END IF; END \$\$;"
 echo 'isolated archive and restore passed'

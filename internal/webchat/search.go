@@ -140,6 +140,9 @@ func (s *store) search(ctx context.Context, owner int64, query string) ([]search
 			if err := s.openJSON(binding(owner, conv, 1), payload, &t); err != nil {
 				return err
 			}
+			if hidden, _ := ctx.Value(interestModelSearchKey{}).(bool); hidden && isInterestTurn(t) {
+				continue
+			}
 			titles[conv] = conversationTitle(t.Question)
 		}
 		return trows.Err()

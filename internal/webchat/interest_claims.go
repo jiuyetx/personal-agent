@@ -31,7 +31,7 @@ var interestClaims = []interestClaim{
 	{"agent_benchmark", "文章给出了智能体基准测试的量化结果", "可先核对评测任务和对照版本", claimPatterns(`\b(agent|agents|agentic)\b`, `\b(benchmark|benchmarks)\b`, `\b(achieved|scored|scores?|results?)\b`, `[0-9]+(?:\.[0-9]+)?\s*%`)},
 }
 
-var interestUncertainClaim = regexp.MustCompile(`(?i)\b(no|not|never|cannot|can.t|could|might|may|would|should|planned|proposed|wish|hypothetical|fails?|unable|without|doesn.t|don.t|isn.t|aren.t|won.t|didn.t|hasn.t|haven.t|unavailable|unless|instead)\b`)
+var interestUncertainClaim = regexp.MustCompile(`(?i)\b(no|not|never|cannot|can.t|could|might|may|would|should|will|future|planned|proposed|wish|hypothetical|fail(?:s|ed|ing)?|lack(?:s|ed|ing)?|unable|without|doesn.t|don.t|isn.t|aren.t|won.t|didn.t|hasn.t|haven.t|unavailable|unless|instead)\b`)
 var interestEnglishSentences = regexp.MustCompile(`(?:[.!]\s+|\n+)`)
 var interestCodeReview = regexp.MustCompile(`(?i)code review`)
 var interestAgentWebUI = regexp.MustCompile(`(?i)(web (ui|interface).*agent|agent.*web (ui|interface))`)
@@ -58,7 +58,22 @@ func checkedInterestClaim(id, evidence, body string) (interestClaim, bool) {
 		wholeSentence := false
 		for _, sentence := range interestEnglishSentences.Split(body, -1) {
 			if strings.TrimSpace(sentence) == evidence {
-				wholeSentence = true
+				// A trailing fragment is not a complete source sentence.
+				if strings.HasSuffix(evidence, ".") || strings.HasSuffix(evidence, "!") {
+					wholeSentence = true
+				}
+				for from := 0; from < len(body); {
+					i := strings.Index(body[from:], evidence)
+					if i < 0 {
+						break
+					}
+					end := from + i + len(evidence)
+					if end < len(body) && strings.ContainsRune(".!\n", rune(body[end])) {
+						wholeSentence = true
+						break
+					}
+					from = end
+				}
 				break
 			}
 		}

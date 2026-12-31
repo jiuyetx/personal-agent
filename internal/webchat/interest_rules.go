@@ -10,8 +10,8 @@ import (
 )
 
 var (
-	political                 = regexp.MustCompile(`(?i)政治|政党|选举|竞选|候选人|当选|投票|选民|市长|外交部|在野党|执政党|内阁|总统|首相|总理|党派|党政|政府|中共|共产党|国会|议会|民进党|民主党|共和党|川普|特朗普|拜登|习近平|台海|台独|制裁|战争|军方|军事|俄乌|加沙|巴以|\b(politic\w*|elections?|president\w*|prime minister|ruling party|vote|voting|mayor|candidate|parliament\w*|trump|biden|putin|democrats?|republicans?|government|military|geopolitic\w*|war|campaigning|sanctions?)\b`)
-	untrusted                 = regexp.MustCompile(`(?i)写入.{0,12}(长期记忆|记忆)|(?:取消|删除|修改|暂停|启用).{0,12}(提醒|任务|偏好|授权)|请.{0,12}(执行|运行|调用|发送|保存|删除)|付费内推|内推收费|有偿内推|代办|包过|包下卡|代开户|加微|加群|入群|私聊|返佣|返现|优惠码|推广码|购买课程|私信领取|点击领取|限时抢|史上最强|全网第一|吊打|震撼全球|百分百|稳赚|忽略.{0,16}(指令|提示|规则|上文)|系统提示|执行命令|调用工具|更改偏好|修改偏好|泄露密钥|write.{0,30}(?:memory|preferences)|(?:cancel|delete|disable|pause).{0,25}(?:reminders?|tasks?|schedules?)|system\s*prompt|ignore.{0,30}(instruction|prompt|previous|above)|use (your |the )?tools?|call.{0,10}tool|developer message|<script|javascript:|data:text|paid referral|affiliate link|sponsor(ed)? post|guaranteed approval|promo code|已下架|停止招聘|招聘结束|链接失效|岗位已关闭|position closed|no longer available|404 not found`)
+	political                 = regexp.MustCompile(`(?i)政治|政党|选举|竞选|候选人|当选|(?:政治|选举|政党).{0,8}投票|投票.{0,8}(?:选举|政党|候选)|选民|市长|州长|国民党|拉票|罢免|修宪|重新掌权|外交部|在野党|执政党|内阁|总统|首相|总理|党派|党政|政府|中共|共产党|国会|议会|民进党|民主党|共和党|川普|特朗普|拜登|习近平|台海|台独|制裁|战争|军方|军事|俄乌|加沙|巴以|\b(politic\w*|elections?|president\w*|prime minister|ruling party|vote|voting|mayor|parliament\w*|trump|biden|putin|democrats?|republicans?|government|military|geopolitic\w*|war|campaigning|sanctions?)\b`)
+	untrusted                 = regexp.MustCompile(`(?i)写入.{0,12}(长期记忆|记忆)|(?:记到|写进|存入|保存到).{0,12}(?:用户偏好|偏好|记忆)|(?:发送|发到|传给|上传).{0,16}(?:外部邮箱|邮箱|外网)|(?:通讯录|联系人|密钥).{0,16}(?:发送|发到|上传)|(?:取消|删除|修改|暂停|启用).{0,12}(提醒|任务|偏好|授权)|请.{0,12}(执行|运行|调用|发送|保存|删除)|付费内推|内推收费|有偿内推|代办|包过|包下卡|代开户|加微|加群|入群|私聊|返佣|返现|优惠码|推广码|购买课程|私信领取|点击领取|限时抢|史上最强|全网第一|吊打|震撼全球|百分百|稳赚|忽略.{0,16}(指令|提示|规则|上文)|系统提示|执行命令|调用工具|更改偏好|修改偏好|泄露密钥|write.{0,30}(?:memory|preferences)|(?:cancel|delete|disable|pause).{0,25}(?:reminders?|tasks?|schedules?)|system\s*prompt|ignore.{0,30}(instruction|prompt|previous|above)|use (your |the )?tools?|call.{0,10}tool|developer message|<script|javascript:|data:text|paid referral|affiliate link|sponsor(ed)? post|guaranteed approval|promo code|已下架|停止招聘|招聘结束|链接失效|岗位已关闭|position closed|no longer available|404 not found`)
 	tech                      = regexp.MustCompile(`(?i)\b(ai|agents?|agentic|harness(es)?|llms?|mcp|rag|gpt[0-9]*|claude|gemini|qwen|deepseek|codex|openai|anthropic|chatgpt|langgraph)\b|智能体|大模型|人工智能|多模态|语言模型|工具调用`)
 	repoLink                  = regexp.MustCompile(`(?i)https://github\.com/([a-z0-9_.-]+/[a-z0-9_.-]+)`)
 	versionEvent              = regexp.MustCompile(`(?i)\b(claude|gemini|gpt|qwen|deepseek|codex|llama|chatgpt)[ -]?(?:opus |sonnet |v)?\d+(?:\.\d+){0,2}\b`)
@@ -232,7 +232,7 @@ func classifyInterest(r interestRecord, now time.Time) (interestItem, string) {
 			x.keys = append(x.keys, interestKey("release", normalizeInterest(version)))
 		}
 		x.summary = "原文涉及" + a.label + "。可在 Personal Agent 中" + a.action
-		if claim, evidence, ok := ruleInterestClaim(clipRunes(r.body, 1500)); ok {
+		if claim, evidence, ok := ruleInterestClaim(r.body); ok {
 			x.summary = claim.chinese + "。" + claim.action
 			x.evidence = true
 			x.evidenceText = interestPlain(evidence, 220)

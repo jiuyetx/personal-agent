@@ -122,7 +122,12 @@ func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
 		 AND has_column_privilege('webchat.scheduled',column_name,'UPDATE'))
 		AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='webchat' AND table_name='agent_events'
 		 AND column_name='interest_schedule_id' AND has_column_privilege('webchat.agent_events',column_name,'INSERT'))
-		AND coalesce(has_function_privilege(to_regprocedure('webchat.claim_interest_scheduled(integer)'),'EXECUTE'),false)`).Scan(&ready)
+		AND coalesce(has_function_privilege(to_regprocedure('webchat.claim_interest_scheduled(integer)'),'EXECUTE'),false)
+		AND coalesce(has_function_privilege(to_regprocedure('webchat.claim_scheduled(integer)'),'EXECUTE'),false)
+		AND coalesce(position('d.kind<>''interest_brief''' in pg_get_functiondef(to_regprocedure('webchat.claim_scheduled(integer)'))) > 0,false)
+		AND coalesce(position('d.kind=''interest_brief''' in pg_get_functiondef(to_regprocedure('webchat.claim_interest_scheduled(integer)'))) > 0,false)
+		AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='webchat.scheduled'::regclass AND conname='scheduled_kind_check'
+		 AND position('interest_brief' in pg_get_constraintdef(oid))>0)`).Scan(&ready)
 	if err != nil || !ready {
 		db.Close()
 		return nil, errors.New("webchat database migrations 019 and 020 and their privileges are required")

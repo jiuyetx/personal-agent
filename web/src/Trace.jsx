@@ -9,10 +9,16 @@ import {
   hasRetry, isTask, outcome, taskAction, taskStatus, timeline,
 } from './traceActivity'
 import './Trace.css'
+import TraceDashboard from './TraceDashboard'
 import TraceMap, { Usage } from './TraceMap'
-import { callStatus, callTokens, count, elapsed, modelHopLabels, modelHopStatus, stages, usageFor, usageLabel } from './traceUsage'
+import {
+  VALID_TRACE_ID, WINDOWS, buildTraceListURL, buildTraceMetricsURL,
+  buildTraceOwnersURL, deriveErrorKind, entryLabel, errorKindLabel,
+  formatBucketRange, reasonLabel, sortTraceRows, stageLabel,
+  streamErrorLabel, streamLabel, tierLabel, traceTTFT,
+} from './traceMetrics'
+import { callStatus, callTokens, count, elapsed, modelHopLabels, modelHopStatus, usageFor, usageLabel } from './traceUsage'
 
-const validID = /^[0-9a-f]{32}$/
 const formatTime = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
   minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'UTC',
@@ -21,7 +27,11 @@ const formatTime = new Intl.DateTimeFormat('zh-CN', {
 function Status({ row }) {
   const state = outcome(row)
   const Icon = { pending: Clock3, failed: CircleAlert, ok: CircleCheck, approval: Clock3, closed: X }[state]
-  const result = row.task_status ? taskStatus(row) : (state === 'ok' ? '成功' : '失败')
+  const result = row.task_status
+    ? taskStatus(row)
+    : row.stream_error
+      ? '流式异常'
+      : (state === 'ok' ? '成功' : '失败')
   return <span className={'tr-status tr-' + state}>
     <Icon size={14} aria-hidden />
     {row.status ? result + ' · HTTP ' + row.status : '未完成'}
@@ -52,7 +62,6 @@ function TraceID({ id }) {
   </div>
 }
 
-const reasons = { short: '简短首问', complex: '复杂问题', context: '多轮上下文' }
 const priced = call => Number.isFinite(call.cost_cny)
 const sum = (calls, get) => calls.reduce((total, call) => total + get(call), 0)
 
@@ -70,7 +79,7 @@ function Metrics({ rows }) {
   const known = calls.filter(priced)
   const tokensByTier = tier => {
     const totals = calls.filter(c => c.tier === tier).map(callTokens).filter(n => n != null)
-    return totals.length ? count(totals.reduce((a,b) => a + b)) : '—'
+    return totals.length ? count(totals.reduce((a, b) => a + b)) : '—'
   }
   return <section className="tr-metrics" aria-label="当前列表统计">
     <div><span>成功率 · 已完成 {counted} 条</span>
@@ -100,7 +109,7 @@ function ModelCalls({ calls }) {
     <h2>模型调用明细</h2>
     {calls.map((call, index) => <div key={index} className="tr-call">
       <div className="tr-pair">
-        <b>{call.tier === 'fast' ? '快速模型' : '主模型'} · {reasons[call.reason] ?? '默认路由'}
+        <b>{tierLabel(call.tier)} · {reasonLabel(call.reason)}
           {call.fallback && ' · 回退'}</b>
         <span className={call.ok ? 'tr-ok' : 'tr-failed'}>{callStatus(call)}</span>
       </div>
@@ -127,10 +136,10 @@ function ActivityLog({ trace }) {
   return <>
     {decisions.length > 0 && <section className="tr-calls" aria-label="策略决策">
       <h2>策略决策</h2>
-      {decisions.map((d,i) => <div className="tr-call" key={i}>
+      {decisions.map((d, i) => <div className="tr-call" key={i}>
         <div className="tr-pair">
           <b>{decisionLabel(d)}</b>
-          <span className={{allow:'tr-ok',deny:'tr-failed',require_approval:'tr-pending'}[d.effect]}>{decisionEffect(d)}</span>
+          <span className={{ allow: 'tr-ok', deny: 'tr-failed', require_approval: 'tr-pending' }[d.effect]}>{decisionEffect(d)}</span>
         </div>
         +{elapsed(d.offset_us)} · 耗时 {elapsed(d.duration_us)}
       </div>)}
@@ -138,7 +147,7 @@ function ActivityLog({ trace }) {
     {events.length > 0 && <section className="tr-calls" aria-label="任务执行记录">
       <h2>任务执行记录</h2>
       <ol className="tr-events">
-        {events.map((e,i) => <li key={i} className={eventFailed(e) ? 'tr-failed' : ''}>
+        {events.map((e, i) => <li key={i} className={eventFailed(e) ? 'tr-failed' : ''}>
           <b>{eventLabel(e)}</b>
           <div>
             {e.at && <time dateTime={e.at}>{formatTime.format(new Date(e.at))} UTC</time>}
@@ -162,6 +171,7 @@ function Detail({ trace, owners }) {
   const usage = usageFor([trace])
   const spans = timeline(trace)
   const failed = spans.find(span => !span.ok)
+  const errKind = deriveErrorKind(trace)
   return <article className="tr-detail" aria-label="链路详情">
     <div className="tr-pair">
       <time dateTime={start}>{formatTime.format(new Date(start))} UTC</time>
@@ -170,9 +180,14 @@ function Detail({ trace, owners }) {
     <TraceID key={id} id={id} />
     <div className="tr-summary">
       <div><span>总耗时</span><strong>{status ? elapsed(total) : '—'}</strong></div>
+      <div><span>端到端首答</span><strong>{trace.first_answer_us > 0 ? elapsed(trace.first_answer_us) : '—'}</strong></div>
+      <div><span>入口</span><strong>{entryLabel(trace.entry)}</strong></div>
+      <div><span>传输</span><strong>{streamLabel(trace.stream)}</strong></div>
       <div><span>已记录阶段</span><strong>{spans.length}</strong></div>
       {trace.owner ? <div><span>用户</span><strong>{ownerLabel(owners, trace.owner)}</strong></div> : null}
-      {failed && <div className="tr-failed"><span>失败阶段</span><strong>{failed.label ?? stages[failed.stage] ?? failed.stage}</strong></div>}
+      {errKind && <div className="tr-failed"><span>异常分类</span><strong>{errorKindLabel(errKind)}</strong></div>}
+      {trace.stream_error && <div className="tr-failed"><span>流式异常</span><strong>{streamErrorLabel(trace.stream_error)}</strong></div>}
+      {failed && <div className="tr-failed"><span>失败阶段</span><strong>{failed.label ?? stageLabel(failed.stage)}</strong></div>}
     </div>
     {isTask(trace) && <section className="tr-task" aria-label="任务操作">
       <b>{taskAction(trace)}</b>
@@ -180,13 +195,13 @@ function Detail({ trace, owners }) {
       {hasRetry(trace) && <span>发生重试</span>}
       {hasCompensation(trace) && <span>发生补偿</span>}
     </section>}
-    {(!isTask(trace) || trace.model_calls?.length > 0) && <Usage usage={usage}/>}
+    {(!isTask(trace) || trace.model_calls?.length > 0) && <Usage usage={usage} />}
     {!status && <p className="tr-note">暂时只有开始记录。请求仍在处理，或已中断。请稍后刷新。</p>}
     <div className="tm-switch" role="group" aria-label="链路视图">
-      <button type="button" aria-pressed={view === 'map'} onClick={() => setView('map')}><Network size={15}/>架构图</button>
-      <button type="button" aria-pressed={view === 'time'} onClick={() => setView('time')}><ChartNoAxesGantt size={16}/>执行时间线</button>
+      <button type="button" aria-pressed={view === 'map'} onClick={() => setView('map')}><Network size={15} />架构图</button>
+      <button type="button" aria-pressed={view === 'time'} onClick={() => setView('time')}><ChartNoAxesGantt size={16} />执行时间线</button>
     </div>
-    {view === 'map' ? <TraceMap key={'map-' + id} trace={trace} usage={usage}/> :
+    {view === 'map' ? <TraceMap key={'map-' + id} trace={trace} usage={usage} /> :
       <div className="tr-waterfall">
         {!spans.length && <p className="tr-note">暂无阶段记录</p>}
         <div className="tr-grid tr-axis">
@@ -199,7 +214,7 @@ function Detail({ trace, owners }) {
           const width = span.duration_us / Math.max(1, total) * 100
           return <div key={index} className={'tr-grid tr-stage' + (span.ok ? '' : ' tr-failed')}>
             <div>
-              <b>{span.label ?? stages[span.stage] ?? span.stage}{span.ok ? '' : ' · 失败'}</b>
+              <b>{span.label ?? stageLabel(span.stage)}{span.ok ? '' : ' · 失败'}</b>
               <code>{span.stage}</code>
             </div>
             <svg aria-hidden width="100%" height="14">
@@ -225,24 +240,69 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const [query, setQuery] = useState(readID)
   const [input, setInput] = useState(query)
   const [selected, setSelected] = useState(query)
-  const [filter, setFilter] = useState('')
+  const [pinnedTrace, setPinnedTrace] = useState(null)
+  const [win, setWin] = useState('24h')
+  const [entryFilter, setEntryFilter] = useState('')
   const [ownerFilter, setOwnerFilter] = useState('')
+  const [filter, setFilter] = useState('')
+  const [errorKind, setErrorKind] = useState('')
+  const [stageFilter, setStageFilter] = useState('')
+  const [bucket, setBucket] = useState(null)
+  const [sort, setSort] = useState('recent')
   const [owners, setOwners] = useState([])
   const [rows, setRows] = useState([])
+  const [metrics, setMetrics] = useState(null)
+  const [metricsState, setMetricsState] = useState('loading') // loading | ready | unavailable
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(true)
   const [reload, setReload] = useState(0)
   const detail = useRef(null)
+
   useEffect(() => {
     const control = new AbortController()
-    request('/v1/traces/owners', session, { signal: control.signal })
-      .then(r => r.ok ? r.json() : [])
+    request(buildTraceOwnersURL({ window: win }), session, { signal: control.signal })
+      .then(r => r.headers.get('content-type')?.includes('application/json') ? r.json() : [])
       .then(data => { if (Array.isArray(data) && !control.signal.aborted) setOwners(data) })
       .catch(() => {})
     return () => control.abort()
-  }, [session])
+  }, [session, win, reload])
+
   useEffect(() => {
-    if (query && !validID.test(query)) {
+    const control = new AbortController()
+    async function loadMetrics() {
+      try {
+        const response = await request(buildTraceMetricsURL({ window: win, owner: ownerFilter, entry: entryFilter }), session, {
+          referrerPolicy: 'no-referrer', signal: control.signal,
+        })
+        if (!response.headers.get('content-type')?.includes('application/json')) {
+          if (!control.signal.aborted) { setMetrics(null); setMetricsState('unavailable') }
+          return
+        }
+        const data = await response.json()
+        if (!data || !data.meta || !data.overview) {
+          if (!control.signal.aborted) { setMetrics(null); setMetricsState('unavailable') }
+          return
+        }
+        if (!control.signal.aborted) {
+          setMetrics(data)
+          setMetricsState('ready')
+        }
+      } catch (err) {
+        if (control.signal.aborted) return
+        if (err.status === 401) {
+          onUnauthorized()
+          return
+        }
+        setMetrics(null)
+        setMetricsState('unavailable')
+      }
+    }
+    loadMetrics()
+    return () => control.abort()
+  }, [win, ownerFilter, entryFilter, reload, session, onUnauthorized])
+
+  useEffect(() => {
+    if (query && !VALID_TRACE_ID.test(query)) {
       setBusy(false)
       setError('Trace ID 应为 32 位十六进制字符。')
       return
@@ -252,8 +312,11 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
       setBusy(true)
       setError('')
       try {
-        const suffix = (query ? '?id=' + query : '') + (ownerFilter ? (query ? '&' : '?') + 'owner=' + ownerFilter : '')
-        const response = await request('/v1/traces' + suffix, session, {
+        const url = buildTraceListURL({
+          query, window: win, owner: ownerFilter, entry: entryFilter,
+          filter, errorKind, stage: stageFilter, bucket, sort,
+        })
+        const response = await request(url, session, {
           referrerPolicy: 'no-referrer', signal: control.signal,
         })
         const data = (await response.json()) ?? []
@@ -270,43 +333,100 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     }
     refresh()
     return () => control.abort()
-  }, [query, ownerFilter, reload, session, onUnauthorized])
+  }, [query, win, ownerFilter, entryFilter, filter, errorKind, stageFilter, bucket, sort, reload, session, onUnauthorized])
 
   function search(id) {
-    setSelected(id)
+    const clean = id.trim().toLowerCase()
+    setSelected(clean)
+    setPinnedTrace(null)
     setFilter('')
-    setInput(id)
+    setErrorKind('')
+    setStageFilter('')
+    setBucket(null)
+    setInput(clean)
     setRows([])
-    setQuery(id)
+    setQuery(clean)
     setReload(value => value + 1)
-    window.history.replaceState(null, '', id && validID.test(id) ? '/trace?id=' + id : '/trace')
+    window.history.replaceState(null, '', clean && VALID_TRACE_ID.test(clean) ? '/trace?id=' + clean : '/trace')
+  }
+
+  function changeWindow(nextWin) {
+    setWin(nextWin)
+    setBucket(null)
+    setPinnedTrace(null)
+    setSelected('')
   }
 
   function filterByStatus(value) {
     setFilter(value)
+    setPinnedTrace(null)
     setSelected('')
     window.history.replaceState(null, '', '/trace')
   }
 
   function choose(id) {
     setSelected(id)
+    setPinnedTrace(null)
     window.history.replaceState(null, '', '/trace?id=' + id)
     if (window.matchMedia('(max-width: 800px)').matches) {
       detail.current?.scrollIntoView({ block: 'start' })
     }
   }
 
-  const list = rows.filter(row => {
+  async function openTraceByID(id) {
+    setSelected(id)
+    window.history.replaceState(null, '', '/trace?id=' + id)
+    const hit = rows.find(r => r.trace_id === id)
+    if (hit) {
+      setPinnedTrace(null)
+      detail.current?.scrollIntoView({ block: 'start' })
+      return
+    }
+    try {
+      const response = await request('/v1/traces?id=' + id, session, { referrerPolicy: 'no-referrer' })
+      const data = await response.json()
+      if (Array.isArray(data) && data[0]) {
+        setPinnedTrace(data[0])
+        detail.current?.scrollIntoView({ block: 'start' })
+      }
+    } catch {
+      // keep existing state if direct fetch fails
+    }
+  }
+
+  function clearDrilldowns() {
+    setBucket(null)
+    setErrorKind('')
+    setStageFilter('')
+    setPinnedTrace(null)
+  }
+
+  const filteredRows = rows.filter(row => {
+    if (query) return true
+    if (entryFilter && (row.entry || 'unknown') !== entryFilter) return false
+    if (errorKind && deriveErrorKind(row) !== errorKind) return false
+    if (stageFilter) {
+      const hasStage = stageFilter === 'policy'
+        ? (row.policy_decisions?.length ?? 0) > 0
+        : (row.spans?.some(s => s.stage === stageFilter) ?? false)
+      if (!hasStage) return false
+    }
     if (filter === 'fallback') return row.model_calls?.some(call => call.fallback)
-    if (filter === 'budget') return row.model_calls?.some(call => call.failure === 'budget')
+    if (filter === 'budget') return row.model_calls?.some(call => call.failure === 'budget') || deriveErrorKind(row) === 'budget'
     if (filter === 'task') return isTask(row)
-    if (filter === 'denied') return row.policy_decisions?.some(d => d.effect === 'deny')
+    if (filter === 'denied') return row.policy_decisions?.some(d => d.effect === 'deny') || deriveErrorKind(row) === 'policy_denied'
     if (filter === 'retry') return hasRetry(row)
     if (filter === 'compensation') return hasCompensation(row)
+    if (filter === 'slow') return row.status > 0 && row.duration_us >= 5000000
     return !filter || outcome(row) === filter
   })
-  const current = list.find(row => row.trace_id === selected) ?? list[0]
+
+  const list = sort === 'recent' ? filteredRows : sortTraceRows(filteredRows, sort)
+  const current = (pinnedTrace && pinnedTrace.trace_id === selected)
+    ? pinnedTrace
+    : (list.find(row => row.trace_id === selected) ?? list[0])
   const empty = error || (busy ? '正在读取链路…' : query ? '近 7 天没有这条记录。' : '暂无符合条件的链路。')
+  const hasDrilldown = !!(bucket || errorKind || stageFilter)
 
   return <div className="trace-view">
     <header className="tr-nav">
@@ -316,15 +436,91 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     </header>
     <main>
       <div className="tr-heading">
-        <h1><Activity aria-hidden size={24} />聊天链路</h1>
-        <button type="button" onClick={() => setReload(value => value + 1)} disabled={busy}>
-          <RefreshCw size={15} />{busy ? '加载中' : '刷新'}
-        </button>
+        <h1><Activity aria-hidden size={24} />聊天链路监控</h1>
+        <div className="tr-controls">
+          <div className="tr-seg" role="group" aria-label="时间窗口">
+            {WINDOWS.map(item => (
+              <button
+                key={item.value}
+                type="button"
+                aria-pressed={win === item.value}
+                onClick={() => changeWindow(item.value)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <select aria-label="按入口筛选" value={entryFilter}
+            onChange={e => { setEntryFilter(e.target.value); setSelected(''); setPinnedTrace(null) }}>
+            <option value="">全部入口</option>
+            <option value="chat">对话</option>
+            <option value="scheduled_prompt">定时问答</option>
+            <option value="task_action">任务操作</option>
+            <option value="unknown">历史/未知</option>
+          </select>
+          {owners.length > 0 && (
+            <select aria-label="按用户筛选" value={ownerFilter}
+              onChange={e => { setOwnerFilter(e.target.value); setSelected(''); setPinnedTrace(null) }}>
+              <option value="">全部用户</option>
+              {owners.map(o => <option key={o.id} value={o.id}>
+                {o.login ? '@' + o.login : '#' + o.id}（{o.traces}）
+              </option>)}
+            </select>
+          )}
+          <button type="button" className="tr-refresh" onClick={() => setReload(value => value + 1)} disabled={busy}>
+            <RefreshCw size={15} />{busy ? '加载中' : '刷新'}
+          </button>
+        </div>
       </div>
-      {list.length > 0 && <Metrics rows={list} />}
+
+      {metricsState === 'ready' && metrics && (
+        <TraceDashboard
+          metrics={metrics}
+          activeBucket={bucket}
+          activeErrorKind={errorKind}
+          activeStage={stageFilter}
+          onSelectBucket={next => { setBucket(next); setQuery(''); setInput(''); setPinnedTrace(null); setSelected('') }}
+          onSelectErrorKind={next => { setErrorKind(next); setQuery(''); setInput(''); setPinnedTrace(null); setSelected('') }}
+          onSelectStage={next => { setStageFilter(next); setQuery(''); setInput(''); setPinnedTrace(null); setSelected('') }}
+          onOpenTrace={openTraceByID}
+        />
+      )}
+
+      {metricsState === 'unavailable' && (
+        <>
+          {rows.length > 0 && <p className="tr-degraded" role="status">全窗口聚合接口暂不可用，当前降级展示列表统计。</p>}
+          {list.length > 0 && <Metrics rows={list} />}
+        </>
+      )}
+
+      {hasDrilldown && !query && (
+        <div className="tr-chips" aria-label="当前下钻筛选">
+          <span>列表已下钻：</span>
+          {bucket && (
+            <button type="button" className="tr-chip" onClick={() => setBucket(null)}>
+              时段 {formatBucketRange(bucket.start, bucket.end, metrics?.meta?.bucket_seconds ?? 3600)}
+              <X size={13} aria-hidden />
+            </button>
+          )}
+          {errorKind && (
+            <button type="button" className="tr-chip" onClick={() => setErrorKind('')}>
+              异常 {errorKindLabel(errorKind)}
+              <X size={13} aria-hidden />
+            </button>
+          )}
+          {stageFilter && (
+            <button type="button" className="tr-chip" onClick={() => setStageFilter('')}>
+              阶段 {stageLabel(stageFilter)}
+              <X size={13} aria-hidden />
+            </button>
+          )}
+          <button type="button" className="tr-clear-all" onClick={clearDrilldowns}>清除全部</button>
+        </div>
+      )}
+
       <div className="tr-layout">
         <section className="tr-browser" aria-label="聊天链路列表" aria-busy={busy}>
-          <form onSubmit={e => { e.preventDefault(); search(input.trim().toLowerCase()) }}>
+          <form onSubmit={e => { e.preventDefault(); search(input) }}>
             <Search size={16} aria-hidden />
             <input value={input} onChange={e => setInput(e.target.value)} placeholder="搜索完整 Trace ID"
               autoComplete="off" spellCheck="false" aria-label="搜索完整 Trace ID" />
@@ -332,12 +528,13 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
             <button type="submit" aria-label="搜索" title="搜索"><ArrowRight size={16} /></button>
           </form>
           <div className="tr-pair tr-filters">
-            {query ? <button type="button" onClick={() => search('')}><ArrowLeft size={14} />最近记录</button> :
+            {query ? <button type="button" onClick={() => search('')}><ArrowLeft size={14} />返回列表</button> :
               <select aria-label="筛选链路状态" value={filter} onChange={e => filterByStatus(e.target.value)}>
                 <option value="">全部状态</option>
                 <option value="ok">成功</option>
                 <option value="failed">失败</option>
                 <option value="pending">未完成</option>
+                <option value="slow">慢请求 (≥5s)</option>
                 <option value="task">任务与授权</option>
                 <option value="approval">待审批</option>
                 <option value="closed">已关闭</option>
@@ -347,20 +544,21 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
                 <option value="fallback">发生回退</option>
                 <option value="budget">预算拦截</option>
               </select>}
-            {!query && owners.length > 0 &&
-              <select aria-label="按用户筛选" value={ownerFilter}
-                onChange={e => { setOwnerFilter(e.target.value); setSelected(''); setRows([]) }}>
-                <option value="">全部用户</option>
-                {owners.map(o => <option key={o.id} value={o.id}>
-                  {o.login ? '@' + o.login : '#' + o.id}（{o.traces}）
-                </option>)}
-              </select>}
-            <span>近 7 天 · {query ? '' : '最近 '}{list.length} 条</span>
+            {!query && (
+              <select aria-label="排序方式" value={sort} onChange={e => setSort(e.target.value)}>
+                <option value="recent">最近优先</option>
+                <option value="slowest">最慢优先</option>
+                <option value="ttft_desc">首字最慢</option>
+              </select>
+            )}
+            <span>{query ? '精确查询' : list.length + ' 条'}</span>
           </div>
           <div className="tr-list">
             {list.map(row => {
               const usage = usageFor([row])
-              return <button type="button" key={row.trace_id} aria-current={row === current}
+              const ttft = traceTTFT(row)
+              const errKind = deriveErrorKind(row)
+              return <button type="button" key={row.trace_id} aria-current={row.trace_id === current?.trace_id}
                 onClick={() => choose(row.trace_id)} title={row.trace_id}>
                 <span className="tr-pair"><Status row={row} />
                   <b>{row.status ? elapsed(row.duration_us) : '—'}</b>
@@ -369,8 +567,13 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
                   <code>{row.trace_id.slice(0, 8)}…{row.trace_id.slice(-4)}</code>
                   <time dateTime={row.start}>{formatTime.format(new Date(row.start)).slice(5)} UTC</time>
                 </span>
+                <span className="tr-list-meta">
+                  {row.entry && <span className="tr-tag">{entryLabel(row.entry)}</span>}
+                  {ttft && <span className="tr-tag">{ttft.source === 'first_answer' ? '首答 ' : 'TTFT '}{elapsed(ttft.value)}</span>}
+                  {errKind && <span className="tr-tag tr-tag-err">{errorKindLabel(errKind)}</span>}
+                </span>
                 <span className="tr-list-usage">{isTask(row) ?
-                  [taskAction(row),hasRetry(row) && '重试记录',hasCompensation(row) && '补偿记录'].filter(Boolean).join(' · ') :
+                  [taskAction(row), hasRetry(row) && '重试记录', hasCompensation(row) && '补偿记录'].filter(Boolean).join(' · ') :
                   usage.total == null ? 'Token 未记录' : (usage.estimated ? '≈ ' : '') + count(usage.total) + ' Token'}</span>
                 {row.owner ? <span className="tr-owner">{ownerLabel(owners, row.owner)}</span> : null}
               </button>

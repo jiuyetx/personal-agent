@@ -330,6 +330,8 @@ type modelChunk struct {
 func streamModel(ctx context.Context, reader io.Reader, emit func(string) error) (string, error) {
 	dec := json.NewDecoder(io.LimitReader(reader, 2<<20))
 	var answer strings.Builder
+	seenContent := false
+	pendingBytes := 0
 	for {
 		var part modelChunk
 		if dec.Decode(&part) != nil || part.Error != "" || part.Message.Role != "assistant" {
@@ -342,7 +344,17 @@ func streamModel(ctx context.Context, reader io.Reader, emit func(string) error)
 			if answer.Len()+len(text) > 32<<10 {
 				return "", errModel
 			}
-			observe.Delta(ctx, len(text))
+			if !seenContent {
+				if strings.TrimSpace(text) != "" {
+					seenContent = true
+					observe.Delta(ctx, pendingBytes+len(text))
+					pendingBytes = 0
+				} else {
+					pendingBytes += len(text)
+				}
+			} else {
+				observe.Delta(ctx, len(text))
+			}
 			if err := emit(text); err != nil {
 				return "", err
 			}

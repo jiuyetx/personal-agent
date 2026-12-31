@@ -63,7 +63,7 @@ type taskAction struct {
 }
 
 func (s *server) tasks(w http.ResponseWriter, r *http.Request) {
-	t := &trace{ID: randomID(), Start: time.Now()}
+	t := &trace{ID: randomID(), Start: time.Now(), Entry: traceEntryTaskAction, Stream: traceStreamJSON}
 	write := r.Method == "POST" || r.Method == "DELETE"
 	if write {
 		w.Header().Set("X-Trace-Id", t.ID)
@@ -73,9 +73,13 @@ func (s *server) tasks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var data any
+	var taskErr error
 	defer func() {
 		if recover() != nil {
 			t.Status = 500
+			t.ErrorKind = errorKindInternal
+		} else {
+			t.ErrorKind = classifyError(t, taskErr)
 		}
 		if write {
 			t.Duration = time.Since(t.Start).Microseconds()
@@ -86,7 +90,7 @@ func (s *server) tasks(w http.ResponseWriter, r *http.Request) {
 		reply(w, t.Status, data)
 	}()
 	var owner int64
-	err := t.step("session", func() error {
+	taskErr = t.step("session", func() error {
 		var err error
 		owner, err = s.authorize(r)
 		if err == nil && r.Header.Get("X-Webchat-Session") == "" {
@@ -94,12 +98,13 @@ func (s *server) tasks(w http.ResponseWriter, r *http.Request) {
 		}
 		return err
 	})
-	if err == nil {
+	if taskErr == nil {
+		t.Owner = owner
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		data, err = s.handleTask(ctx, t, owner, w, r)
+		data, taskErr = s.handleTask(ctx, t, owner, w, r)
 	}
-	t.Status = status(err)
+	t.Status = status(taskErr)
 }
 
 func (s *server) handleTask(ctx context.Context, t *trace, owner int64, w http.ResponseWriter, r *http.Request) (any, error) {

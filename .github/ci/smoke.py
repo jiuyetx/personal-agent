@@ -26,7 +26,7 @@ def main():
                   for file in sorted(dist.rglob("*")) if file.is_file() and file != dist / "index.html")
     checks.extend((path, 401, None) for path in (
         "/v1/session", "/v1/conversations", "/v1/timeline", "/v1/followups", "/v1/push", "/v1/traces",
-        "/v1/workflows", "/v1/knowledge", "/v1/workflow-metrics",
+        "/v1/traces/metrics", "/v1/workflows", "/v1/knowledge", "/v1/workflow-metrics",
     ))
     for delay in (0, 3, 6, 12, 24, 45):
         time.sleep(delay)

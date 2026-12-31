@@ -123,7 +123,18 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 	ctx = observe.New(ctx, "web", t.ID, t.Start)
 	defer func() {
 		calls := observe.Snapshot(ctx, 200).Calls
+		keep := false
 		if current, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && current.autonomy {
+			keep = true
+		} else {
+			for _, c := range t.Calls {
+				if c.Reason == "task_plan" || c.Reason == "context_summary" {
+					keep = true
+					break
+				}
+			}
+		}
+		if keep {
 			t.Calls = append(t.Calls, calls...)
 		} else {
 			t.Calls = calls

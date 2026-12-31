@@ -298,17 +298,29 @@ func (s *server) scheduledRevision(ctx context.Context, owner int64, conv string
 
 // runScheduledPrompt executes the prompt through the shared chat pipeline in
 // the task's conversation and commits the resulting turn itself.
-func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64, task schedRow, prompt string, next time.Time, terminal string) error {
+func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64, task schedRow, prompt string, next time.Time, terminal string) (retErr error) {
 	conv := task.Conv
 	scope := scheduledExecution{taskID: task.ID, goalID: conv}
 	ctx = context.WithValue(ctx, scheduledExecutionKey{}, scope)
-	t := &trace{ID: randomID(), Start: time.Now()}
+	t := &trace{
+		ID:     randomID(),
+		Start:  time.Now(),
+		Owner:  owner,
+		Entry:  traceEntryScheduledPrompt,
+		Stream: traceStreamJSON,
+	}
 	if err := s.journal.record(t); err != nil {
 		return err
 	}
 	defer func() {
+		if recover() != nil {
+			t.Status = 500
+			t.ErrorKind = errorKindInternal
+		} else {
+			t.Status = status(retErr)
+			t.ErrorKind = classifyError(t, retErr)
+		}
 		t.Duration = time.Since(t.Start).Microseconds()
-		t.Status = 200
 		if err := s.journal.record(t); err != nil {
 			_ = json.NewEncoder(os.Stderr).Encode(t)
 		}

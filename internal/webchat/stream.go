@@ -111,6 +111,13 @@ type eventStream struct {
 	started  bool
 	mu       sync.Mutex
 	deadline time.Time
+	failed   bool
+}
+
+func (s *eventStream) hasFailed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failed
 }
 
 func (s *eventStream) start(traceID, id string) error {
@@ -139,9 +146,11 @@ func (s *eventStream) write(frame string, optional bool) error {
 			!errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 			return err
 		}
+		s.failed = true
 		return context.Canceled
 	}
 	if err := rc.Flush(); err != nil {
+		s.failed = true
 		return context.Canceled
 	}
 	return nil
@@ -159,13 +168,12 @@ func (s *eventStream) delta(text string) error {
 	return s.event("delta", map[string]string{"text": text})
 }
 
-func (s *eventStream) finish(t *trace, result *chatResult) {
+func (s *eventStream) finish(t *trace, result *chatResult) error {
 	if t.Status != http.StatusOK {
-		_ = s.event("error", map[string]any{"status": t.Status, "trace_id": t.ID})
-		return
+		return s.event("error", map[string]any{"status": t.Status, "trace_id": t.ID})
 	}
 	result.Answer = "" // already delivered in deltas
-	_ = s.event("done", result)
+	return s.event("done", result)
 }
 
 // Cancel the upstream request even if a proxy only reports a disconnect on

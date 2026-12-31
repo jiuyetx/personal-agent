@@ -31,8 +31,12 @@ const hopCodes = {
   request_limit: '请求超过 Ollama 大小限制',
 }
 
+export function hopCodeLabel(code) {
+  return Object.hasOwn(hopCodes, code) ? hopCodes[code] : '未知结果'
+}
+
 export function modelHopStatus(hop) {
-  const label = Object.hasOwn(hopCodes, hop.code) ? hopCodes[hop.code] : '未知结果'
+  const label = hopCodeLabel(hop.code)
   return Number.isInteger(hop.http_status) ? label + ' · HTTP ' + hop.http_status : label
 }
 
@@ -93,13 +97,34 @@ export const stages = {
   validate: '参数校验',
   admission: '并发检查',
   history: '会话准备',
+  context: '上下文整理',
   memory: '读取记忆',
   'memory.remember': '保存记忆',
   'tools.loop': '工具循环',
+  'tools.calendar_retry': '日历核验重试',
   'device.roundtrip': '设备往返',
   'ollama.chat': '模型推理',
   commit: '保存对话',
+  suggestions: '建议生成',
+  'task.plan': '任务识别',
+  'task.create': '创建后台任务',
   'task.render': '生成结果',
   'task.verify': '核验结果',
   'task.compensate': '失败补偿',
+  policy: '权限策略',
+  'tool.google_calendar': '工具 · 日历',
+  'tool.device_events': '工具 · 设备日程',
+  'tool.google_accounts': '工具 · Google 账号',
+  'tool.gmail_search': '工具 · 搜索邮件',
+  'tool.gmail_read': '工具 · 读取邮件',
+  'tool.gmail_digest': '工具 · 邮件摘要',
+  'tool.memory_search': '工具 · 检索记忆',
+  'tool.conversation_search': '工具 · 搜索历史',
+  'tool.knowledge_search': '工具 · 检索资料库',
+  'tool.schedule_list': '工具 · 查看定时任务',
+  'tool.schedule_create': '工具 · 创建定时任务',
+  'tool.device': '工具 · 设备读取',
+  'tool.other': '工具 · 其他',
 }
+
+export const stageLabel = stage => Object.hasOwn(stages, stage) ? stages[stage] : stage

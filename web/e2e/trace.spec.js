@@ -18,7 +18,7 @@ const rows = [
 
 test('operator can compare latency, route, partial cost and legacy traces on mobile', async ({ page }) => {
   await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
-  await page.route('**/v1/traces', r => r.fulfill({ json: rows }))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({ json: rows }))
   await page.goto('/trace')
   const stats = page.getByLabel('当前列表统计')
   await expect(stats).toContainText('66.7%')
@@ -44,8 +44,8 @@ test('operator can compare latency, route, partial cost and legacy traces on mob
 
 test('switching traces keeps only the selected ID and one copy button in the detail', async ({ page }) => {
   await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
-  await page.route('**/v1/traces', r => r.fulfill({ json: rows }))
-  await page.route('**/v1/traces/owners', r => r.fulfill({ json: [] }))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({ json: rows }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({ json: [] }))
   await page.goto('/trace')
   const detail = page.getByLabel('链路详情')
   for (const row of [rows[1], rows[2], rows[0], rows[1]]) {
@@ -63,7 +63,7 @@ test('architecture follows the selected request, reports partial usage and prese
   const success = { ...rows[0], spans }
   const denied = { ...sample, trace_id: 'e'.repeat(32), status: 401, spans: [{...spans[0],ok:false}] }
   await page.route('**/v1/session', r => r.fulfill({json:{session_id:'operator',operator:true}}))
-  await page.route('**/v1/traces', r => r.fulfill({json:[success,denied,...rows.slice(1)]}))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({json:[success,denied,...rows.slice(1)]}))
   await page.goto('/trace')
   const map = page.getByLabel('Personal Agent 架构图')
   const node = key => map.locator('[data-node="'+key+'"]')
@@ -125,7 +125,7 @@ test('nested tools, device errors and direct memory writes highlight only record
   const failure = {...sample, trace_id:'6'.repeat(32), status:502,
     spans:[{...sample.spans[0],ok:false}], model_calls:[call]}
   await page.route('**/v1/session', r => r.fulfill({json:{session_id:'operator',operator:true}}))
-  await page.route('**/v1/traces', r => r.fulfill({json:[device,remember,failure]}))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({json:[device,remember,failure]}))
   await page.goto('/trace')
   const map = page.getByLabel('Personal Agent 架构图')
   const node = key => map.locator('[data-node="'+key+'"]')
@@ -180,7 +180,7 @@ test('task failure, policy, retries and compensation stay distinct from HTTP suc
   const denied = {...pending,trace_id:'4'.repeat(32),task_status:undefined,status:403,
     policy_decisions:[{...decision,effect:'deny',reason:'disabled'}]}
   await page.route('**/v1/session', r => r.fulfill({json:{session_id:'operator',operator:true}}))
-  await page.route('**/v1/traces', r => r.fulfill({json:[failure,pending,denied,rows[2]]}))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({json:[failure,pending,denied,rows[2]]}))
   await page.goto('/trace')
   const stats = page.getByLabel('当前列表统计')
   await expect(stats).toContainText('33.3%')
@@ -245,7 +245,7 @@ test('model hops distinguish relay rejection, Ollama failure and successful fall
     ...call, model_path:{link:hop('connection_refused',50)},
   }]}
   await page.route('**/v1/session', r => r.fulfill({json:{session_id:'operator',operator:true}}))
-  await page.route('**/v1/traces', r => r.fulfill({json:[fallback,failure,closed,rows[2]]}))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({json:[fallback,failure,closed,rows[2]]}))
   await page.setViewportSize({width:320,height:800})
   await page.goto('/trace')
   const map = page.getByLabel('Personal Agent 架构图')
@@ -276,4 +276,174 @@ test('model hops distinguish relay rejection, Ollama failure and successful fall
   await expect(calls).toContainText('连接被拒绝')
   await page.getByTitle(rows[2].trace_id).click()
   for (const key of ['tunnel','relay','ollama']) await expect(node(key)).toHaveAttribute('data-state','idle')
+})
+
+test('full-window metrics dashboard, bucket drill-down, error/slowest jump and 360px mobile layout', async ({ page }) => {
+  const slowID = '1'.repeat(32)
+  const errID = '2'.repeat(32)
+  const remoteID = '9'.repeat(32)
+  const b1Start = '2026-12-10T10:00:00Z'
+  const b1End = '2026-12-10T11:00:00Z'
+  const b2Start = '2026-12-10T11:00:00Z'
+  const b2End = '2026-12-10T12:00:00Z'
+
+  const listRows = [
+    {
+      trace_id: slowID, start: '2026-12-10T10:15:00Z', duration_us: 6200000, status: 200,
+      owner: 1001, entry: 'chat', stream: 'sse', first_answer_us: 450000,
+      spans: [
+        { stage: 'context', offset_us: 0, duration_us: 30000, ok: true },
+        { stage: 'tool.gmail_search', offset_us: 35000, duration_us: 200000, ok: true },
+        { stage: 'ollama.chat', offset_us: 240000, duration_us: 5800000, ok: true },
+        { stage: 'suggestions', offset_us: 6050000, duration_us: 100000, ok: true },
+      ],
+      model_calls: [
+        { tier: 'primary', reason: 'context_summary', offset_us: 5000, duration_us: 25000, ok: true, input_tokens: 40, output_tokens: 15, estimated: false },
+        { tier: 'primary', reason: 'context', offset_us: 250000, duration_us: 2000000, ttft_us: 310000, ok: true, input_tokens: 120, output_tokens: 80, estimated: false, cost_cny: 0.002 },
+      ],
+    },
+    {
+      trace_id: errID, start: '2026-12-10T11:20:00Z', duration_us: 1800000, status: 200,
+      owner: 1002, entry: 'chat', stream: 'sse', stream_error: 'client_disconnected', error_kind: 'stream_failed',
+      spans: [{ stage: 'ollama.chat', offset_us: 1000, duration_us: 1700000, ok: true }],
+    },
+  ]
+  const remoteRow = {
+    trace_id: remoteID, start: '2026-12-10T08:05:00Z', duration_us: 9500000, status: 502,
+    owner: 1002, entry: 'scheduled_prompt', stream: 'json', error_kind: 'upstream',
+    spans: [{ stage: 'ollama.chat', offset_us: 500, duration_us: 9400000, ok: false }],
+  }
+
+  const metricsFixture = win => ({
+    meta: {
+      window: win, from: b1Start, to: b2End, generated_at: b2End,
+      bucket_seconds: 3600, sample_count: 14, malformed_lines: 2, incomplete_count: 1,
+    },
+    overview: {
+      total: 14, completed: 13, ok: 11, errors: 2, error_rate: 2 / 13, incomplete: 1, stream_errors: 1,
+      duration_us: { p50: 850000, p95: 6200000, p99: 9500000, max: 9500000, avg: 1900000, count: 13 },
+      first_answer_us: { p50: 210000, p95: 450000, p99: 450000, max: 450000, count: 10, coverage: 10 / 13 },
+      model_ttft_us: { p50: 150000, p95: 310000, p99: 310000, max: 310000, count: 10, coverage: 10 / 12 },
+      fallback_count: 2, fallback_rate: 2 / 12, budget_blocked_count: 1, policy_denied_count: 0,
+      tokens: {
+        input: 1200, output: 640, total: 1840, actual_calls: 10, estimated_calls: 2,
+        cost_cny: 0.0145, cost_complete: false, effective_output_tok_per_s: 42.5,
+      },
+    },
+    buckets: [
+      { start: b1Start, end: b1End, total: 9, errors: 0, error_rate: 0, p95_duration_us: 6200000, p95_first_answer_us: 450000, p95_ttft_us: 310000, fallback_count: 1, budget_count: 0 },
+      { start: b2Start, end: b2End, total: 5, errors: 2, error_rate: 0.4, p95_duration_us: 9500000, p95_first_answer_us: 280000, p95_ttft_us: 190000, fallback_count: 1, budget_count: 1 },
+    ],
+    breakdowns: {
+      errors: [
+        { kind: 'stream_failed', count: 1, share: 0.5, latest_trace_id: errID },
+        { kind: 'upstream', count: 1, share: 0.5, latest_trace_id: remoteID },
+      ],
+      stages: [
+        { stage: 'ollama.chat', count: 12, error_count: 1, error_rate: 1 / 12, p50_us: 800000, p95_us: 5800000, max_us: 9400000 },
+        { stage: 'tool.gmail_search', count: 3, error_count: 0, error_rate: 0, p50_us: 180000, p95_us: 200000, max_us: 200000 },
+      ],
+      tiers: [
+        { tier: 'primary', calls: 10, error_count: 1, error_rate: 0.1, p50_duration_us: 900000, p95_duration_us: 5800000, p50_ttft_us: 150000, p95_ttft_us: 310000, fallback_count: 2, output_tokens: 600, cost_cny: 0.0145 },
+      ],
+      relay_hops: [
+        { hop: 'link', calls: 12, error_count: 0, error_rate: 0, p95_duration_us: 5900000, top_codes: [] },
+        { hop: 'relay', calls: 12, error_count: 1, error_rate: 1 / 12, p95_duration_us: 2000, top_codes: [{ code: 'model_denied', count: 1 }] },
+        { hop: 'ollama', calls: 11, error_count: 1, error_rate: 1 / 11, p95_duration_us: 5800000, top_codes: [{ code: 'http_error', count: 1 }] },
+      ],
+      entries: [
+        { entry: 'chat', total: 12, errors: 1, error_rate: 1 / 12, p95_duration_us: 6200000 },
+        { entry: 'scheduled_prompt', total: 2, errors: 1, error_rate: 0.5, p95_duration_us: 9500000 },
+      ],
+    },
+    slowest: [
+      { trace_id: remoteID, start: remoteRow.start, entry: 'scheduled_prompt', status: 502, error_kind: 'upstream', duration_us: 9500000, slowest_stage: 'ollama.chat' },
+      { trace_id: slowID, start: listRows[0].start, entry: 'chat', status: 200, duration_us: 6200000, first_answer_us: 450000, max_ttft_us: 310000, slowest_stage: 'ollama.chat' },
+    ],
+    recent_errors: [
+      { trace_id: errID, start: listRows[1].start, entry: 'chat', status: 200, error_kind: 'stream_failed', duration_us: 1800000 },
+    ],
+  })
+
+  const seenListURLs = []
+  const seenMetricsURLs = []
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({
+    json: [{ id: 1001, login: 'alice', traces: 10 }, { id: 1002, login: 'bob', traces: 4 }],
+  }))
+  await page.route(/\/v1\/traces\/metrics(\?|$)/, r => {
+    const u = new URL(r.request().url())
+    seenMetricsURLs.push(u.search)
+    r.fulfill({ json: metricsFixture(u.searchParams.get('window') || '24h') })
+  })
+  await page.route(/\/v1\/traces(\?|$)/, r => {
+    const u = new URL(r.request().url())
+    seenListURLs.push(u.search)
+    if (u.searchParams.get('id') === remoteID) {
+      r.fulfill({ json: [remoteRow] })
+      return
+    }
+    r.fulfill({ json: listRows })
+  })
+
+  await page.goto('/trace')
+
+  // Verify full-window KPI cards & notices
+  const kpis = page.getByLabel('全窗口监控总览')
+  await expect(kpis).toContainText('84.6%')
+  await expect(kpis).toContainText('流式断流 1')
+  await expect(kpis).toContainText('6.200 s')
+  await expect(kpis).toContainText('450.00 ms')
+  await expect(kpis).toContainText('模型 TTFT P95 310.00 ms')
+  await expect(kpis).toContainText('42.5 tok/s')
+  await expect(page.getByText(/当前窗口样本较少（14 条）/)).toBeVisible()
+  await expect(page.getByText(/跳过 2 行格式异常记录/)).toBeVisible()
+
+  // Verify detail shows new fields & TraceMap highlights context/email/feed from recorded stages
+  const detail = page.getByLabel('链路详情')
+  await expect(detail).toContainText('450.00 ms')
+  await expect(detail).toContainText('流式 SSE')
+  await expect(detail).toContainText('上下文摘要')
+  const map = page.getByLabel('Personal Agent 架构图')
+  await expect(map.locator('[data-node="context"]')).toHaveAttribute('data-state', 'hit')
+  await expect(map.locator('[data-node="email"]')).toHaveAttribute('data-state', 'hit')
+  await expect(map.locator('[data-node="feed"]')).toHaveAttribute('data-state', 'hit')
+
+  // Window switching triggers updated metrics & list requests
+  await page.getByRole('group', { name: '时间窗口' }).getByRole('button', { name: '6 小时' }).click()
+  await expect.poll(() => seenMetricsURLs.some(s => s.includes('window=6h'))).toBe(true)
+
+  // Trend chart mode switch + bucket click drill-down
+  await page.getByRole('group', { name: '趋势图指标切换' }).getByRole('button', { name: '首字 P95' }).click()
+  await page.locator(`[data-bucket-start="${b2Start}"]`).click()
+  await expect(page.getByLabel('当前下钻筛选')).toContainText('11:00–12:00 UTC')
+  await expect.poll(() => seenListURLs.some(s => s.includes('from=2026-12-10T11') && s.includes('to=2026-12-10T12'))).toBe(true)
+
+  // Clicking an error kind filters list
+  await page.getByLabel('诊断拆解').getByRole('button', { name: /流式交付失败/ }).click()
+  await expect(page.getByLabel('当前下钻筛选')).toContainText('异常 流式交付失败')
+  await expect(page.locator('.tr-list button')).toHaveCount(1)
+  await expect(page.getByTitle(errID)).toBeVisible()
+  await page.getByRole('button', { name: '清除全部' }).click()
+
+  // Clicking a slowest trace not in current list fetches it directly and shows detail (including scheduled_prompt highlight!)
+  await page.getByLabel('诊断拆解').getByRole('button', { name: /9\.500 s/ }).click()
+  await expect(detail.locator('.tr-id code')).toHaveText([remoteID])
+  await expect(detail).toContainText('定时问答')
+  await expect(detail).toContainText('模型上游异常')
+  await expect(map.locator('[data-node="schedule"]')).toHaveAttribute('data-state', 'fail')
+
+  // Exact Trace ID search must NOT send stale owner or window filters
+  await page.getByLabel('按用户筛选').selectOption('1001')
+  seenListURLs.length = 0
+  await page.getByLabel('搜索完整 Trace ID').fill(remoteID)
+  await page.getByRole('button', { name: '搜索', exact: true }).click()
+  await expect.poll(() => seenListURLs.includes('?id=' + remoteID)).toBe(true)
+  expect(seenListURLs.at(-1)).toBe('?id=' + remoteID)
+  await expect(detail.locator('.tr-id code')).toHaveText([remoteID])
+  await expect(detail.getByRole('button', { name: '复制 Trace ID' })).toHaveCount(1)
+
+  // Check 360px mobile layout has zero horizontal overflow with full dashboard rendered
+  await page.setViewportSize({ width: 360, height: 800 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
 })

@@ -1,7 +1,6 @@
 package webchat
 
 import (
-	"bufio"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -42,17 +41,22 @@ type span struct {
 }
 
 type trace struct {
-	Decisions  []observe.Decision `json:"policy_decisions,omitempty"`
-	Events     []workflow.Event   `json:"task_events,omitempty"`
-	Action     string             `json:"task_action,omitempty"`
-	TaskStatus string             `json:"task_status,omitempty"`
-	Calls      []observe.Call     `json:"model_calls,omitempty"`
-	Owner      int64              `json:"owner,omitempty"`
-	ID         string             `json:"trace_id"`
-	Start      time.Time          `json:"start"`
-	Status     int                `json:"status"` // 0 is a durable admission record without a result yet.
-	Duration   int64              `json:"duration_us"`
-	Spans      []span             `json:"spans"`
+	Decisions   []observe.Decision `json:"policy_decisions,omitempty"`
+	Events      []workflow.Event   `json:"task_events,omitempty"`
+	Action      string             `json:"task_action,omitempty"`
+	TaskStatus  string             `json:"task_status,omitempty"`
+	Calls       []observe.Call     `json:"model_calls,omitempty"`
+	Owner       int64              `json:"owner,omitempty"`
+	ID          string             `json:"trace_id"`
+	Start       time.Time          `json:"start"`
+	Status      int                `json:"status"` // 0 is a durable admission record without a result yet.
+	Duration    int64              `json:"duration_us"`
+	Entry       string             `json:"entry,omitempty"`
+	Stream      string             `json:"stream,omitempty"`
+	FirstAnswer int64              `json:"first_answer_us,omitempty"`
+	StreamError string             `json:"stream_error,omitempty"`
+	ErrorKind   string             `json:"error_kind,omitempty"`
+	Spans       []span             `json:"spans"`
 }
 
 func (t *trace) step(stage string, run func() error) (err error) {
@@ -140,49 +144,29 @@ func (j *journal) record(t *trace) error {
 	return f.Sync()
 }
 
-// Read newest days first, keeping only a bounded recent window per file.
+// Read merged records across the 7-day retention window, using the read-only
+// per-day cache and returning either one exact trace ID or the 100 most recent.
 func recent(dir, id string) ([]trace, error) {
-	var result []trace
 	now := time.Now().UTC()
-	for day := 0; day < retentionDays; day++ {
-		name := filepath.Join(dir, now.AddDate(0, 0, -day).Format(traceFile))
-		f, err := os.Open(name)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		rows := make(map[string]trace)
-		var order []string
-		scan := bufio.NewScanner(f)
-		for scan.Scan() {
-			var t trace
-			if json.Unmarshal(scan.Bytes(), &t) != nil || !validID.MatchString(t.ID) || (id != "" && id != t.ID) {
-				continue
-			}
-			if _, exists := rows[t.ID]; !exists {
-				order = append(order, t.ID)
-				if len(order) > 100 {
-					delete(rows, order[0])
-					order = order[1:]
-				}
-			}
-			rows[t.ID] = t
-		}
-		f.Close()
-		if err := scan.Err(); err != nil {
-			return nil, err
-		}
-		for _, t := range rows {
-			result = append(result, t)
-		}
-		if len(result) >= 100 || id != "" && len(result) > 0 {
-			break
-		}
+	rows, _, err := loadTraces(dir, now.AddDate(0, 0, -(retentionDays-1)), now, true)
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Start.After(result[j].Start) })
-	return result[:min(100, len(result))], nil
+	if id != "" {
+		for _, row := range rows {
+			if row.ID == id {
+				return []trace{row}, nil
+			}
+		}
+		return nil, nil
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if !rows[i].Start.Equal(rows[j].Start) {
+			return rows[i].Start.After(rows[j].Start)
+		}
+		return rows[i].ID < rows[j].ID
+	})
+	return rows[:min(100, len(rows))], nil
 }
 
 //go:embed traces.html

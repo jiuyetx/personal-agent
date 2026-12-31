@@ -251,7 +251,9 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const [sort, setSort] = useState('recent')
   const [owners, setOwners] = useState([])
   const [rows, setRows] = useState([])
-  const [metricsEntry, setMetricsEntry] = useState({ key: '', data: null })
+  const [metricsEntry, setMetricsEntry] = useState({ key: '', reqId: 0, data: null })
+  const [metricsLoading, setMetricsLoading] = useState(true)
+  const [metricsVersion, setMetricsVersion] = useState(0)
   const [metricsState, setMetricsState] = useState('loading') // loading | ready | unavailable
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(true)
@@ -260,9 +262,9 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const openTraceSeq = useRef(0)
   const openTraceAbort = useRef(null)
   const metricsReqSeq = useRef(0)
-  const currentMetricsKey = `${win}|${ownerFilter}|${entryFilter}`
+  const currentMetricsKey = `${win}|${ownerFilter}|${entryFilter}|${reload}|${metricsVersion}|${session?.session_id ?? ''}`
   const metrics = metricsEntry.data
-  const metricsStale = metricsEntry.key !== currentMetricsKey
+  const metricsStale = metricsLoading || metricsEntry.key !== currentMetricsKey || metricsEntry.reqId !== metricsReqSeq.current
 
   useEffect(() => () => {
     openTraceAbort.current?.abort()
@@ -287,6 +289,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     const control = new AbortController()
     const seq = ++metricsReqSeq.current
     const key = currentMetricsKey
+    setMetricsLoading(true)
     async function loadMetrics() {
       try {
         const response = await request(buildTraceMetricsURL({ window: win, owner: ownerFilter, entry: entryFilter }), session, {
@@ -294,7 +297,8 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
         })
         if (!response.headers.get('content-type')?.includes('application/json')) {
           if (!control.signal.aborted && metricsReqSeq.current === seq) {
-            setMetricsEntry({ key, data: null })
+            setMetricsEntry({ key, reqId: seq, data: null })
+            setMetricsLoading(false)
             setMetricsState('unavailable')
           }
           return
@@ -302,14 +306,21 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
         const data = await response.json()
         if (!data || !data.meta || !data.overview) {
           if (!control.signal.aborted && metricsReqSeq.current === seq) {
-            setMetricsEntry({ key, data: null })
+            setMetricsEntry({ key, reqId: seq, data: null })
+            setMetricsLoading(false)
             setMetricsState('unavailable')
           }
           return
         }
         if (!control.signal.aborted && metricsReqSeq.current === seq) {
-          setMetricsEntry({ key, data })
+          setMetricsEntry({ key, reqId: seq, data })
+          setMetricsLoading(false)
           setMetricsState('ready')
+          setBucket(prev => {
+            if (!prev) return null
+            const exists = Array.isArray(data.buckets) && data.buckets.some(b => b.start === prev.start && b.end === prev.end)
+            return exists ? prev : null
+          })
         }
       } catch (err) {
         if (control.signal.aborted || metricsReqSeq.current !== seq) return
@@ -317,7 +328,8 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
           onUnauthorized()
           return
         }
-        setMetricsEntry({ key, data: null })
+        setMetricsEntry({ key, reqId: seq, data: null })
+        setMetricsLoading(false)
         setMetricsState('unavailable')
       }
     }
@@ -385,6 +397,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   function changeWindow(nextWin) {
     resetSelection(true)
     setWin(nextWin)
+    setMetricsVersion(v => v + 1)
     setBucket(null)
     if (query) {
       setQuery('')
@@ -395,6 +408,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   function changeEntry(nextEntry) {
     resetSelection(true)
     setEntryFilter(nextEntry)
+    setMetricsVersion(v => v + 1)
     setBucket(null)
     if (query) {
       setQuery('')
@@ -405,6 +419,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   function changeOwner(nextOwner) {
     resetSelection(true)
     setOwnerFilter(nextOwner)
+    setMetricsVersion(v => v + 1)
     setBucket(null)
     if (query) {
       setQuery('')
@@ -471,14 +486,9 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     const seq = openTraceSeq.current
     setSelected(id)
     window.history.replaceState(null, '', '/trace?id=' + id)
-    if (list.some(r => r.trace_id === id)) {
-      setDirectTarget({ id: '', status: 'idle', trace: null })
-      detail.current?.scrollIntoView({ block: 'start' })
-      return
-    }
-    const rowHit = rows.find(r => r.trace_id === id)
-    if (rowHit) {
-      setDirectTarget({ id, status: 'ready', trace: rowHit })
+    const hit = list.find(r => r.trace_id === id) ?? rows.find(r => r.trace_id === id)
+    if (hit) {
+      setDirectTarget({ id, status: 'ready', trace: hit })
       detail.current?.scrollIntoView({ block: 'start' })
       return
     }

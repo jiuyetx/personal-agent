@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"time"
@@ -62,7 +63,8 @@ func (s *server) traces(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) traceMetrics(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Has("id") {
+	v, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || v.Has("id") {
 		reply(w, 400, nil)
 		return
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -535,7 +536,10 @@ func windowDuration(name string) (time.Duration, bool) {
 }
 
 func parseTraceQuery(r *http.Request, defaultWindow string, now time.Time) (traceQuery, error) {
-	v := r.URL.Query()
+	v, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return traceQuery{}, errInvalid
+	}
 	q := traceQuery{
 		Window: defaultWindow,
 		Sort:   "recent",

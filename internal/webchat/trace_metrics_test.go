@@ -834,6 +834,9 @@ func TestExpertBlindReviewHardening(t *testing.T) {
 		"/v1/traces/metrics?id=" + validHex + "&window=1h",
 		"/v1/traces/metrics?id=" + validHex,
 		"/v1/traces/metrics?id=",
+		"/v1/traces/metrics?id=%ZZ",
+		"/v1/traces?id=%ZZ",
+		"/v1/traces/owners?window=%ZZ",
 	} {
 		if code := request(h, "GET", path, "", op).Code; code != 400 {
 			t.Fatalf("%s returned %d, want 400", path, code)

@@ -701,3 +701,149 @@ test('stale metrics during window switch cannot lock old buckets, missing direct
   await expect(page.getByLabel('链路详情')).toContainText('@' + longLogin)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 })
+
+test('24h->1h->24h bounce and refresh stay stale until latest metrics arrive, and obsolete bucket clears', async ({ page }) => {
+  const bOld24h = { start: '2026-12-09T00:00:00Z', end: '2026-12-09T01:00:00Z', total: 5, errors: 0, error_rate: 0, p95_duration_us: 400000, p95_first_answer_us: 120000, p95_ttft_us: 90000, fallback_count: 0, budget_count: 0 }
+  const bNew24h = { start: '2026-12-10T10:00:00Z', end: '2026-12-10T11:00:00Z', total: 8, errors: 1, error_rate: 0.125, p95_duration_us: 700000, p95_first_answer_us: 160000, p95_ttft_us: 110000, fallback_count: 0, budget_count: 0 }
+  const bRefresh24h = { start: '2026-12-10T11:00:00Z', end: '2026-12-10T12:00:00Z', total: 4, errors: 0, error_rate: 0, p95_duration_us: 300000, p95_first_answer_us: 100000, p95_ttft_us: 80000, fallback_count: 0, budget_count: 0 }
+  const makeMetrics = (win, bucket) => ({
+    meta: { window: win, from: bucket.start, to: bucket.end, generated_at: bucket.end, bucket_seconds: 3600, sample_count: bucket.total, malformed_lines: 0, incomplete_count: 0 },
+    overview: {
+      total: bucket.total, completed: bucket.total, ok: bucket.total - bucket.errors, errors: bucket.errors,
+      error_rate: bucket.error_rate, incomplete: 0, stream_errors: 0,
+      duration_us: { p50: 300000, p95: bucket.p95_duration_us, p99: bucket.p95_duration_us, max: bucket.p95_duration_us, avg: 300000, count: bucket.total },
+      first_answer_us: { p50: 100000, p95: bucket.p95_first_answer_us, p99: bucket.p95_first_answer_us, max: bucket.p95_first_answer_us, count: bucket.total, coverage: 1 },
+      model_ttft_us: { p50: 80000, p95: bucket.p95_ttft_us, p99: bucket.p95_ttft_us, max: bucket.p95_ttft_us, count: bucket.total, coverage: 1 },
+      fallback_count: 0, fallback_rate: 0, budget_blocked_count: 0, policy_denied_count: 0,
+      tokens: { input: 200, output: 100, total: 300, actual_calls: bucket.total, estimated_calls: 0, cost_cny: null, cost_complete: false, effective_output_tok_per_s: 35 },
+    },
+    buckets: [bucket],
+    breakdowns: { errors: [], stages: [], tiers: [], relay_hops: [], entries: [] },
+    slowest: [],
+    recent_errors: [],
+  })
+
+  let count24h = 0
+  let releaseSecond24h
+  const gateSecond24h = new Promise(resolve => { releaseSecond24h = resolve })
+  let releaseRefresh24h
+  const gateRefresh24h = new Promise(resolve => { releaseRefresh24h = resolve })
+  const seenListSearches = []
+
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({ json: [] }))
+  await page.route(/\/v1\/traces\/metrics(\?|$)/, async r => {
+    const win = new URL(r.request().url()).searchParams.get('window') || '24h'
+    if (win === '1h') {
+      // Never resolves before the user bounces back to 24h.
+      await new Promise(() => {})
+    }
+    count24h += 1
+    if (count24h === 1) {
+      await r.fulfill({ json: makeMetrics('24h', bOld24h) })
+      return
+    }
+    if (count24h === 2) {
+      await gateSecond24h
+      await r.fulfill({ json: makeMetrics('24h', bNew24h) })
+      return
+    }
+    await gateRefresh24h
+    await r.fulfill({ json: makeMetrics('24h', bRefresh24h) })
+  })
+  await page.route(/\/v1\/traces(\?|$)/, r => {
+    seenListSearches.push(new URL(r.request().url()).search)
+    r.fulfill({ json: [sample] })
+  })
+
+  await page.goto('/trace')
+  await expect(page.locator(`[data-bucket-start="${bOld24h.start}"]`)).toBeVisible()
+  await expect(page.getByLabel('全窗口可观测面板')).not.toHaveAttribute('aria-busy', 'true')
+
+  // Bounce 24h -> 1h -> 24h before new 24h arrives: old 24h chart must stay stale/unclickable.
+  seenListSearches.length = 0
+  await page.getByRole('group', { name: '时间窗口' }).getByRole('button', { name: '1 小时' }).click()
+  await page.getByRole('group', { name: '时间窗口' }).getByRole('button', { name: '24 小时' }).click()
+  await expect(page.getByLabel('全窗口可观测面板')).toHaveAttribute('aria-busy', 'true')
+  await page.locator(`[data-bucket-start="${bOld24h.start}"]`).click({ force: true })
+  await expect(page.getByLabel('当前下钻筛选')).toHaveCount(0)
+  expect(seenListSearches.some(s => s.includes('2026-12-09'))).toBe(false)
+
+  // Release fresh 24h metrics -> new bucket becomes active and clickable.
+  releaseSecond24h()
+  await expect(page.locator(`[data-bucket-start="${bNew24h.start}"]`)).toBeVisible()
+  await expect(page.getByLabel('全窗口可观测面板')).not.toHaveAttribute('aria-busy', 'true')
+  await page.locator(`[data-bucket-start="${bNew24h.start}"]`).click()
+  await expect(page.getByLabel('当前下钻筛选')).toContainText('10:00–11:00 UTC')
+
+  // Manual refresh: stays stale while in flight, then auto-clears obsolete bucket not in new buckets.
+  await page.getByRole('button', { name: '刷新' }).click()
+  await expect(page.getByLabel('全窗口可观测面板')).toHaveAttribute('aria-busy', 'true')
+  releaseRefresh24h()
+  await expect(page.locator(`[data-bucket-start="${bRefresh24h.start}"]`)).toBeVisible()
+  await expect(page.getByLabel('全窗口可观测面板')).not.toHaveAttribute('aria-busy', 'true')
+  await expect(page.getByLabel('当前下钻筛选')).toHaveCount(0)
+})
+
+test('clicking a Top trace stays pinned across an in-flight bucket list response and preserves URL id', async ({ page }) => {
+  const traceA = { ...sample, trace_id: 'a'.repeat(32), start: '2026-12-10T10:10:00Z', duration_us: 1200000, owner: 1001, entry: 'chat', stream: 'sse' }
+  const traceB = { ...sample, trace_id: 'b'.repeat(32), start: '2026-12-10T11:10:00Z', duration_us: 7700000, owner: 1002, entry: 'chat', stream: 'json' }
+  const bucketA = { start: '2026-12-10T10:00:00Z', end: '2026-12-10T11:00:00Z', total: 1, errors: 0, error_rate: 0, p95_duration_us: 1200000, p95_first_answer_us: 200000, p95_ttft_us: 150000, fallback_count: 0, budget_count: 0 }
+  const metrics = {
+    meta: { window: '24h', from: bucketA.start, to: bucketA.end, generated_at: bucketA.end, bucket_seconds: 3600, sample_count: 2, malformed_lines: 0, incomplete_count: 0 },
+    overview: {
+      total: 2, completed: 2, ok: 2, errors: 0, error_rate: 0, incomplete: 0, stream_errors: 0,
+      duration_us: { p50: 1200000, p95: 7700000, p99: 7700000, max: 7700000, avg: 4450000, count: 2 },
+      first_answer_us: { p50: 200000, p95: 200000, p99: 200000, max: 200000, count: 1, coverage: 0.5 },
+      model_ttft_us: { p50: 150000, p95: 150000, p99: 150000, max: 150000, count: 1, coverage: 0.5 },
+      fallback_count: 0, fallback_rate: 0, budget_blocked_count: 0, policy_denied_count: 0,
+      tokens: { input: 100, output: 50, total: 150, actual_calls: 2, estimated_calls: 0, cost_cny: null, cost_complete: false, effective_output_tok_per_s: 30 },
+    },
+    buckets: [bucketA],
+    breakdowns: { errors: [], stages: [], tiers: [], relay_hops: [], entries: [] },
+    slowest: [
+      { trace_id: traceB.trace_id, start: traceB.start, entry: 'chat', status: 200, duration_us: 7700000, slowest_stage: 'ollama.chat' },
+    ],
+    recent_errors: [],
+  }
+
+  let releaseBucketList
+  const gateBucketList = new Promise(resolve => { releaseBucketList = resolve })
+
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({ json: [] }))
+  await page.route(/\/v1\/traces\/metrics(\?|$)/, r => r.fulfill({ json: metrics }))
+  await page.route(/\/v1\/traces(\?|$)/, async r => {
+    const u = new URL(r.request().url())
+    if (u.searchParams.get('from') === bucketA.start) {
+      await gateBucketList
+      await r.fulfill({ json: [traceA] })
+      return
+    }
+    await r.fulfill({ json: [traceA, traceB] })
+  })
+
+  await page.goto('/trace')
+  await expect(page.locator('.tr-list button')).toHaveCount(2)
+
+  // Click bucketA (holds list request), then immediately click Top traceB while B is still in old list.
+  await page.locator(`[data-bucket-start="${bucketA.start}"]`).click()
+  await page.getByLabel('诊断拆解').getByRole('button', { name: /7\.700 s/ }).click()
+  const detail = page.getByLabel('链路详情')
+  await expect(detail.locator('.tr-id code')).toHaveText([traceB.trace_id])
+  expect(new URL(page.url()).searchParams.get('id')).toBe(traceB.trace_id)
+
+  // Release bucket list response containing only traceA: detail must stay pinned to B and URL must keep ?id=B.
+  releaseBucketList()
+  await expect(page.locator('.tr-list button')).toHaveCount(1)
+  await expect(page.getByTitle(traceA.trace_id)).toBeVisible()
+  await expect(detail.locator('.tr-id code')).toHaveText([traceB.trace_id])
+  expect(new URL(page.url()).searchParams.get('id')).toBe(traceB.trace_id)
+
+  // User explicitly clicks traceA in list -> switches cleanly and updates URL; clearing drill-down clears URL id.
+  await page.getByTitle(traceA.trace_id).click()
+  await expect(detail.locator('.tr-id code')).toHaveText([traceA.trace_id])
+  expect(new URL(page.url()).searchParams.get('id')).toBe(traceA.trace_id)
+  await page.getByRole('button', { name: '清除全部' }).click()
+  expect(new URL(page.url()).searchParams.get('id')).toBeNull()
+})

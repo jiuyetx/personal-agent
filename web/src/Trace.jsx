@@ -186,7 +186,7 @@ function Detail({ trace, owners }) {
       <button type="button" aria-pressed={view === 'map'} onClick={() => setView('map')}><Network size={15}/>架构图</button>
       <button type="button" aria-pressed={view === 'time'} onClick={() => setView('time')}><ChartNoAxesGantt size={16}/>执行时间线</button>
     </div>
-    {view === 'map' ? <TraceMap key={id} trace={trace} usage={usage}/> :
+    {view === 'map' ? <TraceMap key={'map-' + id} trace={trace} usage={usage}/> :
       <div className="tr-waterfall">
         {!spans.length && <p className="tr-note">暂无阶段记录</p>}
         <div className="tr-grid tr-axis">

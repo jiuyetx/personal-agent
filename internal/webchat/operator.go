@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"time"
@@ -45,34 +46,40 @@ func (s *server) operatorOnly(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *server) traces(w http.ResponseWriter, r *http.Request) {
-	var err error
-	id := r.URL.Query().Get("id")
-	if id != "" && !validID.MatchString(id) {
-		reply(w, 400, nil)
+	q, err := parseTraceQuery(r, "7d", time.Now().UTC())
+	if err != nil {
+		reply(w, status(err), nil)
 		return
 	}
-	var filter int64
-	if raw := r.URL.Query().Get("owner"); raw != "" {
-		filter, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || filter <= 0 {
-			reply(w, 400, nil)
-			return
-		}
-	}
-	rows, err := recent(s.journal.dir, id)
-	if err == nil && filter > 0 {
-		kept := rows[:0]
-		for _, row := range rows {
-			if row.Owner == filter {
-				kept = append(kept, row)
-			}
-		}
-		rows = kept
+	rows, _, err := queryTraces(s.journal.dir, q)
+	if err != nil {
+		reply(w, status(err), nil)
+		return
 	}
 	if rows == nil {
 		rows = []trace{}
 	}
-	reply(w, status(err), rows)
+	reply(w, 200, rows)
+}
+
+func (s *server) traceMetrics(w http.ResponseWriter, r *http.Request) {
+	v, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || v.Has("id") {
+		reply(w, 400, nil)
+		return
+	}
+	now := time.Now().UTC()
+	q, err := parseTraceQuery(r, "24h", now)
+	if err != nil {
+		reply(w, status(err), nil)
+		return
+	}
+	rows, malformed, err := loadFilteredTraces(s.journal.dir, q)
+	if err != nil {
+		reply(w, status(err), nil)
+		return
+	}
+	reply(w, 200, computeTraceMetrics(rows, malformed, q, now))
 }
 
 type traceOwner struct {
@@ -85,7 +92,13 @@ type traceOwner struct {
 // can attribute cost and latency per user. Logins resolve through the public
 // GitHub profile API and are cached; failures degrade to the numeric ID.
 func (s *server) traceOwners(w http.ResponseWriter, r *http.Request) {
-	rows, err := recent(s.journal.dir, "")
+	now := time.Now().UTC()
+	q, err := parseTraceQuery(r, "7d", now)
+	if err != nil {
+		reply(w, status(err), nil)
+		return
+	}
+	rows, _, err := loadFilteredTraces(s.journal.dir, q)
 	if err != nil {
 		reply(w, status(err), nil)
 		return

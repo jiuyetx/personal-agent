@@ -197,6 +197,7 @@ func (s *server) routes() http.Handler {
 	}
 	mux.HandleFunc("GET /v1/session", s.withOwner(s.sessionInfo))
 	mux.HandleFunc("GET /v1/traces", s.operatorOnly(s.traces))
+	mux.HandleFunc("GET /v1/traces/metrics", s.operatorOnly(s.traceMetrics))
 	mux.HandleFunc("GET /v1/traces/owners", s.operatorOnly(s.traceOwners))
 	mux.HandleFunc("GET /auth/github", s.auth.login)
 	mux.HandleFunc("GET "+callback, s.auth.finish)
@@ -431,23 +432,49 @@ func (s *server) release(owner int64) {
 	s.mu.Unlock()
 }
 
-func (s *server) chat(w http.ResponseWriter, r *http.Request) {
-	t := &trace{ID: randomID(), Start: time.Now()}
-	w.Header().Set("X-Trace-Id", t.ID)
-	var result *chatResult
-	stream := &eventStream{w: w}
+func finishStreamSafely(stream *eventStream, t *trace, result *chatResult) (err error, panicked bool) {
 	defer func() {
 		if recover() != nil {
+			panicked = true
+		}
+	}()
+	return stream.finish(t, result), false
+}
+
+func (s *server) chat(w http.ResponseWriter, r *http.Request) {
+	t := &trace{ID: randomID(), Start: time.Now(), Entry: traceEntryChat, Stream: traceStreamJSON}
+	w.Header().Set("X-Trace-Id", t.ID)
+	var result *chatResult
+	var runErr error
+	stream := &eventStream{w: w}
+	defer func() {
+		panicked := recover() != nil
+		if panicked {
 			t.Status = 500
+			t.ErrorKind = errorKindInternal
+		}
+		if stream.started {
+			finishErr, finishPanicked := finishStreamSafely(stream, t, result)
+			if finishPanicked {
+				if t.StreamError == "" {
+					t.StreamError = streamErrorWriteFailed
+				}
+				t.ErrorKind = errorKindStreamFailed
+			} else if finishErr != nil && t.StreamError == "" {
+				t.StreamError = streamErrorFor(r.Context(), stream)
+			} else if t.StreamError == "" && (stream.hasFailed() || (t.Status == 504 && r.Context().Err() != nil)) {
+				t.StreamError = streamErrorFor(r.Context(), stream)
+			}
+		}
+		if !panicked && t.ErrorKind == "" {
+			t.ErrorKind = classifyError(t, runErr)
 		}
 		t.Duration = time.Since(t.Start).Microseconds()
 		if err := s.journal.record(t); err != nil {
 			// Preserve the same allow-listed terminal record on disk failure.
 			_ = json.NewEncoder(os.Stderr).Encode(t)
 		}
-		if stream.started {
-			stream.finish(t, result)
-		} else {
+		if !stream.started {
 			reply(w, t.Status, result)
 		}
 	}()
@@ -457,9 +484,8 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	var err error
-	result, err = s.run(ctx, t, w, r, stream)
-	t.Status = status(err)
+	result, runErr = s.run(ctx, t, w, r, stream)
+	t.Status = status(runErr)
 }
 
 func readQuestion(w http.ResponseWriter, r *http.Request, q *question) error {
@@ -602,7 +628,9 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 	var emit func(string) error
 	var events func(string, any) error
 	if wantsStream(r.Header.Get("Accept")) {
+		t.Stream = traceStreamSSE
 		if err := stream.start(t.ID, q.ID); err != nil {
+			t.StreamError = streamErrorFor(r.Context(), stream)
 			return nil, err
 		}
 		var stop func()
@@ -616,7 +644,16 @@ func (s *server) run(ctx context.Context, t *trace, w http.ResponseWriter, r *ht
 		ctx = context.WithValue(ctx, progressKey{}, progress)
 		emit = func(text string) error {
 			progress.report("answering", "")
-			return stream.delta(text)
+			if err := stream.delta(text); err != nil {
+				if t.StreamError == "" {
+					t.StreamError = streamErrorFor(r.Context(), stream)
+				}
+				return err
+			}
+			if t.FirstAnswer == 0 && strings.TrimSpace(text) != "" {
+				t.FirstAnswer = max(1, time.Since(t.Start).Microseconds())
+			}
+			return nil
 		}
 		events = stream.event
 		if timeline != nil {

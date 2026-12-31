@@ -245,8 +245,10 @@ func (s *server) fireScheduled(ctx context.Context, st *store, owner int64, id s
 		return
 	}
 	if row.Kind == schedule.Prompt {
-		// A prompt occupies the owner's single chat slot; when it is busy the
-		// claim simply expires and the task retries on a later tick.
+		// A prompt occupies the owner's single chat slot. Local admission
+		// rejection defers execution without writing a trace (the claim expires
+		// and retries on a later tick). Once admitted, an upstream 429/busy
+		// inside runScheduledPrompt records a 429 trace with error_kind="busy".
 		if err := s.admit(owner); err != nil {
 			return
 		}
@@ -298,17 +300,30 @@ func (s *server) scheduledRevision(ctx context.Context, owner int64, conv string
 
 // runScheduledPrompt executes the prompt through the shared chat pipeline in
 // the task's conversation and commits the resulting turn itself.
-func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64, task schedRow, prompt string, next time.Time, terminal string) error {
+func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64, task schedRow, prompt string, next time.Time, terminal string) (retErr error) {
 	conv := task.Conv
 	scope := scheduledExecution{taskID: task.ID, goalID: conv}
 	ctx = context.WithValue(ctx, scheduledExecutionKey{}, scope)
-	t := &trace{ID: randomID(), Start: time.Now()}
+	t := &trace{
+		ID:     randomID(),
+		Start:  time.Now(),
+		Owner:  owner,
+		Entry:  traceEntryScheduledPrompt,
+		Stream: traceStreamJSON,
+	}
 	if err := s.journal.record(t); err != nil {
 		return err
 	}
 	defer func() {
+		if recover() != nil {
+			t.Status = 500
+			t.ErrorKind = errorKindInternal
+			retErr = errors.New("scheduled prompt panic")
+		} else {
+			t.Status = status(retErr)
+			t.ErrorKind = classifyError(t, retErr)
+		}
 		t.Duration = time.Since(t.Start).Microseconds()
-		t.Status = 200
 		if err := s.journal.record(t); err != nil {
 			_ = json.NewEncoder(os.Stderr).Encode(t)
 		}

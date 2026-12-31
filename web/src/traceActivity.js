@@ -52,7 +52,7 @@ export function eventLabel(e) {
 
 export function outcome(row) {
   if (!row.status) return 'pending'
-  if (row.status >= 400 || row.task_status === 'failed' || row.task_status === 'stale') return 'failed'
+  if (row.status >= 400 || row.task_status === 'failed' || row.task_status === 'stale' || row.stream_error) return 'failed'
   if (row.task_status === 'pending') return 'approval'
   if (['rejected','cancelled','expired'].includes(row.task_status)) return 'closed'
   return 'ok'

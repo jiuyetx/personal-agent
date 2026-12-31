@@ -59,6 +59,20 @@ func TestDecisionAndCost(t *testing.T) {
 	if !b.Estimated || b.Cost != nil || b.Input != 3 || b.Output != 2 || b.Failure != "upstream" {
 		t.Fatal(b)
 	}
+	for input, want := range map[string]string{
+		"task_plan":       "task_plan",
+		"task-plan":       "task_plan",
+		"suggestions":     "suggestions",
+		"context_summary": "context_summary",
+		"goal_plan":       "goal_plan",
+		"goal-plan":       "goal_plan",
+		"interest":        "interest",
+		"private-label":   "context",
+	} {
+		if got := reasonLabel(input); got != want {
+			t.Fatalf("reasonLabel(%q) = %q, want %q", input, got, want)
+		}
+	}
 }
 
 func TestConcurrentLimits(t *testing.T) {

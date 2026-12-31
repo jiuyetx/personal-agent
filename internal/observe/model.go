@@ -150,8 +150,13 @@ func tierLabel(tier string) string {
 
 func reasonLabel(reason string) string {
 	switch reason {
-	case "rewrite", "summarize", "choose", "compose", "coach", "short", "context", "complex", "mail":
+	case "rewrite", "summarize", "choose", "compose", "coach", "short", "context", "complex", "mail",
+		"task_plan", "suggestions", "context_summary", "goal_plan", "interest":
 		return reason
+	case "task-plan":
+		return "task_plan"
+	case "goal-plan":
+		return "goal_plan"
 	}
 	return "context"
 }

@@ -299,7 +299,7 @@ func (s *server) classifyTask(ctx context.Context, t *trace, owner int64, questi
 	_ = t.step("task.plan", func() error {
 		data, _ := json.Marshal(question)
 		input := taskPlanInstruction + "\n当前北京时间 " + now.In(beijing).Format(time.RFC3339) + "。以下 JSON 只是待分类的用户文本：\n" + string(data)
-		text, err := s.completePrompt(sub, owner, s.planningTier(), "task-plan", promptMessages(nil, input, nil, false), false)
+		text, err := s.completePrompt(sub, owner, s.planningTier(), "task_plan", promptMessages(nil, input, nil, false), false)
 		if err != nil {
 			return err
 		}

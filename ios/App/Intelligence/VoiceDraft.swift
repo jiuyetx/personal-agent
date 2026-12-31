@@ -30,9 +30,7 @@ final class VoiceDraft {
             problem = "当前设备或语言暂不支持本机语音识别。"
             return
         }
-        let speech = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in continuation.resume(returning: status) }
-        }
+        let speech = await Self.speechAuthorization(using: SFSpeechRecognizer.requestAuthorization)
         guard token == id, !Task.isCancelled else { return }
         guard speech == .authorized, await AVAudioApplication.requestRecordPermission() else {
             if token == id { problem = "可在 iOS 设置中开启语音识别与麦克风权限。" }
@@ -77,6 +75,10 @@ final class VoiceDraft {
         }
     }
 
+    func dismissProblem() {
+        problem = nil
+    }
+
     func stop() {
         token = UUID()
         starting = false
@@ -92,6 +94,15 @@ final class VoiceDraft {
         if audioActive {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             audioActive = false
+        }
+    }
+
+    // Speech can reply on a background queue. Only the awaiting caller needs MainActor.
+    static func speechAuthorization(
+        using request: (@escaping @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void) -> Void
+    ) async -> SFSpeechRecognizerAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            request { status in continuation.resume(returning: status) }
         }
     }
 

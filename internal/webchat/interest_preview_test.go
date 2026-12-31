@@ -172,13 +172,17 @@ func TestInterestEmptyJobSnapshotIsSuccessful(t *testing.T) {
 }
 
 func TestInterestNoPrivateLinkAddresses(t *testing.T) {
-	for _, s := range []string{"127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "2001:db8::1", "64:ff9b::a00:1"} {
-		ip := netip.MustParseAddr(s)
+	for _, ip := range []netip.Addr{
+		netip.AddrFrom4([4]byte{127, 0, 0, 1}), netip.AddrFrom4([4]byte{10, 0, 0, 1}),
+		netip.AddrFrom4([4]byte{100, 64, 0, 1}), netip.AddrFrom4([4]byte{169, 254, 169, 254}),
+		netip.MustParseAddr("::1"), netip.MustParseAddr("::ffff:7f00:1"),
+		netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("64:ff9b::a00:1"),
+	} {
 		if interestPublicIP(ip) {
-			t.Fatalf("accepted %s", s)
+			t.Fatalf("accepted %s", ip)
 		}
 	}
-	if !interestPublicIP(netip.MustParseAddr("1.1.1.1")) {
+	if !interestPublicIP(netip.AddrFrom4([4]byte{1, 1, 1, 1})) {
 		t.Fatal("public address rejected")
 	}
 }

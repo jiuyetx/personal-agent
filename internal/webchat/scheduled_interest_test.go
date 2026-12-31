@@ -26,14 +26,11 @@ func TestInterestDailyTimeAndNovelty(t *testing.T) {
 		}
 	}
 	p := newInterestProgress()
-	var ready []interestItem
 	for i := 0; i < 4; i++ {
-		id := fmt.Sprint(i)
-		p.Authors[id] = now
-		ready = append(ready, interestItem{topic: "港卡", identity: id, keys: []string{id}})
+		p.Authors[fmt.Sprint(i)] = now
 	}
 	// The group limit also applies when reserving a new author.
-	ready = []interestItem{{topic: "求职", identity: "job1", keys: []string{"1"}}, {topic: "求职", identity: "job2", keys: []string{"2"}}, {topic: "AI 工程", identity: "old1", keys: []string{"3"}}, {topic: "AI 工程", identity: "old2", keys: []string{"4"}}, {topic: "AI 工程", identity: "old3", keys: []string{"5"}}, {topic: "AI 工程", identity: "new", keys: []string{"6"}}}
+	ready := []interestItem{{topic: "求职", identity: "job1", keys: []string{"1"}}, {topic: "求职", identity: "job2", keys: []string{"2"}}, {topic: "AI 工程", identity: "old1", keys: []string{"3"}}, {topic: "AI 工程", identity: "old2", keys: []string{"4"}}, {topic: "AI 工程", identity: "old3", keys: []string{"5"}}, {topic: "AI 工程", identity: "new", keys: []string{"6"}}}
 	for _, id := range []string{"old1", "old2", "old3"} {
 		p.Authors[id] = now
 	}

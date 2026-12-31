@@ -54,8 +54,16 @@ func interestPublicLink(ctx context.Context, raw string) bool {
 }
 
 var interestReserved = func() []netip.Prefix {
-	var prefixes []netip.Prefix
-	for _, cidr := range []string{"0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4", "2001:db8::/32", "2001::/23", "2002::/16", "64:ff9b::/96", "64:ff9b:1::/48", "fc00::/7", "fe80::/10"} {
+	v4 := func(a, b, c, d byte, bits int) netip.Prefix {
+		return netip.PrefixFrom(netip.AddrFrom4([4]byte{a, b, c, d}), bits).Masked()
+	}
+	prefixes := []netip.Prefix{
+		v4(0, 0, 0, 0, 8), v4(100, 64, 0, 0, 10), v4(127, 0, 0, 0, 8),
+		v4(169, 254, 0, 0, 16), v4(192, 0, 0, 0, 24), v4(192, 0, 2, 0, 24),
+		v4(198, 18, 0, 0, 15), v4(198, 51, 100, 0, 24), v4(203, 0, 113, 0, 24),
+		v4(224, 0, 0, 0, 4), v4(240, 0, 0, 0, 4),
+	}
+	for _, cidr := range []string{"2001:db8::/32", "2001::/23", "2002::/16", "64:ff9b::/96", "64:ff9b:1::/48", "fc00::/7", "fe80::/10"} {
 		prefixes = append(prefixes, netip.MustParsePrefix(cidr))
 	}
 	return prefixes

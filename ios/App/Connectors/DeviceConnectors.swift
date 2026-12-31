@@ -78,11 +78,11 @@ final class DeviceConnections {
         guard enabled.contains(kind) else { throw AgentError.unavailable("请先连接\(kind.title)。") }
     }
 
-    func upcoming() throws -> [DeviceItem] {
+    func upcoming(includeSubscribed: Bool = true) throws -> [DeviceItem] {
         try requireAccess(.events)
         let range = AgendaWindow.week()
         let calendars = store.calendars(for: .event).filter {
-            $0.type != .subscription && $0.type != .birthday && !$0.isSubscribed
+            includeSubscribed || ($0.type != .subscription && $0.type != .birthday && !$0.isSubscribed)
         }
         guard !calendars.isEmpty else { return [] }
         let predicate = store.predicateForEvents(withStart: range.start, end: range.end, calendars: calendars)
@@ -202,7 +202,7 @@ final class DeviceConnections {
                 return await Self.activityResult(rows, approve: approveHealth)
             case "device_events":
                 try requireAccess(.events)
-                let rows = try upcoming()
+                let rows = try upcoming(includeSubscribed: false)
                 guard !rows.isEmpty else { return "iPhone calendar: no events in the next seven days." }
                 var lines = ["iPhone calendar, next seven days:"]
                 for item in rows.prefix(15) {

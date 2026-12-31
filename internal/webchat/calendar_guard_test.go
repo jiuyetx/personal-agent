@@ -38,21 +38,33 @@ func TestCalendarClaim(t *testing.T) {
 }
 
 func TestCalendarEvidence(t *testing.T) {
-	used := make(toolEvidence)
-	used.record([]chat.ToolResult{
+	results := []chat.ToolResult{
 		{Call: chat.ToolCall{Name: "google_calendar"}, Output: "error: unknown tool", Failed: true},
 		{Call: chat.ToolCall{Name: "google_calendar"}, Output: "No events in that range."},
 		{Call: chat.ToolCall{Name: "device_events"}, Output: "Device data unavailable: denied"},
 		{Call: chat.ToolCall{Name: "device_events"}, Output: "iPhone calendar: no events in the next seven days."},
 		{Call: chat.ToolCall{Name: "gmail_read"}, Output: "09:30 meeting"},
-	})
-	if !needsCalendarCheck("今日简报", "09:30 会议", used) {
+	}
+	if !needsCalendarCheck("今日简报", "09:30 会议", calendarEvidence(results)) {
 		t.Fatal("mistook mail, empty or failed calendar calls for evidence")
 	}
-	used.record([]chat.ToolResult{{Call: chat.ToolCall{Name: "device_events"}, Output: "iPhone calendar, next seven days:\n- 09:30 meeting"}})
-	used.record([]chat.ToolResult{{Call: chat.ToolCall{Name: "memory_search"}, Output: "some memory"}})
-	if needsCalendarCheck("今日简报", "09:30 会议", used) {
-		t.Fatal("lost calendar evidence across rounds")
+	results = append(results,
+		chat.ToolResult{Call: chat.ToolCall{Name: "device_events"}, Output: "iPhone calendar, next seven days:\n- Dec 31, 2:00 PM Team sync (Work)\n- 12月31日 下午3:00 项目同步 (工作)"},
+		chat.ToolResult{Call: chat.ToolCall{Name: "google_calendar"}, Output: "Google Calendar events:\n- 12-31 09:30 → 12-31 10:00 | 设计评审 @ Room 4"},
+		chat.ToolResult{Call: chat.ToolCall{Name: "memory_search"}, Output: "some memory"},
+	)
+	evidence := calendarEvidence(results)
+	if needsCalendarCheck("今日简报", "### 今日日历\n- **14:00** Team sync\n- 09:30–10:00 设计评审\n- 15:00 项目同步", evidence) {
+		t.Fatal("did not match the calendar rows")
+	}
+	for _, answer := range []string{
+		"09:30 会议：与张丽线上会议",
+		"09:30–10:30 设计评审会议",
+		"### 今日日历\n- 14:00 Team sync\n- 09:30 张丽",
+	} {
+		if !needsCalendarCheck("比较昨天和今天", answer, evidence) {
+			t.Errorf("accepted unrelated calendar data for %q", answer)
+		}
 	}
 }
 
@@ -82,6 +94,7 @@ func TestInferCalendarGuard(t *testing.T) {
 		{name: "background", background: true, rounds: []message{memory, say(ghost), say(ghost)}, retryAt: 3, want: ghost + calendarDisclaimer},
 		{name: "past question", question: "昨天的简报", rounds: []message{say(ghost)}, want: ghost},
 		{name: "calendar in earlier round", rounds: []message{calendar, memory, say(verified)}, want: verified},
+		{name: "unrelated calendar event still retries", rounds: []message{calendar, say(ghost), say(ghost)}, retryAt: 3, want: ghost + calendarDisclaimer},
 		{name: "device verifies", device: true, rounds: []message{call("device_events", "{}"), say(verified)}, want: verified},
 		{name: "retry verifies", rounds: []message{say(ghost), calendar, say(verified)}, retryAt: 2, want: verified},
 		{name: "retry cannot repeat write", question: "请记住我喜欢绿茶，给我今日简报", rounds: []message{save, say(ghost), save, say(noData)}, retryAt: 3, want: noData},

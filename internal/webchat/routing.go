@@ -266,10 +266,8 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		tools[i] = t.tracedTool(tools[i])
 	}
 	var lastResults []chat.ToolResult
-	used := make(toolEvidence)
 	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
 		lastResults = tr.Results
-		used.record(tr.Results)
 		messages := append([]message{}, base...)
 		messages = append(messages, toolMessages(tr.Results)...)
 		payload := map[string]any{"model": s.model.model, "messages": messages, "stream": false, "think": false, "options": map[string]int{"num_predict": 2048}}
@@ -309,13 +307,21 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			return receipt, nil
 		}
 	}
-	if err == nil && needsCalendarCheck(q, answer, used) {
+	evidence := calendarEvidence(lastResults)
+	if err == nil && needsCalendarCheck(q, answer, evidence) {
 		// Carry forward the original results. Never repeat a write, request
 		// HealthKit approval again, or expand this turn's tool permissions.
 		base = calendarRetryMessages(base, lastResults)
-		agent.Tools = slices.DeleteFunc(tools, func(tool chat.Tool) bool {
-			return !tool.ReadOnly || tool.Name == "device_activity" || tool.Name == "device_reminders"
+		agent.Tools = slices.DeleteFunc(slices.Clone(tools), func(tool chat.Tool) bool {
+			return !tool.ReadOnly || tool.Name != "google_calendar" && tool.Name != "device_events"
 		})
+		// A relay tool round needs an offered tool or an existing tool exchange.
+		// With neither, retain the available read-only tools for a bounded rewrite.
+		if len(agent.Tools) == 0 && len(lastResults) == 0 {
+			agent.Tools = slices.DeleteFunc(tools, func(tool chat.Tool) bool {
+				return !tool.ReadOnly || tool.Name == "device_activity" || tool.Name == "device_reminders"
+			})
+		}
 		agent.MaxRounds = 1
 		var revised string
 		retryErr := t.step("tools.calendar_retry", func() error {
@@ -331,7 +337,7 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		}
 		// Even a calendar lookup during a failed retry cannot substantiate
 		// the original answer, which was generated before that lookup.
-		if retryErr != nil || needsCalendarCheck(q, answer, used) {
+		if retryErr != nil || needsCalendarCheck(q, answer, append(evidence, calendarEvidence(lastResults)...)) {
 			answer += calendarDisclaimer
 		}
 	}

@@ -107,30 +107,38 @@ def migration_target(dsn):
 
 
 def webchat_target():
-    # The service keeps its DSN in Environment= or EnvironmentFile= entries.
+    # Do not guess systemd override order. Accept exactly one explicit
+    # assignment across Environment and all environment files.
     values = []
     env = systemctl("show", "-p", "Environment", "--value", service=WEB_SERVICE)
     files = systemctl("show", "-p", "EnvironmentFiles", "--value", service=WEB_SERVICE)
-    for token in files.split():
-        path = token.split("(", 1)[0].lstrip("-")
-        try:
-            values.append(Path(path).read_text())
-        except OSError:
-            pass
-    values.insert(0, env)
-    for text in values:
-        match = re.search(r"WEBCHAT_DATABASE_URL=(\"[^\"]*\"|'[^']*'|\S+)", text)
-        if not match:
-            continue
-        dsn = match[1].strip("\"'")
-        return migration_target(dsn)
-    raise RuntimeError("webchat database name not found")
+    try:
+        for token in shlex.split(env):
+            if token.startswith("WEBCHAT_DATABASE_URL="):
+                values.append(token.split("=", 1)[1])
+        for token in shlex.split(files):
+            path = token.split("(", 1)[0].lstrip("-")
+            for line in Path(path).read_text().splitlines():
+                line = line.strip()
+                if not line or line.startswith(("#", ";")):
+                    continue
+                if re.match(r"^WEBCHAT_DATABASE_URL\s*=", line):
+                    key, value = line.split("=", 1)
+                    parts = shlex.split(value, comments=False)
+                    if key.strip() != "WEBCHAT_DATABASE_URL" or len(parts) != 1:
+                        raise ValueError("ambiguous configuration")
+                    values.append(parts[0])
+    except (OSError, ValueError):
+        raise RuntimeError("invalid webchat configuration") from None
+    if len(values) != 1:
+        raise RuntimeError("ambiguous webchat database target")
+    return migration_target(values[0])
 
 
-def migrate_webchat():
+def migrate_webchat(target=None):
     # The embedded migrations need the superuser; the service role has no DDL.
     # postgres peer-authenticates over the local socket as the postgres OS user.
-    db, port = webchat_target()
+    db, port = target if target is not None else webchat_target()
     result = subprocess.run(
         ["runuser", "-u", "postgres", "--", str(WEBCHAT), "migrate", "--db", db, "--port", port],
         check=False, timeout=120, stdout=subprocess.PIPE,
@@ -189,14 +197,25 @@ def release():
                 if mode == "deploy-webchat":
                     if not compatible_webchat(candidate):
                         raise RuntimeError("incompatible webchat candidate")
+                    target = webchat_target()
                     # Stop the sole writer before changing executable or schema.
                     systemctl("stop", service=WEB_SERVICE)
-                backup.unlink(missing_ok=True)
-                os.link(exe, backup)
+                backup_tmp = Path(str(backup) + ".link")
+                backup_tmp.unlink(missing_ok=True)
+                try:
+                    os.link(exe, backup_tmp)
+                    os.replace(backup_tmp, backup)
+                except Exception:
+                    backup_tmp.unlink(missing_ok=True)
+                    try:
+                        activate()
+                    except Exception:
+                        pass
+                    raise RuntimeError("backup failed; previous service restart attempted") from None
                 try:
                     os.replace(candidate, exe)
                     if mode == "deploy-webchat":
-                        migrate_webchat()
+                        migrate_webchat(target)
                     activate()
                 except Exception:
                     if mode == "deploy-webchat":
@@ -208,8 +227,12 @@ def release():
                     os.replace(backup, exe)
                     if mode == "deploy-webchat":
                         # Restore its whole schema before allowing it to run.
-                        migrate_webchat()
-                    activate()
+                        migrate_webchat(target)
+                    try:
+                        activate()
+                    except Exception:
+                        systemctl("stop", service=service)
+                        raise RuntimeError("recovery failed; service stopped") from None
                     raise RuntimeError("previous executable restored") from None
             print(mode, checksum, "OK", flush=True)
         finally:

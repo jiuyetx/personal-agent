@@ -170,6 +170,7 @@ func TestIsolatedPostgres(t *testing.T) {
 	t.Run("TimelineLive", func(t *testing.T) { checkTimelineLive(t, db) })
 	t.Run("ScheduledBrief", func(t *testing.T) { checkScheduledBrief(t, db) })
 	t.Run("InterestReauditDelivery", func(t *testing.T) { checkInterestReauditDelivery(t, db) })
+	t.Run("InterestDirectedDelivery", func(t *testing.T) { checkInterestDirectedDelivery(t, db) })
 	t.Run("ScheduledInterest", func(t *testing.T) {
 		parallel, err := openStore(t.Context(), strings.Replace(runtimeDSN, "pool_max_conns=1", "pool_max_conns=4", 1), key)
 		if err != nil {

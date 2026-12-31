@@ -3,11 +3,13 @@ package webchat
 import (
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Each English translation is a fixed, deliberately narrow proposition.
-// All patterns have to match one source sentence, so a model cannot add
-// numbers, dates, product names or other unsupported details.
+// All patterns have to match one complete source sentence, so a model cannot
+// add numbers, dates, product names or other unsupported details.
 type interestClaim struct {
 	id, chinese, action string
 	patterns            []*regexp.Regexp
@@ -31,65 +33,147 @@ var interestClaims = []interestClaim{
 	{"agent_benchmark", "文章给出了智能体基准测试的量化结果", "可先核对评测任务和对照版本", claimPatterns(`\b(agent|agents|agentic)\b`, `\b(benchmark|benchmarks)\b`, `\b(achieved|scored|scores?|results?)\b`, `[0-9]+(?:\.[0-9]+)?\s*%`)},
 }
 
-var interestUncertainClaim = regexp.MustCompile(`(?i)\b(no|not|never|cannot|can.t|could|might|may|would|should|will|future|planned|proposed|wish|hypothetical|fail(?:s|ed|ing)?|lack(?:s|ed|ing)?|unable|without|doesn.t|don.t|isn.t|aren.t|won.t|didn.t|hasn.t|haven.t|unavailable|unless|instead)\b`)
-var interestEnglishSentences = regexp.MustCompile(`(?:[.!]\s+|\n+)`)
+var interestUncertainClaim = regexp.MustCompile(`(?i)\b(?:no|not|never|cannot|can't|can.t|could|couldn.t|might|may|would|wouldn.t|should|shouldn.t|must|mustn.t|will|ain.t|future|planned|propose[sd]?|proposal|wish|hypothetical|fail(?:s|ed|ing)?|lack(?:s|ed|ing)?|unable|without|doesn.t|don.t|isn.t|aren.t|won.t|didn.t|hasn.t|haven.t|unavailable|unless|instead|yet to|not yet|refuse[sd]?|refusing|reject(?:s|ed|ing)?|impossible|unlikely|unclear|unknown|expected|expecting|going to|gonna|upcoming|eventually|soon|later|roadmap|tentative|maybe|perhaps|possibly|potentially|aims? to|intends? to|plans? to|seeks? to|needs? to)\b`)
 var interestCodeReview = regexp.MustCompile(`(?i)code review`)
 var interestAgentWebUI = regexp.MustCompile(`(?i)(web (ui|interface).*agent|agent.*web (ui|interface))`)
 
-func checkedInterestClaim(id, evidence, body string) (interestClaim, bool) {
-	if len([]rune(evidence)) < 15 || len([]rune(evidence)) > 220 || !strings.Contains(body, evidence) || unsafeInterest(evidence) || interestUncertainClaim.MatchString(evidence) || strings.ContainsAny(evidence, "?？") {
-		return interestClaim{}, false
+type interestSentence struct {
+	text     string
+	complete bool
+}
+
+// Sentence boundaries are terminal punctuation or a bare newline. A newline
+// after punctuation is consumed as whitespace, while a newline without
+// punctuation starts a new fragment that is only complete if it later ends
+// with terminal punctuation. This keeps cross-line qualifiers attached to the
+// claim they modify instead of letting a truncated quote look affirmative.
+func interestSentenceList(body string) []interestSentence {
+	var out []interestSentence
+	start := 0
+	flush := func(end int, complete bool) {
+		if s := strings.TrimSpace(body[start:end]); s != "" {
+			out = append(out, interestSentence{text: s, complete: complete})
+		}
 	}
-	for _, c := range interestClaims {
-		if c.id != id {
+	for i := 0; i < len(body); {
+		r, size := utf8.DecodeRuneInString(body[i:])
+		boundary, complete, end := false, false, i
+		if r == '\n' {
+			boundary = true
+		} else if r == '.' || r == '!' || r == '?' {
+			j := i + size
+			for j < len(body) {
+				q, qs := utf8.DecodeRuneInString(body[j:])
+				if !strings.ContainsRune("\"'”’)]}»", q) {
+					break
+				}
+				j += qs
+			}
+			if j >= len(body) || unicode.IsSpace(rune(body[j])) {
+				boundary, complete, end = true, true, j
+			}
+		}
+		if !boundary {
+			i += size
 			continue
 		}
-		if c.id == "code_review_agent" && !interestCodeReview.MatchString(clipRunes(body, 300)) {
-			return interestClaim{}, false
-		}
-		if c.id == "session_resume" && !interestAgentWebUI.MatchString(clipRunes(body, 250)) {
-			return interestClaim{}, false
-		}
-		for _, p := range c.patterns {
-			if !p.MatchString(evidence) {
-				return interestClaim{}, false
-			}
-		}
-		wholeSentence := false
-		for _, sentence := range interestEnglishSentences.Split(body, -1) {
-			if strings.TrimSpace(sentence) == evidence {
-				// A trailing fragment is not a complete source sentence.
-				if strings.HasSuffix(evidence, ".") || strings.HasSuffix(evidence, "!") {
-					wholeSentence = true
-				}
-				for from := 0; from < len(body); {
-					i := strings.Index(body[from:], evidence)
-					if i < 0 {
-						break
-					}
-					end := from + i + len(evidence)
-					if end < len(body) && strings.ContainsRune(".!\n", rune(body[end])) {
-						wholeSentence = true
-						break
-					}
-					from = end
-				}
+		flush(end, complete)
+		next := end
+		for next < len(body) {
+			rr, rs := utf8.DecodeRuneInString(body[next:])
+			if !unicode.IsSpace(rr) {
 				break
 			}
+			next += rs
 		}
-		if !wholeSentence {
-			return interestClaim{}, false
+		start, i = next, next
+	}
+	flush(len(body), false)
+	return out
+}
+
+func interestFirstEnglishSentence(v string) string {
+	for _, sentence := range interestSentenceList(v) {
+		return sentence.text
+	}
+	return ""
+}
+
+func interestCanonicalClaimText(v string) string {
+	v = strings.TrimSpace(v)
+	if n := len(v); n > 0 {
+		if r, size := utf8.DecodeLastRuneInString(v); r == '.' || r == '!' || r == '?' {
+			v = strings.TrimSpace(v[:n-size])
 		}
-		return c, true
+	}
+	return strings.Join(strings.Fields(v), " ")
+}
+
+func interestClaimContextSafe(sentences []interestSentence, index int) bool {
+	lo := max(0, index-1)
+	hi := min(len(sentences), index+2)
+	for i := lo; i < hi; i++ {
+		if interestUncertainClaim.MatchString(sentences[i].text) {
+			return false
+		}
+	}
+	return true
+}
+
+func interestClaimSentenceMatches(c interestClaim, evidence, body string) bool {
+	if c.id == "code_review_agent" && !interestCodeReview.MatchString(clipRunes(body, 300)) {
+		return false
+	}
+	if c.id == "session_resume" && !interestAgentWebUI.MatchString(clipRunes(body, 250)) {
+		return false
+	}
+	for _, p := range c.patterns {
+		if !p.MatchString(evidence) {
+			return false
+		}
+	}
+	return true
+}
+
+func checkedInterestClaim(id, evidence, body string) (interestClaim, bool) {
+	evidence = strings.TrimSpace(evidence)
+	if len([]rune(evidence)) < 15 || len([]rune(evidence)) > 220 ||
+		strings.ContainsAny(evidence, "?？") || strings.Contains(evidence, "…") || strings.Contains(evidence, "...") ||
+		!strings.Contains(body, evidence) || unsafeInterest(evidence) || unsafeInterest(body) ||
+		interestUncertainClaim.MatchString(evidence) {
+		return interestClaim{}, false
+	}
+	want := interestCanonicalClaimText(evidence)
+	sentences := interestSentenceList(body)
+	for i, sentence := range sentences {
+		if !sentence.complete || interestCanonicalClaimText(sentence.text) != want || !interestClaimContextSafe(sentences, i) {
+			continue
+		}
+		for _, c := range interestClaims {
+			if c.id == id && interestClaimSentenceMatches(c, evidence, body) {
+				return c, true
+			}
+		}
 	}
 	return interestClaim{}, false
 }
+
 func ruleInterestClaim(body string) (interestClaim, string, bool) {
-	for _, sentence := range interestEnglishSentences.Split(body, -1) {
-		sentence = strings.TrimSpace(sentence)
+	sentences := interestSentenceList(body)
+	bodyUnsafe := unsafeInterest(body)
+	for i, sentence := range sentences {
+		if !sentence.complete || !interestClaimContextSafe(sentences, i) {
+			continue
+		}
+		evidence := sentence.text
+		if len([]rune(evidence)) < 15 || len([]rune(evidence)) > 220 ||
+			strings.ContainsAny(evidence, "?？") || strings.Contains(evidence, "…") || strings.Contains(evidence, "...") ||
+			unsafeInterest(evidence) || bodyUnsafe {
+			continue
+		}
 		for _, c := range interestClaims {
-			if claim, ok := checkedInterestClaim(c.id, sentence, body); ok {
-				return claim, sentence, true
+			if interestClaimSentenceMatches(c, evidence, body) {
+				return c, evidence, true
 			}
 		}
 	}

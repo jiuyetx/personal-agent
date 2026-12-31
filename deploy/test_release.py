@@ -38,7 +38,7 @@ class ReleaseTest(unittest.TestCase):
             with (patch.multiple(receiver, ROOT=root, EXE=root / "agent", BACKUP=root / "agent.previous",
                                  WEBCHAT=root / "webchat", restart_webchat=restart if web else Mock(),
                                  restart=Mock() if web else restart, migrate_webchat=migrate,
-                                 compatible_webchat=Mock(return_value=True),
+                                 compatible_webchat=Mock(return_value=True), webchat_target=Mock(return_value=("pa_webchat", "5432")),
                                  systemctl=Mock(side_effect=identity + [""] * 4)),
                   patch.object(receiver.sys, "stdin", Mock(buffer=packet(mode))),
                   patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
@@ -78,7 +78,7 @@ class ReleaseTest(unittest.TestCase):
             ctl = Mock(side_effect=["pa_webchat", "simple", ""])
             restart, migrate = Mock(), Mock()
             with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
-                                 compatible_webchat=Mock(return_value=False),
+                                 compatible_webchat=Mock(return_value=False), webchat_target=Mock(return_value=("pa_webchat", "5432")),
                                  migrate_webchat=migrate, restart_webchat=restart),
                   patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
                   patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
@@ -98,7 +98,7 @@ class ReleaseTest(unittest.TestCase):
             restart, migrate = Mock(), Mock(side_effect=RuntimeError("migration failure"))
             ctl = Mock(side_effect=["pa_webchat", "simple", "", "", ""])
             with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
-                                 compatible_webchat=Mock(side_effect=[True, False]),
+                                 compatible_webchat=Mock(side_effect=[True, False]), webchat_target=Mock(return_value=("pa_webchat", "5432")),
                                  migrate_webchat=migrate, restart_webchat=restart),
                   patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
                   patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
@@ -119,7 +119,7 @@ class ReleaseTest(unittest.TestCase):
             migrate = Mock(side_effect=[RuntimeError("candidate"), RuntimeError("recovery")])
             ctl = Mock(side_effect=["pa_webchat", "simple", "", "", ""])
             with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
-                                 compatible_webchat=Mock(return_value=True),
+                                 compatible_webchat=Mock(return_value=True), webchat_target=Mock(return_value=("pa_webchat", "5432")),
                                  migrate_webchat=migrate, restart_webchat=restart),
                   patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
                   patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
@@ -130,6 +130,26 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(migrate.call_count, 2)
             restart.assert_not_called()
 
+    def test_backup_failure_restarts_unchanged_webchat(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            agent = root / "webchat"
+            agent.write_bytes(b"old")
+            restart, migrate = Mock(), Mock()
+            ctl = Mock(side_effect=["pa_webchat", "simple", "", ""])
+            with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
+                                 compatible_webchat=Mock(return_value=True), webchat_target=Mock(return_value=("pa_webchat", "5432")),
+                                 migrate_webchat=migrate, restart_webchat=restart),
+                  patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
+                  patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
+                ops.umask = Mock()
+                ops.link = Mock(side_effect=OSError("link failed"))
+                with self.assertRaisesRegex(RuntimeError, "backup failed"):
+                    receiver.release()
+            self.assertEqual(agent.read_bytes(), b"old")
+            restart.assert_called_once()
+            migrate.assert_not_called()
+
     def test_failed_health_and_stop_never_swaps_old_under_running_candidate(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -138,7 +158,7 @@ class ReleaseTest(unittest.TestCase):
             restart, migrate = Mock(side_effect=RuntimeError("health")), Mock()
             ctl = Mock(side_effect=["pa_webchat", "simple", "", "", RuntimeError("stop failed")])
             with (patch.multiple(receiver, ROOT=root, WEBCHAT=agent, systemctl=ctl,
-                                 compatible_webchat=Mock(return_value=True),
+                                 compatible_webchat=Mock(return_value=True), webchat_target=Mock(return_value=("pa_webchat", "5432")),
                                  migrate_webchat=migrate, restart_webchat=restart),
                   patch.object(receiver.sys, "stdin", Mock(buffer=packet(b"deploy-webchat"))),
                   patch.object(receiver, "signal"), patch.object(receiver, "os", wraps=receiver.os) as ops):
@@ -170,6 +190,22 @@ class ReleaseTest(unittest.TestCase):
                     "postgres:///pa_webchat?port=other", "dbname=pa_webchat-test"):
             with self.assertRaises(ValueError):
                 receiver.migration_target(dsn)
+
+    def test_webchat_target_requires_one_effective_assignment(self):
+        with tempfile.TemporaryDirectory() as d:
+            envfile = Path(d) / "webchat.env"
+            envfile.write_text('# WEBCHAT_DATABASE_URL=dbname=pa_webchat_commented\n'
+                               'WEBCHAT_DATABASE_URL=dbname=pa_webchat_first\n'
+                               'WEBCHAT_DATABASE_URL=dbname=pa_webchat_stale\n')
+            with patch.object(receiver, "systemctl", Mock(side_effect=["", str(envfile)])):
+                with self.assertRaisesRegex(RuntimeError, "ambiguous webchat database target"):
+                    receiver.webchat_target()
+            envfile.write_text('WEBCHAT_DATABASE_URL="dbname=pa_webchat_test port=55432"\n')
+            with patch.object(receiver, "systemctl", Mock(side_effect=["", str(envfile)])):
+                self.assertEqual(receiver.webchat_target(), ("pa_webchat_test", "55432"))
+            with patch.object(receiver, "systemctl", Mock(side_effect=['WEBCHAT_DATABASE_URL=dbname=pa_webchat_env', str(envfile)])):
+                with self.assertRaisesRegex(RuntimeError, "ambiguous webchat database target"):
+                    receiver.webchat_target()
 
     def test_migrate_forwards_only_database_and_port(self):
         env = 'WEBCHAT_DATABASE_URL="host=/var/run/postgresql port=55432 user=pa_webchat dbname=pa_webchat"'

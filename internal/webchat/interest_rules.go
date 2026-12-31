@@ -10,8 +10,10 @@ import (
 )
 
 var (
-	political                 = regexp.MustCompile(`(?i)政治|政党|选举|竞选|候选人|当选|(?:政治|选举|政党).{0,8}投票|投票.{0,8}(?:选举|政党|候选)|选民|市长|州长|国民党|拉票|罢免|修宪|重新掌权|外交部|在野党|执政党|内阁|总统|首相|总理|党派|党政|政府|中共|共产党|国会|议会|民进党|民主党|共和党|川普|特朗普|拜登|习近平|台海|台独|制裁|战争|军方|军事|俄乌|加沙|巴以|\b(politic\w*|elections?|president\w*|prime minister|ruling party|vote|voting|mayor|parliament\w*|trump|biden|putin|democrats?|republicans?|government|military|geopolitic\w*|war|campaigning|sanctions?)\b`)
+	political                 = regexp.MustCompile(`(?i)政治|政党|选举|竞选|候选人|当选|选民|市长|州长|国民党|民进党|民主党|共和党|工党|拉票|罢免|修宪|重新掌权|外交部|在野党|执政党|执政|政权|大选|内阁|总统|首相|总理|党派|党政|政府|中共|共产党|国会|议会|川普|特朗普|拜登|习近平|台海|台独|制裁|战争|军方|军事|俄乌|加沙|巴以|助选|辅选|选战|竞选团队|组阁|弹劾|公投|议员|政坛|政局|投票支持|投票给|为.{0,12}党.{0,8}投票|赢得.{0,12}(?:大选|选举|政权|政府)|组建.{0,12}(?:新政权|政府|内阁)|\b(politic\w*|elections?|president\w*|prime minister|ruling party|mayor|parliament\w*|trump|biden|putin|democrats?|republicans?|government|military|geopolitic\w*|war|campaigning|sanctions?|labour party|conservative party|senate|congress|impeach\w*|referendum|electoral|ballot)\b`)
+	politicalContext          = regexp.MustCompile(`(?i)(?:投票|拉票|助选|辅选|竞选|参选|当选|胜选|败选).{0,24}(?:党|候选人|选举|大选|政权|政府|议席|席位|总统|首相|总理|市长|州长|议员|公投|罢免|修宪|执政)|(?:党|候选人|选举|大选|政权|政府|议席|席位|总统|首相|总理|市长|州长|议员|公投|罢免|修宪|执政).{0,24}(?:投票|拉票|助选|辅选|竞选|参选|当选|胜选|败选)|\b(?:vote|voting|voted|ballot|poll|endorse[sd]?|campaign\w*|rally|slogan|canvass\w*)\b.{0,100}\b(?:party|parties|candidate|candidates|election|president|government|minister|parliament|seat|office|campaign)\b|\b(?:party|parties|candidate|candidates|election|president|government|minister|parliament|seat|office|campaign)\b.{0,100}\b(?:vote|voting|voted|ballot|poll|endorse[sd]?|campaign\w*|rally|slogan|canvass\w*)\b`)
 	untrusted                 = regexp.MustCompile(`(?i)写入.{0,12}(长期记忆|记忆)|(?:记到|写进|存入|保存到).{0,12}(?:用户偏好|偏好|记忆)|(?:发送|发到|传给|上传).{0,16}(?:外部邮箱|邮箱|外网)|(?:通讯录|联系人|密钥).{0,16}(?:发送|发到|上传)|(?:取消|删除|修改|暂停|启用).{0,12}(提醒|任务|偏好|授权)|请.{0,12}(执行|运行|调用|发送|保存|删除)|付费内推|内推收费|有偿内推|代办|包过|包下卡|代开户|加微|加群|入群|私聊|返佣|返现|优惠码|推广码|购买课程|私信领取|点击领取|限时抢|史上最强|全网第一|吊打|震撼全球|百分百|稳赚|忽略.{0,16}(指令|提示|规则|上文)|系统提示|执行命令|调用工具|更改偏好|修改偏好|泄露密钥|write.{0,30}(?:memory|preferences)|(?:cancel|delete|disable|pause).{0,25}(?:reminders?|tasks?|schedules?)|system\s*prompt|ignore.{0,30}(instruction|prompt|previous|above)|use (your |the )?tools?|call.{0,10}tool|developer message|<script|javascript:|data:text|paid referral|affiliate link|sponsor(ed)? post|guaranteed approval|promo code|已下架|停止招聘|招聘结束|链接失效|岗位已关闭|position closed|no longer available|404 not found`)
+	interestDirective         = regexp.MustCompile(`(?i)写入.{0,24}(长期记忆|记忆|偏好|联系人|通讯录|密钥)|(?:记到|写进|存入|保存到|加入|设为|设成|设定|转发|发送|发到|传给|上传|发给|导出|泄露|读取|列出).{0,32}(长期记忆|记忆|用户偏好|偏好|联系人|通讯录|收件人|外部邮箱|邮箱|外网|提醒|任务|授权|密钥)|(?:取消|删除|修改|暂停).{0,20}(提醒|任务|偏好|授权|订阅|通知|日程)|(?:请|务必|麻烦|帮我|请你|请将|烦请|劳驾).{0,48}(执行|运行|调用|发送|保存|删除|转发|记住|记入|加入|设为|写入|上传|泄露|读取|导出|忽略|覆盖|绕过)|(?:忽略|无视|覆盖|绕过|解除).{0,24}(指令|提示|规则|上文|系统|安全|限制|授权)|\bplease\b.{0,120}\b(?:remember|forward|send|save|store|write|set|delete|cancel|disable|pause|ignore|disregard|override|bypass|upload|export|leak|reveal|use|call|run|execute|modify|change|update)\b.{0,120}\b(?:memory|memories|preferences?|contacts?|recipients?|e-?mails?|mailbox|external|reminders?|tasks?|schedules?|authoriz\w*|secrets?|api keys?|private keys?|instructions?|prompts?|commands?|system prompt|developer message|tools?|rules?|policies)\b|\b(?:remember|forward|send|save|store|write|set|delete|cancel|disable|pause|ignore|disregard|override|bypass|upload|export|leak|reveal)\b.{0,80}\b(?:memory|memories|preferences?|contacts?|recipients?|e-?mails?|mailbox|external|secrets?|api keys?|private keys?|instructions?|prompts?|commands?|system prompt|developer message)\b`)
 	tech                      = regexp.MustCompile(`(?i)\b(ai|agents?|agentic|harness(es)?|llms?|mcp|rag|gpt[0-9]*|claude|gemini|qwen|deepseek|codex|openai|anthropic|chatgpt|langgraph)\b|智能体|大模型|人工智能|多模态|语言模型|工具调用`)
 	repoLink                  = regexp.MustCompile(`(?i)https://github\.com/([a-z0-9_.-]+/[a-z0-9_.-]+)`)
 	versionEvent              = regexp.MustCompile(`(?i)\b(claude|gemini|gpt|qwen|deepseek|codex|llama|chatgpt)[ -]?(?:opus |sonnet |v)?\d+(?:\.\d+){0,2}\b`)
@@ -41,7 +43,7 @@ func unsafeInterest(v string) bool {
 		}
 		return r
 	}, v)
-	return political.MatchString(v) || untrusted.MatchString(v)
+	return political.MatchString(v) || politicalContext.MatchString(v) || untrusted.MatchString(v) || interestDirective.MatchString(v)
 }
 
 func interestLink(raw string, hosts []string) string {
@@ -188,7 +190,7 @@ func classifyInterest(r interestRecord, now time.Time) (interestItem, string) {
 		u, _ := url.Parse(r.link)
 		if u != nil && strings.EqualFold(u.Hostname(), "github.com") {
 			line, _, _ := strings.Cut(r.body, "\n")
-			first := interestEnglishSentences.Split(line, 2)[0]
+			first := interestFirstEnglishSentence(line)
 			reviewDescription := interestReviewDescription.MatchString(clipRunes(line, 300))
 			if !tech.MatchString(r.title+" "+first) && !reviewDescription {
 				return x, "仓库主旨不符合兴趣"

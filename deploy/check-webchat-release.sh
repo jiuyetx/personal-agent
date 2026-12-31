@@ -16,6 +16,7 @@ cp cmd/webchat/main.go "$stage/bad/cmd/webchat/main.go"
 cp internal/webchat/migrate.go "$stage/bad/internal/webchat/migrate.go"
 printf '\nSELECT 1 / 0;\n' >> "$stage/bad/internal/webchat/migrations/020_interest_queue.sql"
 (cd "$stage/old" && go build -o "$stage/runtime/webchat" ./cmd/webchat)
+cp "$stage/runtime/webchat" "$stage/old-webchat"
 (cd "$stage/bad" && go build -o "$stage/bad-webchat" ./cmd/webchat)
 go build -o "$stage/current-webchat" ./cmd/webchat
 "$stage/runtime/webchat" migrate --db pa_webchat_test --socket "$stage" --port 55182 >/dev/null
@@ -27,4 +28,6 @@ INSERT INTO webchat.scheduled(owner_id,id,kind,spec,conversation_id,next_run_at,
 SQL
 PA_RELEASE_CHECK_STAGE="$stage" PA_RELEASE_CHECK_REPO="$repo" python3 deploy/release_fixture_pg.py populated
 WEBCHAT_RELEASE_TEST_DSN="host=$stage port=55182 user=pa_webchat dbname=pa_webchat_test sslmode=disable" go test ./internal/webchat -run '^TestReleaseHistoryFixture$' -count=1
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55182 -U postgres postgres -c 'CREATE DATABASE pa_webchat_first' >/dev/null
+PA_RELEASE_CHECK_STAGE="$stage" PA_RELEASE_CHECK_REPO="$repo" PA_RELEASE_CHECK_DB=pa_webchat_first python3 deploy/release_fixture_pg.py first
 echo 'isolated release control-path test passed'

@@ -133,7 +133,39 @@ func migrate(ctx context.Context, args []string) error {
 	if writers {
 		return errors.New("webchat runtime connections remain")
 	}
-	if err := webchat.ApplyMigrations(ctx, conn); err != nil {
+	// The service is stopped, but another client could still reconnect while
+	// the implicit migration transaction is open. Revoke CONNECT for the whole
+	// window and restore the original grants if the batch fails. Successful
+	// migrations own the final privilege state (PUBLIC stays revoked).
+	var hadPublic, hadRole bool
+	if err := conn.QueryRow(ctx, `SELECT CASE WHEN datacl IS NULL THEN true
+		ELSE EXISTS (SELECT 1 FROM aclexplode(datacl) a WHERE a.grantee=0 AND a.privilege_type='CONNECT') END,
+		has_database_privilege('pa_webchat', current_database(), 'CONNECT')
+		FROM pg_database WHERE datname=current_database()`).Scan(&hadPublic, &hadRole); err != nil {
+		return err
+	}
+	dbIdent := fmt.Sprintf("%q", *db)
+	for _, stmt := range []string{
+		fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", dbIdent),
+		fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM pa_webchat", dbIdent),
+	} {
+		if _, err := conn.Exec(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	err = webchat.ApplyMigrations(ctx, conn)
+	if err != nil {
+		restore, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if hadPublic {
+			_, _ = conn.Exec(restore, fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO PUBLIC", dbIdent))
+		}
+		if hadRole {
+			_, _ = conn.Exec(restore, fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO pa_webchat", dbIdent))
+		}
+		return err
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO pa_webchat", dbIdent)); err != nil {
 		return err
 	}
 	fmt.Println("webchat migrations applied")

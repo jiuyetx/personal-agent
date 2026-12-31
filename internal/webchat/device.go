@@ -104,7 +104,7 @@ func (s *server) deviceTools(t *trace, owner int64, events func(string, any) err
 			ReadOnly:    true,
 			Run: toolArgs(func(ctx context.Context, _ struct{}) (string, error) {
 				var result string
-				// Keep the metric, tool name and device response out of the trace.
+				// Keep the metric and device response out of the trace.
 				err := t.step("device.roundtrip", func() error {
 					var err error
 					result, err = s.deviceRoundTrip(ctx, owner, events, name)

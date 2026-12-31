@@ -130,6 +130,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 		}
 	}()
 	reason := observe.Decide("", q, len(h) > 0)
+	verifyCalendar := calendarQuestion.MatchString(q)
 	var messages []message
 	emitted := false
 	if emit != nil {
@@ -140,14 +141,37 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 		if messages == nil {
 			messages = withExtras(promptMessages(h, q, memories, false), chatExtras(ctx))
 		}
-		body, err := oneShotPayload(model, messages, emit != nil)
+		send := emit
+		if verifyCalendar {
+			// Check calendar answers before exposing them as SSE deltas.
+			send = nil
+		}
+		body, err := oneShotPayload(model, messages, send != nil)
 		if err != nil {
 			return "", errModel
 		}
-		return s.modelRound(ctx, owner, tier, reason, len(body), fallback, &emitted, func(sub context.Context) (string, int, error) {
-			answer, err := s.model.complete(sub, body, emit)
+		answer, err := s.modelRound(ctx, owner, tier, reason, len(body), fallback, &emitted, func(sub context.Context) (string, int, error) {
+			answer, err := s.model.complete(sub, body, send)
 			return answer, len(answer), err
 		})
+		if err == nil && verifyCalendar {
+			if unverifiedCalendarAnswer(q, answer, nil) {
+				answer = calendarUnverified
+			}
+			if emit != nil {
+				if err := emit(answer); err != nil {
+					return "", err
+				}
+			}
+		} else if err == nil && needsCalendarCheck(q, answer, nil) {
+			if emit != nil {
+				if err := emit(calendarDisclaimer); err != nil {
+					return "", err
+				}
+			}
+			answer += calendarDisclaimer
+		}
+		return answer, err
 	}
 	// The fast, one-shot prompt explicitly denies tool access. Don't let it
 	// answer an iOS connector question before the tool loop gets a chance.
@@ -158,7 +182,7 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 	delegation := s.tools && s.store != nil && (scheduled || workQuestion(q) || mayDelegate(q) || memoryChangeRequested(q) || memoryRecallRequested(q))
 	current, _ := ctx.Value(timelineWriteKey{}).(*timelineWrite)
 	upcoming := current != nil && current.autonomy && upcomingPersonal.MatchString(strings.ToLower(q))
-	fast := !upcoming && !connectorQuery && !knowledgeQuery && !delegation && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
+	fast := !verifyCalendar && !upcoming && !connectorQuery && !knowledgeQuery && !delegation && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
 	if fast {
 		answer, e := attempt("fast", s.fast, false)
 		if e == nil || emitted || ctx.Err() != nil || !errors.Is(e, errModel) {
@@ -248,10 +272,11 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		}
 	})
 	checkpoint := connectionCheckpoint{}
-	if device && events != nil {
-		for i := range tools {
+	for i := range tools {
+		if device && events != nil {
 			tools[i] = checkpoint.wrap(tools[i])
 		}
+		tools[i] = t.tracedTool(tools[i])
 	}
 	var lastResults []chat.ToolResult
 	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
@@ -293,6 +318,37 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 	if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && ctx.Err() == nil {
 		if receipt := scheduleReceipt(w.schedules, lastResults); receipt != "" {
 			return receipt, nil
+		}
+	}
+	if err == nil && unverifiedCalendarAnswer(q, answer, lastResults) {
+		// Carry forward the original results. Never repeat a write, request
+		// HealthKit approval again, or expand this turn's tool permissions.
+		priorResults := lastResults
+		base = calendarRetryMessages(base, priorResults)
+		agent.Tools = slices.DeleteFunc(slices.Clone(tools), func(tool chat.Tool) bool {
+			return !tool.ReadOnly || tool.Name != "google_calendar" && tool.Name != "device_events"
+		})
+		// A relay tool round needs an offered tool or an existing tool exchange.
+		// With neither, retain the available read-only tools for a bounded rewrite.
+		if len(agent.Tools) == 0 && len(priorResults) == 0 {
+			agent.Tools = slices.DeleteFunc(tools, func(tool chat.Tool) bool {
+				return !tool.ReadOnly || tool.Name == "device_activity" || tool.Name == "device_reminders"
+			})
+		}
+		agent.MaxRounds = 1
+		var revised string
+		retryErr := t.step("tools.calendar_retry", func() error {
+			var e error
+			revised, e = agent.Reply(ctx, chat.Request{Question: calendarRetryInstruction + q})
+			return e
+		})
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if retryErr == nil && !unverifiedCalendarAnswer(q, revised, append(priorResults, lastResults...)) {
+			answer = revised
+		} else {
+			answer = calendarUnverified
 		}
 	}
 	if err == nil && ctx.Err() == nil {

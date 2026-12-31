@@ -43,6 +43,30 @@ type convSearchArgs struct {
 	Query string `json:"query"`
 }
 
+// Trace only executed, server-registered tools. Keep other device reads
+// indistinguishable, and never put model-supplied names or arguments in spans.
+func (t *trace) tracedTool(tool chat.Tool) chat.Tool {
+	stage := "tool.other"
+	switch tool.Name {
+	case "google_calendar", "device_events", "google_accounts", "gmail_search", "gmail_read", "gmail_digest",
+		"memory_search", "conversation_search", "knowledge_search", "schedule_list", "schedule_create":
+		stage = "tool." + tool.Name
+	case "device_activity", "device_reminders":
+		stage = "tool.device"
+	}
+	run := tool.Run
+	tool.Run = func(ctx context.Context, args json.RawMessage) (string, error) {
+		var out string
+		err := t.step(stage, func() error {
+			var err error
+			out, err = run(ctx, args)
+			return err
+		})
+		return out, err
+	}
+	return tool
+}
+
 // toolArgs decodes the declared argument type before any tool-specific
 // validation or side effects. Owner and conversation stay in the closure.
 func toolArgs[T any](run func(context.Context, T) (string, error)) func(context.Context, json.RawMessage) (string, error) {

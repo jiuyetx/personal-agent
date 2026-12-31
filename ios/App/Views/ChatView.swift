@@ -24,7 +24,6 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var phase
     @State private var voice = VoiceDraft()
     @State private var voicePrefix = ""
-    @State private var showVoiceError = false
 
     private var empty: Bool {
         model.items.isEmpty && activity.isEmpty && !model.busy &&
@@ -55,15 +54,15 @@ struct ChatView: View {
                 model.draft = voicePrefix.isEmpty ? text : voicePrefix + " " + text
             }
         }
-        .onChange(of: voice.problem) { _, problem in
-            if problem != nil { showVoiceError = true }
-        }
         .onChange(of: phase) { if phase == .background || (phase == .inactive && voice.recording) { voice.stop() } }
         .onChange(of: model.conversationID) { voice.stop() }
         .onDisappear { voice.stop() }
-        .alert("语音输入", isPresented: $showVoiceError) {
+        .alert("语音输入", isPresented: Binding(
+            get: { voice.problem != nil },
+            set: { if !$0 { voice.dismissProblem() } }
+        ), presenting: voice.problem) { _ in
             Button("好", role: .cancel) {}
-        } message: { Text(voice.problem ?? "") }
+        } message: { problem in Text(problem) }
         .onChange(of: model.expired) {
             if model.expired && account.session?.tag == model.session?.tag { account.expire() }
         }

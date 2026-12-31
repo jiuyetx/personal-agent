@@ -1,8 +1,19 @@
 import Foundation
 import HealthKit
+import Speech
 import UserNotifications
 import Testing
 @testable import PersonalAgent
+
+@Test @MainActor func speechAuthorizationAcceptsBackgroundReplies() async {
+    for expected in [SFSpeechRecognizerAuthorizationStatus.authorized, .denied, .restricted, .notDetermined] {
+        let status = await VoiceDraft.speechAuthorization { reply in
+            DispatchQueue.global().async { reply(expected) }
+        }
+        MainActor.assertIsolated()
+        #expect(status == expected)
+    }
+}
 
 @Test func catalogContainsFiveIndependentConnectors() {
     #expect(ConnectorKind.allCases.filter(\.google) == [.gmail, .calendar])

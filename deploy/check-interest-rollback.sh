@@ -54,4 +54,13 @@ if psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -
 psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "DELETE FROM webchat.scheduled WHERE kind='interest_brief';"
 psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -f deploy/interest-rollback-restore.sql >/dev/null
 psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "DO \$\$ BEGIN IF (SELECT count(*) FROM webchat_interest_archive.batches WHERE restored_at IS NOT NULL)<>2 OR (SELECT count(*) FROM webchat_interest_archive.scheduled)<>8 OR (SELECT count(*) FROM webchat.scheduled WHERE kind='interest_brief' AND status='cancelled')<>4 THEN RAISE EXCEPTION 'second round'; END IF; END \$\$;"
+# Recreate the original pre-batch archive shape in this disposable database.
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test <<'SQL'
+DROP TABLE webchat_interest_archive.scheduled,webchat_interest_archive.batches;
+CREATE TABLE webchat_interest_archive.scheduled (LIKE webchat.scheduled INCLUDING ALL);
+INSERT INTO webchat_interest_archive.scheduled SELECT * FROM webchat.scheduled WHERE kind='interest_brief';
+DELETE FROM webchat.scheduled WHERE kind='interest_brief';
+SQL
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -f deploy/interest-rollback-restore.sql >/dev/null
+psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55180 -U postgres pa_webchat_test -c "DO \$\$ BEGIN IF (SELECT count(*) FROM webchat_interest_archive.batches WHERE id=0 AND restored_at IS NOT NULL)<>1 OR (SELECT count(*) FROM webchat.scheduled WHERE kind='interest_brief' AND status='cancelled')<>4 THEN RAISE EXCEPTION 'legacy batch not restored'; END IF; END \$\$;"
 echo 'isolated archive and restore passed'

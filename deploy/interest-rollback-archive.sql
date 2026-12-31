@@ -27,6 +27,10 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA webchat_interest_archive FROM PUBLIC,pa_we
 ALTER TABLE webchat_interest_archive.scheduled ADD COLUMN IF NOT EXISTS batch_id bigint NOT NULL DEFAULT 0;
 ALTER TABLE webchat_interest_archive.scheduled DROP CONSTRAINT IF EXISTS scheduled_pkey;
 ALTER TABLE webchat_interest_archive.scheduled ADD PRIMARY KEY (batch_id,owner_id,id);
+-- Preserve the original pre-batch archive as an auditable pending batch.
+INSERT INTO webchat_interest_archive.batches(id) OVERRIDING SYSTEM VALUE
+ SELECT 0 WHERE EXISTS (SELECT 1 FROM webchat_interest_archive.scheduled WHERE batch_id=0)
+ ON CONFLICT (id) DO NOTHING;
 DELETE FROM webchat.push_queue WHERE (owner_id,event_id) IN (SELECT owner_id,id FROM webchat.agent_events WHERE interest_schedule_id IS NOT NULL);
 UPDATE webchat.agent_events SET bark_due=NULL WHERE interest_schedule_id IS NOT NULL;
 INSERT INTO webchat_interest_archive.batches DEFAULT VALUES;

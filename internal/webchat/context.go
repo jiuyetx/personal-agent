@@ -179,15 +179,7 @@ func (s *server) summarizeContext(ctx context.Context, t *trace, owner int64, co
 		}
 		return note
 	}
-	sctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	if t != nil {
-		sctx = observe.New(sctx, "web", t.ID, t.Start)
-	}
-	answer, err := s.completePrompt(sctx, owner, "primary", "context_summary", summaryMessages(note.Text, batch), false)
-	if t != nil {
-		t.Calls = append(t.Calls, observe.Snapshot(sctx, status(err)).Calls...)
-	}
+	answer, err := s.summarizeContextModel(ctx, t, owner, note.Text, batch)
 	answer = strings.TrimSpace(answer)
 	if err != nil || answer == "" || utf8.RuneCountInString(answer) > contextNoteRunes || !memory.AllowSummary(answer) {
 		return note
@@ -195,6 +187,19 @@ func (s *server) summarizeContext(ctx context.Context, t *trace, owner int64, co
 	note = contextNote{Text: answer, Through: through, InterestFiltered: true}
 	_ = st.contextNoteSave(ctx, owner, conv, note)
 	return note
+}
+
+func (s *server) summarizeContextModel(ctx context.Context, t *trace, owner int64, previous string, batch []turn) (string, error) {
+	sctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	if t != nil {
+		sctx = observe.New(sctx, "web", t.ID, t.Start)
+	}
+	answer, err := s.completePrompt(sctx, owner, "primary", "context_summary", summaryMessages(previous, batch), false)
+	if t != nil {
+		t.Calls = append(t.Calls, observe.Snapshot(sctx, status(err)).Calls...)
+	}
+	return answer, err
 }
 
 // The summary covers (after, through], capped at the newest contextBatch turns.

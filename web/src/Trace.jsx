@@ -257,6 +257,18 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const [busy, setBusy] = useState(true)
   const [reload, setReload] = useState(0)
   const detail = useRef(null)
+  const openTraceSeq = useRef(0)
+  const openTraceAbort = useRef(null)
+
+  useEffect(() => () => {
+    openTraceAbort.current?.abort()
+  }, [])
+
+  function cancelPendingOpen() {
+    openTraceAbort.current?.abort()
+    openTraceAbort.current = null
+    openTraceSeq.current += 1
+  }
 
   useEffect(() => {
     const control = new AbortController()
@@ -336,6 +348,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   }, [query, win, ownerFilter, entryFilter, filter, errorKind, stageFilter, bucket, sort, reload, session, onUnauthorized])
 
   function search(id) {
+    cancelPendingOpen()
     const clean = id.trim().toLowerCase()
     setSelected(clean)
     setPinnedTrace(null)
@@ -351,13 +364,44 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   }
 
   function changeWindow(nextWin) {
+    cancelPendingOpen()
     setWin(nextWin)
     setBucket(null)
     setPinnedTrace(null)
     setSelected('')
+    if (query) {
+      setQuery('')
+      setInput('')
+      window.history.replaceState(null, '', '/trace')
+    }
+  }
+
+  function changeEntry(nextEntry) {
+    cancelPendingOpen()
+    setEntryFilter(nextEntry)
+    setPinnedTrace(null)
+    setSelected('')
+    if (query) {
+      setQuery('')
+      setInput('')
+      window.history.replaceState(null, '', '/trace')
+    }
+  }
+
+  function changeOwner(nextOwner) {
+    cancelPendingOpen()
+    setOwnerFilter(nextOwner)
+    setPinnedTrace(null)
+    setSelected('')
+    if (query) {
+      setQuery('')
+      setInput('')
+      window.history.replaceState(null, '', '/trace')
+    }
   }
 
   function filterByStatus(value) {
+    cancelPendingOpen()
     setFilter(value)
     setPinnedTrace(null)
     setSelected('')
@@ -365,6 +409,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   }
 
   function choose(id) {
+    cancelPendingOpen()
     setSelected(id)
     setPinnedTrace(null)
     window.history.replaceState(null, '', '/trace?id=' + id)
@@ -373,28 +418,8 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     }
   }
 
-  async function openTraceByID(id) {
-    setSelected(id)
-    window.history.replaceState(null, '', '/trace?id=' + id)
-    const hit = rows.find(r => r.trace_id === id)
-    if (hit) {
-      setPinnedTrace(null)
-      detail.current?.scrollIntoView({ block: 'start' })
-      return
-    }
-    try {
-      const response = await request('/v1/traces?id=' + id, session, { referrerPolicy: 'no-referrer' })
-      const data = await response.json()
-      if (Array.isArray(data) && data[0]) {
-        setPinnedTrace(data[0])
-        detail.current?.scrollIntoView({ block: 'start' })
-      }
-    } catch {
-      // keep existing state if direct fetch fails
-    }
-  }
-
   function clearDrilldowns() {
+    cancelPendingOpen()
     setBucket(null)
     setErrorKind('')
     setStageFilter('')
@@ -422,6 +447,40 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   })
 
   const list = sort === 'recent' ? filteredRows : sortTraceRows(filteredRows, sort)
+
+  async function openTraceByID(id) {
+    cancelPendingOpen()
+    const seq = openTraceSeq.current
+    setSelected(id)
+    window.history.replaceState(null, '', '/trace?id=' + id)
+    if (list.some(r => r.trace_id === id)) {
+      setPinnedTrace(null)
+      detail.current?.scrollIntoView({ block: 'start' })
+      return
+    }
+    const rowHit = rows.find(r => r.trace_id === id)
+    if (rowHit) {
+      setPinnedTrace(rowHit)
+      detail.current?.scrollIntoView({ block: 'start' })
+      return
+    }
+    const control = new AbortController()
+    openTraceAbort.current = control
+    try {
+      const response = await request('/v1/traces?id=' + id, session, {
+        referrerPolicy: 'no-referrer', signal: control.signal,
+      })
+      const data = await response.json()
+      if (control.signal.aborted || openTraceSeq.current !== seq) return
+      if (Array.isArray(data) && data[0]) {
+        setPinnedTrace(data[0])
+        detail.current?.scrollIntoView({ block: 'start' })
+      }
+    } catch (err) {
+      if (control.signal.aborted || openTraceSeq.current !== seq) return
+      if (err?.status === 401) onUnauthorized()
+    }
+  }
   const current = (pinnedTrace && pinnedTrace.trace_id === selected)
     ? pinnedTrace
     : (list.find(row => row.trace_id === selected) ?? list[0])
@@ -451,17 +510,20 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
             ))}
           </div>
           <select aria-label="按入口筛选" value={entryFilter}
-            onChange={e => { setEntryFilter(e.target.value); setSelected(''); setPinnedTrace(null) }}>
+            onChange={e => changeEntry(e.target.value)}>
             <option value="">全部入口</option>
             <option value="chat">对话</option>
             <option value="scheduled_prompt">定时问答</option>
             <option value="task_action">任务操作</option>
             <option value="unknown">历史/未知</option>
           </select>
-          {owners.length > 0 && (
+          {(owners.length > 0 || ownerFilter) && (
             <select aria-label="按用户筛选" value={ownerFilter}
-              onChange={e => { setOwnerFilter(e.target.value); setSelected(''); setPinnedTrace(null) }}>
+              onChange={e => changeOwner(e.target.value)}>
               <option value="">全部用户</option>
+              {ownerFilter && !owners.some(o => String(o.id) === String(ownerFilter)) && (
+                <option value={ownerFilter}>#{ownerFilter}（当前筛选）</option>
+              )}
               {owners.map(o => <option key={o.id} value={o.id}>
                 {o.login ? '@' + o.login : '#' + o.id}（{o.traces}）
               </option>)}

@@ -94,7 +94,13 @@ test('deriveErrorKind, traceTTFT and sortTraceRows match backend semantics', () 
 })
 
 test('computeTrendGeometry handles empty, sparse and dual-series buckets', () => {
-  assert.equal(computeTrendGeometry([], 'volume').bars.length, 0)
+  const empty = computeTrendGeometry([], 'volume')
+  assert.equal(empty.bars.length, 0)
+  assert.deepEqual(empty.primarySegments, [])
+  assert.deepEqual(empty.secondarySegments, [])
+  assert.equal(typeof empty.padT, 'number')
+  assert.equal(typeof empty.padB, 'number')
+  assert.equal(typeof empty.plotH, 'number')
   const buckets = [
     { start: '2026-12-10T10:00:00Z', end: '2026-12-10T11:00:00Z', total: 10, errors: 2, p95_duration_us: 500000, p95_first_answer_us: 120000, p95_ttft_us: 90000 },
     { start: '2026-12-10T11:00:00Z', end: '2026-12-10T12:00:00Z', total: 0, errors: 0, p95_duration_us: null, p95_first_answer_us: null, p95_ttft_us: null },

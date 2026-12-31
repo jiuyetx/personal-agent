@@ -124,7 +124,9 @@ export default function TraceDashboard({
   const firstAns = overview.first_answer_us ?? {}
   const modelTTFT = overview.model_ttft_us ?? {}
   const tokens = overview.tokens ?? {}
-  const successRate = overview.completed > 0 ? 1 - overview.error_rate : null
+  const counted = (overview.ok ?? 0) + (overview.errors ?? 0)
+  const excluded = Math.max(0, (overview.completed ?? 0) - counted)
+  const successRate = counted > 0 ? overview.ok / counted : null
 
   return <section className="tr-dashboard" aria-label="全窗口可观测面板">
     {(meta.malformed_lines > 0 || (meta.sample_count > 0 && meta.sample_count < 20)) && (
@@ -144,6 +146,7 @@ export default function TraceDashboard({
         <strong>{successRate != null ? formatPercent(successRate) : '—'}</strong>
         <small>总计 {count(overview.total)} · 成功 {count(overview.ok)} · 错误 {count(overview.errors)}</small>
         <small>未完成 {count(overview.incomplete)}{overview.stream_errors > 0 ? ` · 流式断流 ${count(overview.stream_errors)}` : ''}</small>
+        {excluded > 0 && <small className="tr-excluded">待审批或已关闭 {count(excluded)} 条，未计入成功率</small>}
       </div>
       <div className="tr-kpi">
         <span className="tr-kpi-label">端到端耗时 · P95</span>
@@ -357,7 +360,7 @@ export default function TraceDashboard({
         {listTab === 'slowest' ? (
           slowest.length ? (
             <ul className="tr-quick-list">
-              {slowest.slice(0, 6).map(item => (
+              {slowest.map(item => (
                 <li key={item.trace_id}>
                   <button type="button" className="tr-row-btn" onClick={() => onOpenTrace(item.trace_id)}>
                     <span className="tr-row-main">
@@ -376,7 +379,7 @@ export default function TraceDashboard({
         ) : (
           recentErrors.length ? (
             <ul className="tr-quick-list">
-              {recentErrors.slice(0, 6).map(item => (
+              {recentErrors.map(item => (
                 <li key={item.trace_id}>
                   <button type="button" className="tr-row-btn" onClick={() => onOpenTrace(item.trace_id)}>
                     <span className="tr-row-main">

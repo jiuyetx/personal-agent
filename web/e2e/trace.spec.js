@@ -320,9 +320,9 @@ test('full-window metrics dashboard, bucket drill-down, error/slowest jump and 3
       bucket_seconds: 3600, sample_count: 14, malformed_lines: 2, incomplete_count: 1,
     },
     overview: {
-      total: 14, completed: 13, ok: 11, errors: 2, error_rate: 2 / 13, incomplete: 1, stream_errors: 1,
-      duration_us: { p50: 850000, p95: 6200000, p99: 9500000, max: 9500000, avg: 1900000, count: 13 },
-      first_answer_us: { p50: 210000, p95: 450000, p99: 450000, max: 450000, count: 10, coverage: 10 / 13 },
+      total: 15, completed: 14, ok: 11, errors: 2, error_rate: 2 / 14, incomplete: 1, stream_errors: 1,
+      duration_us: { p50: 850000, p95: 6200000, p99: 9500000, max: 9500000, avg: 1900000, count: 14 },
+      first_answer_us: { p50: 210000, p95: 450000, p99: 450000, max: 450000, count: 10, coverage: 10 / 14 },
       model_ttft_us: { p50: 150000, p95: 310000, p99: 310000, max: 310000, count: 10, coverage: 10 / 12 },
       fallback_count: 2, fallback_rate: 2 / 12, budget_blocked_count: 1, policy_denied_count: 0,
       tokens: {
@@ -332,7 +332,7 @@ test('full-window metrics dashboard, bucket drill-down, error/slowest jump and 3
     },
     buckets: [
       { start: b1Start, end: b1End, total: 9, errors: 0, error_rate: 0, p95_duration_us: 6200000, p95_first_answer_us: 450000, p95_ttft_us: 310000, fallback_count: 1, budget_count: 0 },
-      { start: b2Start, end: b2End, total: 5, errors: 2, error_rate: 0.4, p95_duration_us: 9500000, p95_first_answer_us: 280000, p95_ttft_us: 190000, fallback_count: 1, budget_count: 1 },
+      { start: b2Start, end: b2End, total: 6, errors: 2, error_rate: 2 / 6, p95_duration_us: 9500000, p95_first_answer_us: 280000, p95_ttft_us: 190000, fallback_count: 1, budget_count: 1 },
     ],
     breakdowns: {
       errors: [
@@ -388,9 +388,10 @@ test('full-window metrics dashboard, bucket drill-down, error/slowest jump and 3
 
   await page.goto('/trace')
 
-  // Verify full-window KPI cards & notices
+  // Verify full-window KPI cards (ok/(ok+errors) = 11/13 = 84.6% + excluded 1) & notices
   const kpis = page.getByLabel('全窗口监控总览')
   await expect(kpis).toContainText('84.6%')
+  await expect(kpis).toContainText('待审批或已关闭 1 条，未计入成功率')
   await expect(kpis).toContainText('流式断流 1')
   await expect(kpis).toContainText('6.200 s')
   await expect(kpis).toContainText('450.00 ms')
@@ -409,9 +410,30 @@ test('full-window metrics dashboard, bucket drill-down, error/slowest jump and 3
   await expect(map.locator('[data-node="email"]')).toHaveAttribute('data-state', 'hit')
   await expect(map.locator('[data-node="feed"]')).toHaveAttribute('data-state', 'hit')
 
-  // Window switching triggers updated metrics & list requests
+  // Window switching triggers updated metrics AND list requests with window=6h
   await page.getByRole('group', { name: '时间窗口' }).getByRole('button', { name: '6 小时' }).click()
   await expect.poll(() => seenMetricsURLs.some(s => s.includes('window=6h'))).toBe(true)
+  await expect.poll(() => seenListURLs.some(s => s.includes('window=6h'))).toBe(true)
+
+  // Client-side list status filter must NOT distort top full-window KPIs, and
+  // clicking a recent error hidden from the filtered list must still open its detail.
+  await page.getByLabel('筛选链路状态').selectOption('ok')
+  await expect(page.locator('.tr-list button')).toHaveCount(1)
+  await expect(kpis).toContainText('84.6%')
+  await expect(kpis).toContainText('6.200 s')
+  const diag = page.getByLabel('诊断拆解')
+  await diag.getByRole('button', { name: /最近失败 \(1\)/ }).click()
+  await diag.locator('.tr-quick-list button').first().click()
+  await expect(detail.locator('.tr-id code')).toHaveText([errID])
+  await expect(detail).toContainText('客户端断流')
+  await page.getByLabel('筛选链路状态').selectOption('')
+
+  // Clicking a stage row filters list to that stage
+  await diag.getByRole('button', { name: '工具 · 搜索邮件' }).click()
+  await expect(page.getByLabel('当前下钻筛选')).toContainText('阶段 工具 · 搜索邮件')
+  await expect(page.locator('.tr-list button')).toHaveCount(1)
+  await expect(page.getByTitle(slowID)).toBeVisible()
+  await page.getByRole('button', { name: '清除全部' }).click()
 
   // Trend chart mode switch + bucket click drill-down
   await page.getByRole('group', { name: '趋势图指标切换' }).getByRole('button', { name: '首字 P95' }).click()
@@ -420,14 +442,15 @@ test('full-window metrics dashboard, bucket drill-down, error/slowest jump and 3
   await expect.poll(() => seenListURLs.some(s => s.includes('from=2026-12-10T11') && s.includes('to=2026-12-10T12'))).toBe(true)
 
   // Clicking an error kind filters list
-  await page.getByLabel('诊断拆解').getByRole('button', { name: /流式交付失败/ }).click()
+  await diag.locator('.tr-bar-list').getByRole('button', { name: /流式交付失败/ }).click()
   await expect(page.getByLabel('当前下钻筛选')).toContainText('异常 流式交付失败')
   await expect(page.locator('.tr-list button')).toHaveCount(1)
   await expect(page.getByTitle(errID)).toBeVisible()
   await page.getByRole('button', { name: '清除全部' }).click()
 
   // Clicking a slowest trace not in current list fetches it directly and shows detail (including scheduled_prompt highlight!)
-  await page.getByLabel('诊断拆解').getByRole('button', { name: /9\.500 s/ }).click()
+  await diag.getByRole('button', { name: /最慢 Top \(2\)/ }).click()
+  await diag.getByRole('button', { name: /9\.500 s/ }).click()
   await expect(detail.locator('.tr-id code')).toHaveText([remoteID])
   await expect(detail).toContainText('定时问答')
   await expect(detail).toContainText('模型上游异常')
@@ -443,7 +466,86 @@ test('full-window metrics dashboard, bucket drill-down, error/slowest jump and 3
   await expect(detail.locator('.tr-id code')).toHaveText([remoteID])
   await expect(detail.getByRole('button', { name: '复制 Trace ID' })).toHaveCount(1)
 
+  // Switching window while in exact ID search exits search mode cleanly
+  await page.getByRole('group', { name: '时间窗口' }).getByRole('button', { name: '1 小时' }).click()
+  await expect(page.getByLabel('搜索完整 Trace ID')).toHaveValue('')
+
   // Check 360px mobile layout has zero horizontal overflow with full dashboard rendered
   await page.setViewportSize({ width: 360, height: 800 })
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
+})
+
+test('metrics API 503 degrades gracefully and legacy traces render dashes for missing fields', async ({ page }) => {
+  const legacyID = 'f'.repeat(32)
+  const legacyRow = {
+    trace_id: legacyID, start: '2026-12-10T12:30:15Z', duration_us: 900000, status: 200,
+    spans: [{ stage: 'ollama.chat', offset_us: 1000, duration_us: 850000, ok: true }],
+  }
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({ json: [] }))
+  await page.route(/\/v1\/traces\/metrics(\?|$)/, r => r.fulfill({ status: 503, json: { error: 'Service Unavailable' } }))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({ json: [legacyRow] }))
+
+  await page.goto('/trace')
+  await expect(page.locator('.tr-degraded')).toContainText('全窗口聚合接口暂不可用')
+  await expect(page.getByLabel('当前列表统计')).toContainText('100.0%')
+  const detail = page.getByLabel('链路详情')
+  for (const label of ['端到端首答', '入口', '传输']) {
+    const cell = detail.locator('.tr-summary > div', { hasText: label })
+    await expect(cell.locator('strong')).toHaveText('—')
+  }
+})
+
+test('empty metrics window with all-null quantiles renders dashes and empty states cleanly', async ({ page }) => {
+  const pageErrors = []
+  page.on('pageerror', err => pageErrors.push(err))
+  const emptyMetrics = {
+    meta: {
+      window: '24h', from: '2026-12-09T12:00:00Z', to: '2026-12-10T12:00:00Z',
+      generated_at: '2026-12-10T12:00:00Z', bucket_seconds: 3600,
+      sample_count: 0, malformed_lines: 0, incomplete_count: 0,
+    },
+    overview: {
+      total: 0, completed: 0, ok: 0, errors: 0, error_rate: 0, incomplete: 0, stream_errors: 0,
+      duration_us: { p50: null, p95: null, p99: null, max: null, avg: null, count: 0 },
+      first_answer_us: { p50: null, p95: null, p99: null, max: null, count: 0, coverage: 0 },
+      model_ttft_us: { p50: null, p95: null, p99: null, max: null, count: 0, coverage: 0 },
+      fallback_count: 0, fallback_rate: 0, budget_blocked_count: 0, policy_denied_count: 0,
+      tokens: {
+        input: 0, output: 0, total: 0, actual_calls: 0, estimated_calls: 0,
+        cost_cny: null, cost_complete: false, effective_output_tok_per_s: null,
+      },
+    },
+    buckets: [],
+    breakdowns: {
+      errors: [],
+      stages: [],
+      tiers: [],
+      relay_hops: [
+        { hop: 'link', calls: 0, error_count: 0, error_rate: 0, p95_duration_us: null, top_codes: [] },
+        { hop: 'relay', calls: 0, error_count: 0, error_rate: 0, p95_duration_us: null, top_codes: [] },
+        { hop: 'ollama', calls: 0, error_count: 0, error_rate: 0, p95_duration_us: null, top_codes: [] },
+      ],
+      entries: [],
+    },
+    slowest: [],
+    recent_errors: [],
+  }
+
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({ json: [] }))
+  await page.route(/\/v1\/traces\/metrics(\?|$)/, r => r.fulfill({ json: emptyMetrics }))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({ json: [] }))
+
+  await page.goto('/trace')
+  const kpis = page.getByLabel('全窗口监控总览')
+  await expect(kpis.locator('.tr-kpi').nth(0).locator('strong')).toHaveText('—')
+  await expect(kpis.locator('.tr-kpi').nth(1).locator('strong')).toHaveText('—')
+  await expect(kpis.locator('.tr-kpi').nth(2).locator('strong')).toHaveText('—')
+  await expect(kpis).toContainText('实测吞吐 —')
+  const diag = page.getByLabel('诊断拆解')
+  await expect(diag).toContainText('当前窗口无异常记录')
+  await expect(diag).toContainText('暂无阶段耗时样本')
+  await expect(diag).toContainText('暂无已完成请求')
+  expect(pageErrors).toEqual([])
 })

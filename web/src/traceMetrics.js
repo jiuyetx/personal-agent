@@ -234,7 +234,17 @@ export function computeTrendGeometry(buckets, mode, width = 720, height = 148) {
   const plotH = Math.max(1, height - padT - padB)
   const count = buckets?.length ?? 0
   if (!count) {
-    return { maxValue: 0, bars: [], primaryLine: '', secondaryLine: '', points: [], secondaryPoints: [] }
+    return {
+      maxValue: 0,
+      padT,
+      padB,
+      plotH,
+      bars: [],
+      primarySegments: [],
+      secondarySegments: [],
+      points: [],
+      secondaryPoints: [],
+    }
   }
   const step = plotW / count
   const barW = Math.max(4, Math.min(28, step * 0.62))

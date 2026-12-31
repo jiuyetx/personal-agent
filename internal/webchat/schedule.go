@@ -316,6 +316,7 @@ func (s *server) runScheduledPrompt(ctx context.Context, st *store, owner int64,
 		if recover() != nil {
 			t.Status = 500
 			t.ErrorKind = errorKindInternal
+			retErr = errors.New("scheduled prompt panic")
 		} else {
 			t.Status = status(retErr)
 			t.ErrorKind = classifyError(t, retErr)

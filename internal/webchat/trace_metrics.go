@@ -205,10 +205,13 @@ func classifyError(t *trace, err error) string {
 	if errors.Is(err, errDenied) || (t.Status == 403 && hasPolicyDeny(t)) {
 		return errorKindPolicyDenied
 	}
+	if errors.Is(err, errBusy) {
+		return errorKindBusy
+	}
 	if errors.Is(err, observe.ErrBudget) || errors.Is(err, budget.ErrBudget) || (t.Status == 429 && hasBudgetCall(t)) {
 		return errorKindBudget
 	}
-	if errors.Is(err, errBusy) || t.Status == 429 {
+	if t.Status == 429 {
 		return errorKindBusy
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
@@ -464,7 +467,7 @@ func loadTraces(dir string, from, to time.Time, allDays bool) ([]trace, int, err
 	now := time.Now().UTC()
 	if allDays {
 		base := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-		for day := retentionDays - 1; day >= 0; day-- {
+		for day := retentionDays; day >= 0; day-- {
 			days = append(days, base.AddDate(0, 0, -day))
 		}
 	} else {
@@ -786,12 +789,20 @@ type traceMetricsMeta struct {
 	IncompleteCount int       `json:"incomplete_count"`
 }
 
+type durationSummary struct {
+	P50   *int64 `json:"p50"`
+	P95   *int64 `json:"p95"`
+	P99   *int64 `json:"p99"`
+	Max   *int64 `json:"max"`
+	Avg   *int64 `json:"avg"`
+	Count int    `json:"count"`
+}
+
 type latencySummary struct {
 	P50      *int64   `json:"p50"`
 	P95      *int64   `json:"p95"`
 	P99      *int64   `json:"p99"`
 	Max      *int64   `json:"max"`
-	Avg      *int64   `json:"avg,omitempty"`
 	Count    int      `json:"count"`
 	Coverage *float64 `json:"coverage,omitempty"`
 }
@@ -808,21 +819,21 @@ type tokenSummary struct {
 }
 
 type traceMetricsOverview struct {
-	Total              int            `json:"total"`
-	Completed          int            `json:"completed"`
-	OK                 int            `json:"ok"`
-	Errors             int            `json:"errors"`
-	ErrorRate          float64        `json:"error_rate"`
-	Incomplete         int            `json:"incomplete"`
-	StreamErrors       int            `json:"stream_errors"`
-	DurationUS         latencySummary `json:"duration_us"`
-	FirstAnswerUS      latencySummary `json:"first_answer_us"`
-	ModelTTFTUS        latencySummary `json:"model_ttft_us"`
-	FallbackCount      int            `json:"fallback_count"`
-	FallbackRate       float64        `json:"fallback_rate"`
-	BudgetBlockedCount int            `json:"budget_blocked_count"`
-	PolicyDeniedCount  int            `json:"policy_denied_count"`
-	Tokens             tokenSummary   `json:"tokens"`
+	Total              int             `json:"total"`
+	Completed          int             `json:"completed"`
+	OK                 int             `json:"ok"`
+	Errors             int             `json:"errors"`
+	ErrorRate          float64         `json:"error_rate"`
+	Incomplete         int             `json:"incomplete"`
+	StreamErrors       int             `json:"stream_errors"`
+	DurationUS         durationSummary `json:"duration_us"`
+	FirstAnswerUS      latencySummary  `json:"first_answer_us"`
+	ModelTTFTUS        latencySummary  `json:"model_ttft_us"`
+	FallbackCount      int             `json:"fallback_count"`
+	FallbackRate       float64         `json:"fallback_rate"`
+	BudgetBlockedCount int             `json:"budget_blocked_count"`
+	PolicyDeniedCount  int             `json:"policy_denied_count"`
+	Tokens             tokenSummary    `json:"tokens"`
 }
 
 type traceMetricsBucket struct {
@@ -939,7 +950,28 @@ func nearestRank(sorted []int64, p float64) *int64 {
 	return &v
 }
 
-func summarizeLatency(samples []int64, withAvg bool, coverage *float64) latencySummary {
+func summarizeDuration(samples []int64) durationSummary {
+	out := durationSummary{Count: len(samples)}
+	if len(samples) == 0 {
+		return out
+	}
+	sorted := append([]int64(nil), samples...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	out.P50 = nearestRank(sorted, 0.50)
+	out.P95 = nearestRank(sorted, 0.95)
+	out.P99 = nearestRank(sorted, 0.99)
+	maxV := sorted[len(sorted)-1]
+	out.Max = &maxV
+	var sum int64
+	for _, v := range sorted {
+		sum += v
+	}
+	avg := sum / int64(len(sorted))
+	out.Avg = &avg
+	return out
+}
+
+func summarizeLatency(samples []int64, coverage *float64) latencySummary {
 	out := latencySummary{Count: len(samples), Coverage: coverage}
 	if len(samples) == 0 {
 		return out
@@ -951,14 +983,6 @@ func summarizeLatency(samples []int64, withAvg bool, coverage *float64) latencyS
 	out.P99 = nearestRank(sorted, 0.99)
 	maxV := sorted[len(sorted)-1]
 	out.Max = &maxV
-	if withAvg {
-		var sum int64
-		for _, v := range sorted {
-			sum += v
-		}
-		avg := sum / int64(len(sorted))
-		out.Avg = &avg
-	}
 	return out
 }
 
@@ -1566,9 +1590,9 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 			ErrorRate:          errorRate,
 			Incomplete:         incompleteCount,
 			StreamErrors:       streamErrorCount,
-			DurationUS:         summarizeLatency(durations, true, nil),
-			FirstAnswerUS:      summarizeLatency(firstAnswers, false, &firstAnswerCov),
-			ModelTTFTUS:        summarizeLatency(modelTTFTs, false, &modelTTFTCov),
+			DurationUS:         summarizeDuration(durations),
+			FirstAnswerUS:      summarizeLatency(firstAnswers, &firstAnswerCov),
+			ModelTTFTUS:        summarizeLatency(modelTTFTs, &modelTTFTCov),
 			FallbackCount:      fallbackTraces,
 			FallbackRate:       fallbackRate,
 			BudgetBlockedCount: budgetBlockedCount,

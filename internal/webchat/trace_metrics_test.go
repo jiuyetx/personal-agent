@@ -714,3 +714,91 @@ func TestTracesQueryFiltersSortingAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("half-open range wrong: %+v", rows)
 	}
 }
+
+type panickingStore struct {
+	fakeStore
+}
+
+func (*panickingStore) history(context.Context, int64, string, int64) ([]turn, error) {
+	panic("boom")
+}
+
+func TestReviewEdgeCasesTodayMinus7PanicBusyAndContextSummaryBudget(t *testing.T) {
+	// 1) Exact ID lookup covers today-7 UTC file aligned with window=7d.
+	s := testServer(t, nil, "")
+	s.operatorID = 9000
+	h := s.routes()
+	op := signIn(s, 9000)
+	now := time.Now().UTC()
+	boundary := now.Add(-7*24*time.Hour + 15*time.Minute).Truncate(time.Second)
+	boundaryID := randomID()
+	writeJSONL(t, s.journal.dir, boundary, mustJSON(t, trace{
+		ID: boundaryID, Start: boundary, Owner: 1001, Status: 200, Duration: 120_000, Entry: traceEntryChat,
+	}))
+	w7d := request(h, "GET", "/v1/traces?window=7d", "", op)
+	if w7d.Code != 200 || !strings.Contains(w7d.Body.String(), boundaryID) {
+		t.Fatalf("window=7d missed today-7 boundary trace: %d %s", w7d.Code, w7d.Body)
+	}
+	wid := request(h, "GET", "/v1/traces?id="+boundaryID, "", op)
+	if wid.Code != 200 || !strings.Contains(wid.Body.String(), boundaryID) {
+		t.Fatalf("exact id missed today-7 boundary trace: %d %s", wid.Code, wid.Body)
+	}
+
+	// 2) Empty metrics window keeps duration_us.avg as explicit JSON null.
+	emptyW := request(h, "GET", "/v1/traces/metrics?window=1h&owner=99999", "", op)
+	if emptyW.Code != 200 {
+		t.Fatalf("empty metrics status=%d", emptyW.Code)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(emptyW.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	durMap := raw["overview"].(map[string]any)["duration_us"].(map[string]any)
+	avgVal, hasAvg := durMap["avg"]
+	if !hasAvg || avgVal != nil {
+		t.Fatalf("expected explicit duration_us.avg=null, got present=%v val=%v", hasAvg, avgVal)
+	}
+
+	// 3) Explicit errBusy takes precedence over an earlier context_summary budget call.
+	trBusy := &trace{
+		Status: 429,
+		Calls: []observe.Call{
+			{Tier: "primary", Reason: "context_summary", OK: false, Failure: "budget"},
+			{Tier: "primary", Reason: "context", OK: false, Failure: "busy"},
+		},
+	}
+	if got := classifyError(trBusy, errBusy); got != errorKindBusy {
+		t.Fatalf("classifyError(errBusy) = %q, want %q", got, errorKindBusy)
+	}
+
+	// 4) runScheduledPrompt panic sets non-nil error and records 500/internal trace.
+	ps := testServer(t, &panickingStore{}, "")
+	err := ps.runScheduledPrompt(context.Background(), nil, 1001, schedRow{ID: randomID(), Conv: randomID(), NextRunAt: now}, "hi", now.Add(time.Hour), "")
+	if err == nil {
+		t.Fatal("expected non-nil error on scheduled prompt panic")
+	}
+	rows, rerr := recent(ps.journal.dir, "")
+	if rerr != nil || len(rows) != 1 || rows[0].Status != 500 || rows[0].ErrorKind != errorKindInternal {
+		t.Fatalf("unexpected panic trace: %+v err=%v", rows, rerr)
+	}
+
+	// 5) summarizeContextModel records context_summary without consuming s.infer's PA_MAX_MODEL_CALLS budget.
+	t.Setenv("PA_MAX_MODEL_CALLS", "1")
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"message":{"role":"assistant","content":"ok summary or reply"},"done":true,"prompt_eval_count":10,"eval_count":5}`)
+	}))
+	defer model.Close()
+	cs := testServer(t, &fakeStore{}, model.URL)
+	tr := &trace{ID: randomID(), Start: time.Now()}
+	summary, serr := cs.summarizeContextModel(context.Background(), tr, 1001, "", []turn{{Revision: 1, Question: "项目目标", Answer: "推进发布"}})
+	if serr != nil || summary == "" {
+		t.Fatalf("summarizeContextModel failed: %q %v", summary, serr)
+	}
+	ans, ierr := cs.infer(context.Background(), tr, 1001, nil, nil, "你好", randomID(), nil, nil, false)
+	if ierr != nil || ans == "" {
+		t.Fatalf("infer should not be blocked by context_summary call under PA_MAX_MODEL_CALLS=1: %q %v", ans, ierr)
+	}
+	if len(tr.Calls) != 2 || tr.Calls[0].Reason != "context_summary" || tr.Calls[1].Reason != "short" {
+		t.Fatalf("unexpected recorded calls: %+v", tr.Calls)
+	}
+}

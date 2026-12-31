@@ -31,9 +31,16 @@ type turn struct {
 	Question             string            `json:"question"`
 	Answer               string            `json:"answer"`
 	Automatic            bool              `json:"automatic,omitempty"`
+	InterestBrief        bool              `json:"interest_brief,omitempty"`
 	Suggestions          []chatSuggestion  `json:"suggestions,omitempty"`
 	SuggestionsDismissed bool              `json:"suggestions_dismissed,omitempty"`
 	Choice               *suggestionChoice `json:"choice,omitempty"`
+}
+
+// Interest materials remain readable to the owner but are never forwarded to
+// interactive, tool-enabled, recall or summary model contexts.
+func isInterestTurn(t turn) bool {
+	return t.InterestBrief || t.Automatic && strings.HasPrefix(t.Question, "个人兴趣简报 · ")
 }
 
 type storage interface {
@@ -107,6 +114,23 @@ func openStore(ctx context.Context, dsn string, key []byte) (*store, error) {
 	if err != nil || !isolated {
 		db.Close()
 		return nil, errors.New("webchat database isolation check failed")
+	}
+	var ready bool
+	err = db.QueryRow(ctx, `SELECT
+		(SELECT count(*)=3 FROM information_schema.columns WHERE table_schema='webchat' AND table_name='scheduled'
+		 AND column_name IN ('interest_progress','interest_checked_at','interest_problem')
+		 AND has_column_privilege('webchat.scheduled',column_name,'UPDATE'))
+		AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='webchat' AND table_name='agent_events'
+		 AND column_name='interest_schedule_id' AND has_column_privilege('webchat.agent_events',column_name,'INSERT'))
+		AND coalesce(has_function_privilege(to_regprocedure('webchat.claim_interest_scheduled(integer)'),'EXECUTE'),false)
+		AND coalesce(has_function_privilege(to_regprocedure('webchat.claim_scheduled(integer)'),'EXECUTE'),false)
+		AND coalesce(position('d.kind<>''interest_brief''' in pg_get_functiondef(to_regprocedure('webchat.claim_scheduled(integer)'))) > 0,false)
+		AND coalesce(position('d.kind=''interest_brief''' in pg_get_functiondef(to_regprocedure('webchat.claim_interest_scheduled(integer)'))) > 0,false)
+		AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='webchat.scheduled'::regclass AND conname='scheduled_kind_check'
+		 AND position('interest_brief' in pg_get_constraintdef(oid))>0)`).Scan(&ready)
+	if err != nil || !ready {
+		db.Close()
+		return nil, errors.New("webchat database migrations 019 and 020 and their privileges are required")
 	}
 	return &store{db: db, aead: aead, socialKey: socialKey}, nil
 }

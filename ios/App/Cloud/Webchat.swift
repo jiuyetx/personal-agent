@@ -150,8 +150,17 @@ struct ScheduledTask: Decodable, Identifiable, Sendable {
     let lastRunAt: Int64?
     let runs: Int
     let conversationId: String
+    let checkedAt: Int64?
+    let problem: Bool?
+    let skipReasons: [String: Int]?
 
     var isActive: Bool { status == "active" }
+}
+
+struct InterestPreview: Decodable, Sendable {
+    let text: String
+    let failed: Int
+    let reasons: [String: Int]
 }
 
 struct ActionReceipt: Decodable, Sendable {
@@ -622,6 +631,19 @@ struct Webchat: Sendable {
         guard !accounts.isEmpty, accounts.allSatisfy(Self.isID) else { throw AgentError.invalidResponse }
         return try await post("v1/scheduled", session,
                               ["kind": "gmail_brief", "when": "0 9,18 * * *", "accounts": accounts.sorted()])
+    }
+
+    func previewInterest(_ session: CloudSession, includeJobs: Bool) async throws -> InterestPreview {
+        try await post("v1/interest-preview", session, ["days": 0, "include_jobs": includeJobs])
+    }
+
+    func createInterestBrief(_ session: CloudSession, when: String, includeJobs: Bool) async throws -> ScheduledTask {
+        try await post("v1/scheduled", session, ["kind": "interest_brief", "when": when, "include_jobs": includeJobs])
+    }
+
+    func rescheduleInterest(_ session: CloudSession, id: String, when: String) async throws -> ScheduledTask {
+        guard Self.isID(id) else { throw AgentError.invalidResponse }
+        return try await post("v1/scheduled/" + id, session, ["action": "reschedule", "when": when])
     }
 
     func updateSchedule(_ session: CloudSession, id: String, action: String) async throws -> ScheduledTask {

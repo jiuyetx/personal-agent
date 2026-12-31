@@ -326,6 +326,9 @@ func (s *store) appendTimelineTurn(ctx context.Context, id string, w *timelineWr
 }
 
 func (w *timelineWrite) selectOptions(source turn, choice *suggestionChoice) error {
+	if isInterestTurn(source) {
+		return errDenied
+	}
 	if choice.Refresh {
 		if len(choice.Options) != 0 {
 			return errInvalid

@@ -65,6 +65,69 @@ func TestIsolatedPostgres(t *testing.T) {
 	if res.Code != 401 || !validID.MatchString(res.Header().Get("X-Trace-Id")) {
 		t.Fatal("server wiring")
 	}
+	t.Run("InterestInvalidConfiguration", func(t *testing.T) {
+		t.Setenv("WEBCHAT_INTEREST_GRANTS", `[{"owner":123,"jobs":true,"unexpected":true}]`)
+		handler, closeInvalid, err := Open(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("invalid interest grant stopped unrelated services: %v", err)
+		}
+		defer closeInvalid()
+		if r := request(handler, "GET", "/v1/scheduled", "", ""); r.Code != 401 {
+			t.Fatalf("unrelated API unavailable: %d", r.Code)
+		}
+	})
+	t.Run("InterestMigrationAndPrivileges", func(t *testing.T) {
+		oldQueue, _ := migrationFiles.ReadFile("migrations/008_schedule.sql")
+		if err := applyMigrationSet(ctx, adminDB, []string{string(oldQueue), "SELECT 1 / 0;"}); err == nil {
+			t.Fatal("injected migration failure succeeded")
+		}
+		if safe, err := openStore(ctx, runtimeDSN, key); err != nil {
+			t.Fatalf("failed migration left mixed queues: %v", err)
+		} else {
+			safe.db.Close()
+		}
+		if _, err := adminDB.Exec(ctx, "REVOKE EXECUTE ON FUNCTION webchat.claim_scheduled(integer) FROM pa_webchat"); err != nil {
+			t.Fatal(err)
+		}
+		if unsafe, err := openStore(ctx, runtimeDSN, key); err == nil {
+			unsafe.db.Close()
+			t.Fatal("accepted missing ordinary queue privilege")
+		}
+		if _, err := adminDB.Exec(ctx, "GRANT EXECUTE ON FUNCTION webchat.claim_scheduled(integer) TO pa_webchat"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adminDB.Exec(ctx, string(oldQueue)); err != nil {
+			t.Fatal(err)
+		}
+		if unsafe, err := openStore(ctx, runtimeDSN, key); err == nil {
+			unsafe.db.Close()
+			t.Fatal("accepted mixed scheduler queue")
+		}
+		newQueue, _ := migrationFiles.ReadFile("migrations/020_interest_queue.sql")
+		if _, err := adminDB.Exec(ctx, string(newQueue)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adminDB.Exec(ctx, "REVOKE UPDATE(interest_progress) ON webchat.scheduled FROM pa_webchat"); err != nil {
+			t.Fatal(err)
+		}
+		if unsafe, err := openStore(ctx, runtimeDSN, key); err == nil {
+			unsafe.db.Close()
+			t.Fatal("accepted missing interest column privilege")
+		}
+		if _, err := adminDB.Exec(ctx, "GRANT UPDATE(interest_progress) ON webchat.scheduled TO pa_webchat"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat.scheduled RENAME COLUMN interest_checked_at TO interest_checked_at_missing"); err != nil {
+			t.Fatal(err)
+		}
+		if unsafe, err := openStore(ctx, runtimeDSN, key); err == nil {
+			unsafe.db.Close()
+			t.Fatal("accepted missing interest migration")
+		}
+		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat.scheduled RENAME COLUMN interest_checked_at_missing TO interest_checked_at"); err != nil {
+			t.Fatal(err)
+		}
+	})
 	for _, table := range []string{"conversations", "turns", "grants", "tasks", "memories", "google_connections", "social_identities", "sessions", "mail_digests", "scheduled", "actions", "mail_rules", "goals", "knowledge_files", "workflows", "feed_reads", "followup_settings", "agent_events", "push_devices", "push_queue"} {
 		if _, err := adminDB.Exec(ctx, "ALTER TABLE webchat."+table+" DISABLE ROW LEVEL SECURITY"); err != nil {
 			t.Fatal(err)
@@ -106,6 +169,20 @@ func TestIsolatedPostgres(t *testing.T) {
 	t.Run("InlineChoices", func(t *testing.T) { checkInlineChoices(t, db) })
 	t.Run("TimelineLive", func(t *testing.T) { checkTimelineLive(t, db) })
 	t.Run("ScheduledBrief", func(t *testing.T) { checkScheduledBrief(t, db) })
+	t.Run("InterestReauditDelivery", func(t *testing.T) { checkInterestReauditDelivery(t, db) })
+	t.Run("InterestDirectedDelivery", func(t *testing.T) { checkInterestDirectedDelivery(t, db) })
+	t.Run("ScheduledInterest", func(t *testing.T) {
+		parallel, err := openStore(t.Context(), strings.Replace(runtimeDSN, "pool_max_conns=1", "pool_max_conns=4", 1), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer parallel.db.Close()
+		checkScheduledInterest(t, parallel, runtimeDSN, key)
+		checkInterestPartialFailure(t, parallel)
+		checkInterestStaleBarkClaim(t, parallel)
+		checkInterestRevokedNoRecall(t, parallel)
+		checkInterestPreviewDeliveryQuota(t, parallel)
+	})
 	t.Run("ScheduledReceipt", func(t *testing.T) { checkScheduledReceipt(t, db) })
 	t.Run("ScheduleAPI", func(t *testing.T) { checkScheduleAPI(t, db) })
 	t.Run("ConnectorIsolation", func(t *testing.T) { checkConnectorIsolation(t, db) })

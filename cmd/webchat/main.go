@@ -26,6 +26,10 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) == 2 && os.Args[1] == "release-compatibility" {
+		fmt.Println("webchat-atomic-interest-v1")
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
 		if err := migrate(ctx, os.Args[2:]); err != nil {
 			log.Fatal("webchat migrate failed: ", err)
@@ -116,7 +120,52 @@ func migrate(ctx context.Context, args []string) error {
 		return err
 	}
 	defer conn.Close(ctx)
-	if err := webchat.ApplyMigrations(ctx, conn); err != nil {
+	// The receiver stops the service before migration. Refuse to proceed if
+	// any other runtime connection still exists; operators must also prevent
+	// new external clients from connecting during the maintenance window.
+	var writers bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_stat_activity
+		WHERE datname=current_database() AND usename='pa_webchat' AND pid<>pg_backend_pid()
+	)`).Scan(&writers); err != nil {
+		return err
+	}
+	if writers {
+		return errors.New("webchat runtime connections remain")
+	}
+	// The service is stopped, but another client could still reconnect while
+	// the implicit migration transaction is open. Revoke CONNECT for the whole
+	// window and restore the original grants if the batch fails. Successful
+	// migrations own the final privilege state (PUBLIC stays revoked).
+	var hadPublic, hadRole bool
+	if err := conn.QueryRow(ctx, `SELECT CASE WHEN datacl IS NULL THEN true
+		ELSE EXISTS (SELECT 1 FROM aclexplode(datacl) a WHERE a.grantee=0 AND a.privilege_type='CONNECT') END,
+		has_database_privilege('pa_webchat', current_database(), 'CONNECT')
+		FROM pg_database WHERE datname=current_database()`).Scan(&hadPublic, &hadRole); err != nil {
+		return err
+	}
+	dbIdent := fmt.Sprintf("%q", *db)
+	for _, stmt := range []string{
+		fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM PUBLIC", dbIdent),
+		fmt.Sprintf("REVOKE CONNECT ON DATABASE %s FROM pa_webchat", dbIdent),
+	} {
+		if _, err := conn.Exec(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	err = webchat.ApplyMigrations(ctx, conn)
+	if err != nil {
+		restore, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if hadPublic {
+			_, _ = conn.Exec(restore, fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO PUBLIC", dbIdent))
+		}
+		if hadRole {
+			_, _ = conn.Exec(restore, fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO pa_webchat", dbIdent))
+		}
+		return err
+	}
+	if _, err := conn.Exec(ctx, fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO pa_webchat", dbIdent)); err != nil {
 		return err
 	}
 	fmt.Println("webchat migrations applied")

@@ -40,6 +40,7 @@ type Config struct {
 }
 
 type server struct {
+	interest   *interestReader
 	googleApps *googlePlugin
 	social     *socialLogin
 	fast       string
@@ -74,6 +75,11 @@ func client(timeout time.Duration) *http.Client {
 }
 
 func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
+	interest, err := newInterestReader(os.Getenv("WEBCHAT_INTEREST_GRANTS"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "兴趣简报配置无效，已关闭该功能。")
+		interest = nil
+	}
 	apns, err := newAPNS()
 	if err != nil {
 		return nil, nil, err
@@ -113,6 +119,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		return nil, nil, err
 	}
 	s := &server{
+		interest:   interest,
 		operatorID: c.OperatorID, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), dailyLimit: limit,
 		tools:  os.Getenv("WEBCHAT_NO_TOOLS") == "",
 		auth:   authn,
@@ -153,6 +160,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		})
 	}
 	every(20*time.Second, s.scheduleTick)
+	every(20*time.Second, s.interestScheduleTick)
 	every(2*time.Second, s.workflowTick)
 	every(30*time.Second, func(ctx context.Context, st *store) { s.followupTick(ctx, st, time.Now()) })
 	if s.apns != nil {
@@ -215,6 +223,7 @@ func (s *server) routes() http.Handler {
 	register(10*time.Second, 32<<10, s.followupsAPI, "GET /v1/followups", "POST /v1/followups")
 	register(6*time.Second, 32<<10, s.pushAPI, "GET /v1/push", "POST /v1/push")
 	register(10*time.Second, 4<<10, s.scheduled, "GET /v1/scheduled", "POST /v1/scheduled", "POST /v1/scheduled/{id}")
+	register(60*time.Second, 4<<10, s.interestPreviewAPI, "POST /v1/interest-preview")
 	register(10*time.Second, 0, s.today, "GET /v1/today")
 	register(8*time.Second, 32<<10, s.feedAPI, "GET /v1/feed", "POST /v1/feed")
 	register(60*time.Second, 4<<10, s.actionsAPI, "GET /v1/actions/{id}", "GET /v1/actions", "POST /v1/actions/{id}")

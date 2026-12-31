@@ -12,6 +12,8 @@ import (
 // Search runs inside the owner-scoped transaction. Turn payloads are
 // encrypted, so matching happens after decryption on a bounded window of the
 // most recently updated conversations rather than in SQL.
+type interestModelSearchKey struct{}
+
 type searchHit struct {
 	Conversation string    `json:"conversation_id"`
 	Title        string    `json:"title"`
@@ -86,6 +88,9 @@ func (s *store) search(ctx context.Context, owner int64, query string) ([]search
 				return err
 			}
 			t.Revision = rev
+			if hidden, _ := ctx.Value(interestModelSearchKey{}).(bool); hidden && isInterestTurn(t) {
+				continue
+			}
 			if rev == 1 {
 				titles[conv] = conversationTitle(t.Question)
 			}
@@ -134,6 +139,9 @@ func (s *store) search(ctx context.Context, owner int64, query string) ([]search
 			var t turn
 			if err := s.openJSON(binding(owner, conv, 1), payload, &t); err != nil {
 				return err
+			}
+			if hidden, _ := ctx.Value(interestModelSearchKey{}).(bool); hidden && isInterestTurn(t) {
+				continue
 			}
 			titles[conv] = conversationTitle(t.Question)
 		}

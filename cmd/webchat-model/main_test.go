@@ -362,3 +362,15 @@ func TestRelayLocalOllama(t *testing.T) {
 		t.Logf("stream=%t, Ollama %s HTTP %d, %s", tc.stream, ollama.Code, ollama.Status, time.Since(start).Round(time.Millisecond))
 	}
 }
+
+func TestInterestPromptBudgetAcceptedByRelay(t *testing.T) {
+	content := strings.Repeat("资料", 1300)
+	raw, err := json.Marshal(map[string]any{"model": sampleModel, "messages": []map[string]string{{"role": "system", "content": chat.WebchatPlainPrompt}, {"role": "user", "content": content}}, "stream": false, "think": false, "options": map[string]int{"num_predict": 2048}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var in input
+	if reason := in.rejection(raw, sampleModel); reason != "" {
+		t.Fatalf("valid bounded interest prompt rejected: %s", reason)
+	}
+}

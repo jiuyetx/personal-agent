@@ -85,7 +85,7 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 					return "", err
 				}
 				if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok {
-					w.schedules = append(w.schedules, scheduledItem{row, args.Text})
+					w.schedules = append(w.schedules, scheduledItem{schedRow: row, Text: args.Text})
 					w.taskCreated = true
 				}
 				return fmt.Sprintf("Scheduled %s. %s", formatSched(row), "The server runs this automatically even if the app is closed, and posts the result in chat. No user message is needed."), nil
@@ -93,7 +93,7 @@ func (s *server) scheduleTools(owner int64, conversation string) []chat.Tool {
 		},
 		{
 			Name:        "schedule_list",
-			Description: "List the user's authoritative server-side scheduled tasks (reminder, prompt, gmail_brief) with ids, kinds, expressions and next run times. Call this before claiming whether automatic scheduling or proactive delivery is enabled.",
+			Description: "List the user's authoritative server-side scheduled tasks (reminder, prompt, gmail_brief, interest_brief) with ids, kinds, expressions and next run times. Call this before claiming whether automatic scheduling or proactive delivery is enabled.",
 			Parameters:  scheduleListSchema,
 			ReadOnly:    true,
 			Run: toolArgs(func(ctx context.Context, _ struct{}) (string, error) {
@@ -176,14 +176,34 @@ func (s *server) scheduleTick(ctx context.Context, st *store) {
 	}
 }
 
+func (s *server) interestScheduleTick(ctx context.Context, st *store) {
+	claims, err := st.claimInterestScheduled(ctx, 4)
+	if err != nil {
+		return
+	}
+	for _, c := range claims {
+		s.fireScheduled(ctx, st, c.Owner, c.ID)
+	}
+}
+
 func (s *server) fireScheduled(ctx context.Context, st *store, owner int64, id string) {
 	row, plain, err := st.scheduledGet(ctx, owner, id)
-	if err != nil || row.Status != "active" || row.NextRunAt.After(time.Now()) {
+	if err != nil {
+		if row.Kind == interestBriefKind && row.Status == "active" {
+			_ = st.interestInvalid(ctx, owner, row)
+		}
+		return
+	}
+	if row.Status != "active" || row.NextRunAt.After(time.Now()) {
 		return
 	}
 	var payload schedPayload
 	if json.Unmarshal(plain, &payload) != nil || strings.TrimSpace(payload.Text) == "" {
-		_ = st.scheduledAdvance(ctx, owner, id, row.NextRunAt, row.NextRunAt, "failed")
+		if row.Kind == interestBriefKind {
+			_ = st.interestInvalid(ctx, owner, row)
+		} else {
+			_ = st.scheduledAdvance(ctx, owner, id, row.NextRunAt, row.NextRunAt, "failed")
+		}
 		return
 	}
 	sch, err := schedule.ParseStored(row.Spec)
@@ -202,7 +222,18 @@ func (s *server) fireScheduled(ctx context.Context, st *store, owner int64, id s
 		next = fireAt
 	}
 	if terminal == "failed" {
-		_ = st.scheduledAdvance(ctx, owner, id, fireAt, next, terminal)
+		if row.Kind == interestBriefKind {
+			_ = st.interestInvalid(ctx, owner, row)
+		} else {
+			_ = st.scheduledAdvance(ctx, owner, id, fireAt, next, terminal)
+		}
+		return
+	}
+	if row.Kind == interestBriefKind {
+		if !next.After(now) && terminal == "" {
+			next, _ = sch.First(now)
+		}
+		s.fireInterestBrief(ctx, st, owner, row, payload, next)
 		return
 	}
 	if row.Kind == gmailBriefKind {

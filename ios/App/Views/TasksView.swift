@@ -9,6 +9,7 @@ struct TasksView: View {
     @State private var problem: String?
     @State private var creating = false
     @State private var busyID: String?
+    @State private var rescheduling: ScheduledTask?
     let api: Webchat
     let session: CloudSession
     let select: (String) -> Void
@@ -55,6 +56,9 @@ struct TasksView: View {
             .sheet(isPresented: $creating) {
                 ScheduleEditor(api: api, session: session) { Task { await reload() } }
             }
+            .sheet(item: $rescheduling) { task in
+                InterestTimeEditor(api: api, session: session, task: task) { Task { await reload() } }
+            }
         }
     }
 
@@ -79,7 +83,18 @@ struct TasksView: View {
                         }
                         Text("已执行 \(task.runs) 次").font(.caption).foregroundStyle(.secondary)
                     }
-                    Text(task.spec == "0 9,18 * * *" ? "每天 09:00、18:00 · 北京时间" : task.spec).font(.caption2).foregroundStyle(.secondary)
+                    Text(scheduleText(task)).font(.caption2).foregroundStyle(.secondary)
+                    if task.kind == "interest_brief", let checked = task.checkedAt {
+                        Text("上次检查 \(Date(timeIntervalSince1970: TimeInterval(checked)), format: .dateTime.month().day().hour().minute())")
+                            .font(.caption2).foregroundStyle(.secondary).environment(\.timeZone, TimeZone(secondsFromGMT: 8 * 3600)!)
+                    }
+                    if task.kind == "interest_brief", task.problem == true {
+                        Text("来源检查异常，请稍后检查").font(.caption2).foregroundStyle(.orange)
+                    }
+                    if task.kind == "interest_brief", let reasons = task.skipReasons, !reasons.isEmpty {
+                        Text(reasons.keys.sorted().map { "\($0) \(reasons[$0] ?? 0)" }.joined(separator: " · "))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
                 if busyID == task.id { ProgressView() }
@@ -88,6 +103,9 @@ struct TasksView: View {
         }
         .buttonStyle(.plain)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if task.kind == "interest_brief" && (task.isActive || task.status == "paused") {
+                Button("调整时间") { rescheduling = task }.tint(.blue)
+            }
             if task.isActive {
                 Button("取消", role: .destructive) { Task { await update(task, "cancel") } }
                 Button("暂停") { Task { await update(task, "pause") } }
@@ -98,6 +116,16 @@ struct TasksView: View {
                 Button("取消", role: .destructive) { Task { await update(task, "cancel") } }
             }
         }
+    }
+
+    private func scheduleText(_ task: ScheduledTask) -> String {
+        if task.kind == "interest_brief" {
+            let fields = task.spec.split(separator: " ")
+            if fields.count == 5, let minute = Int(fields[0]), let hour = Int(fields[1]) {
+                return String(format: "每天 %02d:%02d · 北京时间", hour, minute)
+            }
+        }
+        return task.spec == "0 9,18 * * *" ? "每天 09:00、18:00 · 北京时间" : task.spec
     }
 
     private func statusTitle(_ status: String) -> String {
@@ -140,9 +168,13 @@ private struct ScheduleEditor: View {
     @State private var selected = Set<String>()
     @State private var kind = "reminder"
     private var isBrief: Bool { kind == "gmail_brief" }
+    private var isInterest: Bool { kind == "interest_brief" }
+    @State private var includeJobs = false
+    @State private var preview: InterestPreview?
+    @State private var previewing = false
     private var inboxes: [GoogleLink] { google.accounts.filter { $0.kind == .gmail } }
     private var canSave: Bool {
-        isBrief ? !selected.isEmpty : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        isInterest || (isBrief ? !selected.isEmpty : !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
     @State private var frequency = "once"
     @State private var time = Date.now.addingTimeInterval(3600)
@@ -167,9 +199,18 @@ private struct ScheduleEditor: View {
                         Text("提醒（原样发送）").tag("reminder")
                         Text("执行（AI 处理后回复）").tag("prompt")
                         Text("Gmail 早晚报").tag("gmail_brief")
+                        Text("个人兴趣简报").tag("interest_brief")
                     }
                     if isBrief {
                         LabeledContent("每天", value: "09:00、18:00 北京时间")
+                    } else if isInterest {
+                        DatePicker("每天执行", selection: $time, displayedComponents: .hourAndMinute).environment(\.timeZone, beijing)
+                        Toggle("包含已授权的招聘岗位", isOn: $includeJobs)
+                        Button(previewing ? "正在预览…" : "预览最近 24 小时") { Task { await previewBrief() } }.disabled(previewing || busy)
+                        if let preview {
+                            Text(preview.text).textSelection(.enabled)
+                            if preview.failed > 0 { Text("部分来源暂不可用").foregroundStyle(.secondary) }
+                        }
                     } else {
                         Picker("重复", selection: $frequency) {
                             Text("仅一次").tag("once")
@@ -189,6 +230,8 @@ private struct ScheduleEditor: View {
                 } footer: {
                     if isBrief {
                         Text("服务器会在后台读取所选收件箱。新增和更新的邮件会合并为一条纯文字摘要，分类只显示在对话中。")
+                    } else if isInterest {
+                        Text("按北京时间每天一次。岗位需要单独授权，空期不发送消息。需要更改岗位范围时，请取消后重新创建。")
                     } else {
                         Text("执行时间按北京时间显示。也可以在对话中委托更复杂的周期任务。")
                     }
@@ -215,6 +258,15 @@ private struct ScheduleEditor: View {
                 }
                 if let problem { Text(problem).foregroundStyle(.secondary) }
             }
+            .onChange(of: includeJobs) { _, _ in preview = nil }
+            .onChange(of: kind) { _, value in
+                if value == "interest_brief" {
+                    var calendar = Calendar(identifier: .gregorian)
+                    calendar.timeZone = beijing
+                    time = calendar.date(bySettingHour: 8, minute: 0, second: 0, of: .now) ?? .now
+                    preview = nil
+                }
+            }
             .navigationTitle("新建定时任务")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -228,6 +280,14 @@ private struct ScheduleEditor: View {
         }
     }
 
+    private func previewBrief() async {
+        previewing = true
+        problem = nil
+        defer { previewing = false }
+        do { preview = try await api.previewInterest(session, includeJobs: includeJobs) }
+        catch { problem = error.localizedDescription }
+    }
+
     private func create() async {
         busy = true
         problem = nil
@@ -235,6 +295,12 @@ private struct ScheduleEditor: View {
         do {
             if isBrief {
                 _ = try await api.createGmailBrief(session, accounts: selected)
+            } else if isInterest {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = beijing
+                formatter.dateFormat = "HH:mm"
+                _ = try await api.createInterestBrief(session, when: "@daily " + formatter.string(from: time), includeJobs: includeJobs)
             } else {
                 _ = try await api.createSchedule(session, kind: kind, when: expression,
                                                  text: text.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -244,5 +310,44 @@ private struct ScheduleEditor: View {
         } catch AgentError.http(409) where isBrief {
             problem = "已有一份早晚报。请先恢复或取消原任务，再更换邮箱。"
         } catch { problem = error.localizedDescription }
+    }
+}
+
+
+private struct InterestTimeEditor: View {
+    let api: Webchat
+    let session: CloudSession
+    let task: ScheduledTask
+    let saved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var time = Date.now
+    @State private var busy = false
+    @State private var problem: String?
+    private let beijing = TimeZone(secondsFromGMT: 8 * 3600)!
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                DatePicker("每天执行", selection: $time, displayedComponents: .hourAndMinute).environment(\.timeZone, beijing)
+                Text("北京时间").foregroundStyle(.secondary)
+                if let problem { Text(problem).foregroundStyle(.secondary) }
+            }
+            .navigationTitle("调整简报时间")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
+                ToolbarItem(placement: .confirmationAction) { Button("保存") { Task { await save() } }.disabled(busy) }
+            }
+            .onAppear { if let next = task.nextRunAt { time = Date(timeIntervalSince1970: TimeInterval(next)) } }
+        }
+    }
+    private func save() async {
+        busy = true
+        defer { busy = false }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = beijing
+        formatter.dateFormat = "HH:mm"
+        do { _ = try await api.rescheduleInterest(session, id: task.id, when: "@daily " + formatter.string(from: time)); saved(); dismiss() }
+        catch { problem = error.localizedDescription }
     }
 }

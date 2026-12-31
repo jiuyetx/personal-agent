@@ -177,7 +177,7 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 			Parameters:  convSearchSchema,
 			ReadOnly:    true,
 			Run: toolArgs(func(ctx context.Context, args convSearchArgs) (string, error) {
-				hits, err := s.store.search(ctx, owner, args.Query)
+				hits, err := s.store.search(context.WithValue(ctx, interestModelSearchKey{}, true), owner, args.Query)
 				if err != nil {
 					return "", err
 				}

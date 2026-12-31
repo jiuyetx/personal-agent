@@ -202,13 +202,24 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
             }
             if url.host?.hasPrefix("outage-") == true { code = 502 }
             body = #"{"session_id":"\#(trace)","operator":false}"#
+        case "/v1/interest-preview":
+            let fields = (try? JSONSerialization.jsonObject(with: Self.requestData(request))) as? [String: Any]
+            if request.httpMethod != "POST" || fields?["days"] as? Int != 0 || fields?["include_jobs"] as? Bool != true { code = 400 }
+            body = #"{"text":"合成简报","failed":0,"reasons":{}}"#
         case "/v1/scheduled":
             let fields = (try? JSONSerialization.jsonObject(with: Self.requestData(request))) as? [String: Any]
-            if request.httpMethod != "POST" || fields?["kind"] as? String != "gmail_brief" ||
-                fields?["accounts"] as? [String] != [id, trace] || fields?["when"] as? String != "0 9,18 * * *" {
-                code = 400
+            if fields?["kind"] as? String == "interest_brief" {
+                if request.httpMethod != "POST" || fields?["when"] as? String != "@daily 08:00" || fields?["include_jobs"] as? Bool != true { code = 400 }
+                body = #"{"id":"\#(trace)","kind":"interest_brief","spec":"0 8 * * *","text":"个人兴趣简报","status":"active","runs":0,"checked_at":100,"problem":false,"conversation_id":"\#(id)"}"#
+            } else {
+                if request.httpMethod != "POST" || fields?["kind"] as? String != "gmail_brief" ||
+                    fields?["accounts"] as? [String] != [id, trace] || fields?["when"] as? String != "0 9,18 * * *" { code = 400 }
+                body = #"{"id":"\#(trace)","kind":"gmail_brief","spec":"0 9,18 * * *","text":"Gmail 早晚报","status":"active","runs":0,"conversation_id":"\#(id)"}"#
             }
-            body = #"{"id":"\#(trace)","kind":"gmail_brief","spec":"0 9,18 * * *","text":"Gmail 早晚报","status":"active","runs":0,"conversation_id":"\#(id)"}"#
+        case "/v1/scheduled/" + trace:
+            let fields = (try? JSONSerialization.jsonObject(with: Self.requestData(request))) as? [String: Any]
+            if request.httpMethod != "POST" || fields?["action"] as? String != "reschedule" || fields?["when"] as? String != "@daily 09:30" { code = 400 }
+            body = #"{"id":"\#(trace)","kind":"interest_brief","spec":"30 9 * * *","text":"个人兴趣简报","status":"paused","runs":1,"conversation_id":"\#(id)"}"#
         case "/v1/conversations":
             body = #"[{"conversation_id":"\#(id)","title":"计划","revision":3,"updated_at":"2026-08-01T10:00:00Z"}]"#
         case "/v1/conversations/" + id:
@@ -888,4 +899,14 @@ private let connectionEvent = "event: connection_required\ndata: {\"kind\":\"gma
     await #expect(throws: AgentError.invalidResponse) {
         try await api.createGmailBrief(fixture, accounts: [])
     }
+}
+
+@Test func interestPreviewCreateAndRescheduleContracts() async throws {
+    let api = client()
+    let preview = try await api.previewInterest(fixture, includeJobs: true)
+    #expect(preview.text == "合成简报" && preview.failed == 0)
+    let task = try await api.createInterestBrief(fixture, when: "@daily 08:00", includeJobs: true)
+    #expect(task.kind == "interest_brief" && task.checkedAt == 100 && task.problem == false)
+    let moved = try await api.rescheduleInterest(fixture, id: trace, when: "@daily 09:30")
+    #expect(moved.status == "paused" && moved.spec == "30 9 * * *")
 }

@@ -207,6 +207,28 @@ class ReleaseTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "ambiguous webchat database target"):
                     receiver.webchat_target()
 
+    def test_webchat_target_systemd_environment_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            api = root / "api.env"
+            api.write_text('WEBCHAT_DATABASE_URL="dbname=pa_webchat_test port=55432"\n')
+            other = root / "other.env"
+            other.write_text('OTHER_SETTING=1\n')
+            second = root / "second.env"
+            second.write_text('WEBCHAT_DATABASE_URL=dbname=pa_webchat_stale\n')
+            missing = root / "missing.env"
+            for files in (
+                f"{api} (ignore_errors=no)\n{other} (ignore_errors=yes)",
+                f"{api} (ignore_errors=no) {other} (ignore_errors=yes)",
+                f"-{missing} (ignore_errors=yes)\n{api} (ignore_errors=no)",
+            ):
+                with self.subTest(files=files), patch.object(receiver, "systemctl", Mock(side_effect=["", files])):
+                    self.assertEqual(receiver.webchat_target(), ("pa_webchat_test", "55432"))
+            files = f"{api} (ignore_errors=no)\n{second} (ignore_errors=yes)"
+            with patch.object(receiver, "systemctl", Mock(side_effect=["", files])):
+                with self.assertRaisesRegex(RuntimeError, "ambiguous webchat database target"):
+                    receiver.webchat_target()
+
     def test_migrate_forwards_only_database_and_port(self):
         env = 'WEBCHAT_DATABASE_URL="host=/var/run/postgresql port=55432 user=pa_webchat dbname=pa_webchat"'
         with patch.object(receiver, "systemctl", side_effect=[env, ""]), \

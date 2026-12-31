@@ -116,18 +116,31 @@ def webchat_target():
         for token in shlex.split(env):
             if token.startswith("WEBCHAT_DATABASE_URL="):
                 values.append(token.split("=", 1)[1])
-        for token in shlex.split(files):
-            path = token.split("(", 1)[0].lstrip("-")
-            for line in Path(path).read_text().splitlines():
-                line = line.strip()
-                if not line or line.startswith(("#", ";")):
+        ignore_errors = re.compile(r"\s*\(ignore_errors=(?:yes|no)\)")
+        for line in files.splitlines():
+            # systemctl may print several entries per line as
+            # "path (ignore_errors=no)"; strip the annotation, then split.
+            for token in shlex.split(ignore_errors.sub("", line)):
+                optional = token.startswith("-")
+                path = token[1:] if optional else token
+                if not path:
                     continue
-                if re.match(r"^WEBCHAT_DATABASE_URL\s*=", line):
-                    key, value = line.split("=", 1)
-                    parts = shlex.split(value, comments=False)
-                    if key.strip() != "WEBCHAT_DATABASE_URL" or len(parts) != 1:
-                        raise ValueError("ambiguous configuration")
-                    values.append(parts[0])
+                try:
+                    text = Path(path).read_text()
+                except OSError:
+                    if optional:
+                        continue
+                    raise
+                for eline in text.splitlines():
+                    eline = eline.strip()
+                    if not eline or eline.startswith(("#", ";")):
+                        continue
+                    if re.match(r"^WEBCHAT_DATABASE_URL\s*=", eline):
+                        key, value = eline.split("=", 1)
+                        parts = shlex.split(value, comments=False)
+                        if key.strip() != "WEBCHAT_DATABASE_URL" or len(parts) != 1:
+                            raise ValueError("ambiguous configuration")
+                        values.append(parts[0])
     except (OSError, ValueError):
         raise RuntimeError("invalid webchat configuration") from None
     if len(values) != 1:

@@ -31,6 +31,8 @@ iOS 测试和构建仅在本地按需运行。在 Mac 上进入 `ios/`，执行 
 
 切换前，运维可在审阅过的源码副本运行 `sha256sum deploy/pa-release`，在目标机运行 `sha256sum /usr/local/sbin/pa-release` 与 `stat -c '%U:%a' /usr/local/sbin/pa-release`，核对摘要相同且结果为 `root:755`。在目标机运行 `sudo -u pa_webchat /usr/local/bin/webchat release-compatibility`：只有输出 `webchat-atomic-interest-v1` 且退出码为 0 的旧程序才可自动恢复，首次从更早版本切换时该检查预期失败，须事先准备兼容程序和已演练的数据库备份恢复方案。
 
+维护窗口须停止其他使用 Webchat 数据库角色的客户端，并阻止它们在迁移期间重新连接；停止服务后可由管理员查询 `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename='pa_webchat';`，确认结果为 0。迁移程序也会在执行前检查现存运行角色连接并拒绝非零结果，但该瞬时检查本身不阻止之后的新连接，维护窗口的访问控制仍是运维前提。
+
 恢复或重新启用服务前，由数据库管理员在 Webchat 库检查 `webchat.claim_scheduled(integer)` 和 `webchat.claim_interest_scheduled(integer)` 的定义及运行角色执行权限，确认前者排除、后者只领取 `interest_brief`，再检查任务状态和待发队列；不要对生产库使用本地隔离测试脚本。这些步骤是运维前置条件，仓库变更不会自动操作远端。
 
 `webchat-atomic-interest-v1` 是发布恢复兼容契约：同一标识的程序须能安全使用彼此完成迁移后的数据库，并保留历史隔离和分队列；未来出现不兼容的表或行为时必须更换标识，不能仅沿用字符串。该标识不是签名，不能替代受信任上传及构建流程。

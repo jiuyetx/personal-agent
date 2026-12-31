@@ -120,6 +120,19 @@ func migrate(ctx context.Context, args []string) error {
 		return err
 	}
 	defer conn.Close(ctx)
+	// The receiver stops the service before migration. Refuse to proceed if
+	// any other runtime connection still exists; operators must also prevent
+	// new external clients from connecting during the maintenance window.
+	var writers bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pg_stat_activity
+		WHERE datname=current_database() AND usename='pa_webchat' AND pid<>pg_backend_pid()
+	)`).Scan(&writers); err != nil {
+		return err
+	}
+	if writers {
+		return errors.New("webchat runtime connections remain")
+	}
 	if err := webchat.ApplyMigrations(ctx, conn); err != nil {
 		return err
 	}

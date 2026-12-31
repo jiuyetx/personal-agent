@@ -19,6 +19,7 @@ printf '\nSELECT 1 / 0;\n' >> "$stage/bad/internal/webchat/migrations/020_intere
 (cd "$stage/bad" && go build -o "$stage/bad-webchat" ./cmd/webchat)
 go build -o "$stage/current-webchat" ./cmd/webchat
 "$stage/runtime/webchat" migrate --db pa_webchat_test --socket "$stage" --port 55182 >/dev/null
+WEBCHAT_RELEASE_TEST_SOCKET="$stage" go test ./cmd/webchat -run '^TestMigrateRefusesLiveRuntimeConnection$' -count=1
 PA_RELEASE_CHECK_STAGE="$stage" PA_RELEASE_CHECK_REPO="$repo" python3 deploy/release_fixture_pg.py fresh
 WEBCHAT_RELEASE_TEST_DSN="host=$stage port=55182 user=pa_webchat dbname=pa_webchat_test sslmode=disable" WEBCHAT_RELEASE_SEED=1 go test ./internal/webchat -run '^TestReleaseHistoryFixture$' -count=1
 psql -X -v ON_ERROR_STOP=1 -h "$stage" -p 55182 -U postgres pa_webchat_test <<'SQL'

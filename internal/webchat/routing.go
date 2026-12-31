@@ -144,10 +144,21 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 		if err != nil {
 			return "", errModel
 		}
-		return s.modelRound(ctx, owner, tier, reason, len(body), fallback, &emitted, func(sub context.Context) (string, int, error) {
+		answer, err := s.modelRound(ctx, owner, tier, reason, len(body), fallback, &emitted, func(sub context.Context) (string, int, error) {
 			answer, err := s.model.complete(sub, body, emit)
 			return answer, len(answer), err
 		})
+		// One-shot and protocol fallback requests cannot verify a calendar.
+		// Keep the final streamed text and the persisted answer identical.
+		if err == nil && needsCalendarCheck(q, answer, nil) {
+			if emit != nil {
+				if err := emit(calendarDisclaimer); err != nil {
+					return "", err
+				}
+			}
+			answer += calendarDisclaimer
+		}
+		return answer, err
 	}
 	// The fast, one-shot prompt explicitly denies tool access. Don't let it
 	// answer an iOS connector question before the tool loop gets a chance.
@@ -248,14 +259,17 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		}
 	})
 	checkpoint := connectionCheckpoint{}
-	if device && events != nil {
-		for i := range tools {
+	for i := range tools {
+		if device && events != nil {
 			tools[i] = checkpoint.wrap(tools[i])
 		}
+		tools[i] = t.tracedTool(tools[i])
 	}
 	var lastResults []chat.ToolResult
+	used := make(toolEvidence)
 	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
 		lastResults = tr.Results
+		used.record(tr.Results)
 		messages := append([]message{}, base...)
 		messages = append(messages, toolMessages(tr.Results)...)
 		payload := map[string]any{"model": s.model.model, "messages": messages, "stream": false, "think": false, "options": map[string]int{"num_predict": 2048}}
@@ -293,6 +307,32 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 	if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && ctx.Err() == nil {
 		if receipt := scheduleReceipt(w.schedules, lastResults); receipt != "" {
 			return receipt, nil
+		}
+	}
+	if err == nil && needsCalendarCheck(q, answer, used) {
+		// Carry forward the original results. Never repeat a write, request
+		// HealthKit approval again, or expand this turn's tool permissions.
+		base = calendarRetryMessages(base, lastResults)
+		agent.Tools = slices.DeleteFunc(tools, func(tool chat.Tool) bool {
+			return !tool.ReadOnly || tool.Name == "device_activity" || tool.Name == "device_reminders"
+		})
+		agent.MaxRounds = 1
+		var revised string
+		retryErr := t.step("tools.calendar_retry", func() error {
+			var e error
+			revised, e = agent.Reply(ctx, chat.Request{Question: calendarRetryInstruction + q})
+			return e
+		})
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if retryErr == nil {
+			answer = revised
+		}
+		// Even a calendar lookup during a failed retry cannot substantiate
+		// the original answer, which was generated before that lookup.
+		if retryErr != nil || needsCalendarCheck(q, answer, used) {
+			answer += calendarDisclaimer
 		}
 	}
 	if err == nil && ctx.Err() == nil {

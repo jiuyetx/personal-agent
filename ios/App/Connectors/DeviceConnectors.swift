@@ -81,8 +81,13 @@ final class DeviceConnections {
     func upcoming() throws -> [DeviceItem] {
         try requireAccess(.events)
         let range = AgendaWindow.week()
-        let predicate = store.predicateForEvents(withStart: range.start, end: range.end, calendars: nil)
-        return store.events(matching: predicate).sorted { $0.startDate < $1.startDate }.map {
+        let calendars = store.calendars(for: .event).filter {
+            $0.type != .subscription && $0.type != .birthday && !$0.isSubscribed
+        }
+        guard !calendars.isEmpty else { return [] }
+        let predicate = store.predicateForEvents(withStart: range.start, end: range.end, calendars: calendars)
+        let events = store.events(matching: predicate).filter { $0.status != .canceled }
+        return events.sorted { $0.startDate < $1.startDate }.map {
             DeviceItem(id: "\($0.calendarItemIdentifier)-\($0.startDate.timeIntervalSince1970)",
                        title: $0.title ?? "未命名日程", date: $0.startDate,
                        detail: ($0.isAllDay ? "全天 · " : "") + ($0.calendar?.title ?? "系统日历"),

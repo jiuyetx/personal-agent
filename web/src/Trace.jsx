@@ -240,7 +240,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const [query, setQuery] = useState(readID)
   const [input, setInput] = useState(query)
   const [selected, setSelected] = useState(query)
-  const [pinnedTrace, setPinnedTrace] = useState(null)
+  const [directTarget, setDirectTarget] = useState({ id: '', status: 'idle', trace: null })
   const [win, setWin] = useState('24h')
   const [entryFilter, setEntryFilter] = useState('')
   const [ownerFilter, setOwnerFilter] = useState('')
@@ -251,7 +251,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const [sort, setSort] = useState('recent')
   const [owners, setOwners] = useState([])
   const [rows, setRows] = useState([])
-  const [metrics, setMetrics] = useState(null)
+  const [metricsEntry, setMetricsEntry] = useState({ key: '', data: null })
   const [metricsState, setMetricsState] = useState('loading') // loading | ready | unavailable
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(true)
@@ -259,6 +259,10 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   const detail = useRef(null)
   const openTraceSeq = useRef(0)
   const openTraceAbort = useRef(null)
+  const metricsReqSeq = useRef(0)
+  const currentMetricsKey = `${win}|${ownerFilter}|${entryFilter}`
+  const metrics = metricsEntry.data
+  const metricsStale = metricsEntry.key !== currentMetricsKey
 
   useEffect(() => () => {
     openTraceAbort.current?.abort()
@@ -281,37 +285,45 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
 
   useEffect(() => {
     const control = new AbortController()
+    const seq = ++metricsReqSeq.current
+    const key = currentMetricsKey
     async function loadMetrics() {
       try {
         const response = await request(buildTraceMetricsURL({ window: win, owner: ownerFilter, entry: entryFilter }), session, {
           referrerPolicy: 'no-referrer', signal: control.signal,
         })
         if (!response.headers.get('content-type')?.includes('application/json')) {
-          if (!control.signal.aborted) { setMetrics(null); setMetricsState('unavailable') }
+          if (!control.signal.aborted && metricsReqSeq.current === seq) {
+            setMetricsEntry({ key, data: null })
+            setMetricsState('unavailable')
+          }
           return
         }
         const data = await response.json()
         if (!data || !data.meta || !data.overview) {
-          if (!control.signal.aborted) { setMetrics(null); setMetricsState('unavailable') }
+          if (!control.signal.aborted && metricsReqSeq.current === seq) {
+            setMetricsEntry({ key, data: null })
+            setMetricsState('unavailable')
+          }
           return
         }
-        if (!control.signal.aborted) {
-          setMetrics(data)
+        if (!control.signal.aborted && metricsReqSeq.current === seq) {
+          setMetricsEntry({ key, data })
           setMetricsState('ready')
         }
       } catch (err) {
-        if (control.signal.aborted) return
+        if (control.signal.aborted || metricsReqSeq.current !== seq) return
         if (err.status === 401) {
           onUnauthorized()
           return
         }
-        setMetrics(null)
+        setMetricsEntry({ key, data: null })
         setMetricsState('unavailable')
       }
     }
     loadMetrics()
     return () => control.abort()
-  }, [win, ownerFilter, entryFilter, reload, session, onUnauthorized])
+  }, [currentMetricsKey, win, ownerFilter, entryFilter, reload, session, onUnauthorized])
 
   useEffect(() => {
     if (query && !VALID_TRACE_ID.test(query)) {
@@ -347,11 +359,18 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
     return () => control.abort()
   }, [query, win, ownerFilter, entryFilter, filter, errorKind, stageFilter, bucket, sort, reload, session, onUnauthorized])
 
+  function resetSelection(clearURL = true) {
+    cancelPendingOpen()
+    setDirectTarget({ id: '', status: 'idle', trace: null })
+    setSelected('')
+    if (clearURL) window.history.replaceState(null, '', '/trace')
+  }
+
   function search(id) {
     cancelPendingOpen()
     const clean = id.trim().toLowerCase()
     setSelected(clean)
-    setPinnedTrace(null)
+    setDirectTarget({ id: '', status: 'idle', trace: null })
     setFilter('')
     setErrorKind('')
     setStageFilter('')
@@ -364,54 +383,44 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   }
 
   function changeWindow(nextWin) {
-    cancelPendingOpen()
+    resetSelection(true)
     setWin(nextWin)
     setBucket(null)
-    setPinnedTrace(null)
-    setSelected('')
     if (query) {
       setQuery('')
       setInput('')
-      window.history.replaceState(null, '', '/trace')
     }
   }
 
   function changeEntry(nextEntry) {
-    cancelPendingOpen()
+    resetSelection(true)
     setEntryFilter(nextEntry)
-    setPinnedTrace(null)
-    setSelected('')
+    setBucket(null)
     if (query) {
       setQuery('')
       setInput('')
-      window.history.replaceState(null, '', '/trace')
     }
   }
 
   function changeOwner(nextOwner) {
-    cancelPendingOpen()
+    resetSelection(true)
     setOwnerFilter(nextOwner)
-    setPinnedTrace(null)
-    setSelected('')
+    setBucket(null)
     if (query) {
       setQuery('')
       setInput('')
-      window.history.replaceState(null, '', '/trace')
     }
   }
 
   function filterByStatus(value) {
-    cancelPendingOpen()
+    resetSelection(true)
     setFilter(value)
-    setPinnedTrace(null)
-    setSelected('')
-    window.history.replaceState(null, '', '/trace')
   }
 
   function choose(id) {
     cancelPendingOpen()
+    setDirectTarget({ id: '', status: 'idle', trace: null })
     setSelected(id)
-    setPinnedTrace(null)
     window.history.replaceState(null, '', '/trace?id=' + id)
     if (window.matchMedia('(max-width: 800px)').matches) {
       detail.current?.scrollIntoView({ block: 'start' })
@@ -419,11 +428,10 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
   }
 
   function clearDrilldowns() {
-    cancelPendingOpen()
+    resetSelection(true)
     setBucket(null)
     setErrorKind('')
     setStageFilter('')
-    setPinnedTrace(null)
   }
 
   const filteredRows = rows.filter(row => {
@@ -448,22 +456,33 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
 
   const list = sort === 'recent' ? filteredRows : sortTraceRows(filteredRows, sort)
 
+  // Keep URL ?id= and selected trace synchronized when list updates remove an old selection.
+  useEffect(() => {
+    if (busy || query || !selected || directTarget.status !== 'idle') return
+    if (!list.some(r => r.trace_id === selected)) {
+      setSelected('')
+      window.history.replaceState(null, '', '/trace')
+    }
+  }, [busy, query, selected, directTarget.status, list])
+
   async function openTraceByID(id) {
+    if (metricsStale) return
     cancelPendingOpen()
     const seq = openTraceSeq.current
     setSelected(id)
     window.history.replaceState(null, '', '/trace?id=' + id)
     if (list.some(r => r.trace_id === id)) {
-      setPinnedTrace(null)
+      setDirectTarget({ id: '', status: 'idle', trace: null })
       detail.current?.scrollIntoView({ block: 'start' })
       return
     }
     const rowHit = rows.find(r => r.trace_id === id)
     if (rowHit) {
-      setPinnedTrace(rowHit)
+      setDirectTarget({ id, status: 'ready', trace: rowHit })
       detail.current?.scrollIntoView({ block: 'start' })
       return
     }
+    setDirectTarget({ id, status: 'loading', trace: null })
     const control = new AbortController()
     openTraceAbort.current = control
     try {
@@ -473,18 +492,32 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
       const data = await response.json()
       if (control.signal.aborted || openTraceSeq.current !== seq) return
       if (Array.isArray(data) && data[0]) {
-        setPinnedTrace(data[0])
+        setDirectTarget({ id, status: 'ready', trace: data[0] })
         detail.current?.scrollIntoView({ block: 'start' })
+      } else {
+        setDirectTarget({ id, status: 'not_found', trace: null })
       }
     } catch (err) {
       if (control.signal.aborted || openTraceSeq.current !== seq) return
-      if (err?.status === 401) onUnauthorized()
+      if (err?.status === 401) {
+        onUnauthorized()
+        return
+      }
+      setDirectTarget({ id, status: 'error', trace: null })
     }
   }
-  const current = (pinnedTrace && pinnedTrace.trace_id === selected)
-    ? pinnedTrace
+
+  const directActive = !!(directTarget.id && directTarget.id === selected && directTarget.status !== 'idle')
+  const current = directActive
+    ? (directTarget.status === 'ready' ? directTarget.trace : null)
     : (list.find(row => row.trace_id === selected) ?? list[0])
-  const empty = error || (busy ? '正在读取链路…' : query ? '近 7 天没有这条记录。' : '暂无符合条件的链路。')
+  const detailEmpty = directActive
+    ? ({
+      loading: '正在读取该链路详情…',
+      not_found: '近 7 天未找到该链路记录。',
+      error: '未能读取该链路详情，请稍后重试。',
+    })[directTarget.status] ?? '暂无符合条件的链路。'
+    : (error || (busy ? '正在读取链路…' : query ? '近 7 天没有这条记录。' : '暂无符合条件的链路。'))
   const hasDrilldown = !!(bucket || errorKind || stageFilter)
 
   return <div className="trace-view">
@@ -538,12 +571,31 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
       {metricsState === 'ready' && metrics && (
         <TraceDashboard
           metrics={metrics}
+          stale={metricsStale}
           activeBucket={bucket}
           activeErrorKind={errorKind}
           activeStage={stageFilter}
-          onSelectBucket={next => { setBucket(next); setQuery(''); setInput(''); setPinnedTrace(null); setSelected('') }}
-          onSelectErrorKind={next => { setErrorKind(next); setQuery(''); setInput(''); setPinnedTrace(null); setSelected('') }}
-          onSelectStage={next => { setStageFilter(next); setQuery(''); setInput(''); setPinnedTrace(null); setSelected('') }}
+          onSelectBucket={next => {
+            if (metricsStale) return
+            resetSelection(true)
+            setBucket(next)
+            setQuery('')
+            setInput('')
+          }}
+          onSelectErrorKind={next => {
+            if (metricsStale) return
+            resetSelection(true)
+            setErrorKind(next)
+            setQuery('')
+            setInput('')
+          }}
+          onSelectStage={next => {
+            if (metricsStale) return
+            resetSelection(true)
+            setStageFilter(next)
+            setQuery('')
+            setInput('')
+          }}
           onOpenTrace={openTraceByID}
         />
       )}
@@ -559,19 +611,19 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
         <div className="tr-chips" aria-label="当前下钻筛选">
           <span>列表已下钻：</span>
           {bucket && (
-            <button type="button" className="tr-chip" onClick={() => setBucket(null)}>
+            <button type="button" className="tr-chip" onClick={() => { resetSelection(true); setBucket(null) }}>
               时段 {formatBucketRange(bucket.start, bucket.end, metrics?.meta?.bucket_seconds ?? 3600)}
               <X size={13} aria-hidden />
             </button>
           )}
           {errorKind && (
-            <button type="button" className="tr-chip" onClick={() => setErrorKind('')}>
+            <button type="button" className="tr-chip" onClick={() => { resetSelection(true); setErrorKind('') }}>
               异常 {errorKindLabel(errorKind)}
               <X size={13} aria-hidden />
             </button>
           )}
           {stageFilter && (
-            <button type="button" className="tr-chip" onClick={() => setStageFilter('')}>
+            <button type="button" className="tr-chip" onClick={() => { resetSelection(true); setStageFilter('') }}>
               阶段 {stageLabel(stageFilter)}
               <X size={13} aria-hidden />
             </button>
@@ -644,7 +696,7 @@ export default function Trace({ session, onLogout, onUnauthorized }) {
         </section>
         <div className="tr-panel" ref={detail}>
           {current ? <Detail trace={current} owners={owners} /> :
-            <p className="tr-empty" role="status">{empty}</p>}
+            <p className="tr-empty" role="status">{detailEmpty}</p>}
         </div>
       </div>
     </main>

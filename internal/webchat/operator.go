@@ -62,6 +62,10 @@ func (s *server) traces(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) traceMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Has("id") {
+		reply(w, 400, nil)
+		return
+	}
 	now := time.Now().UTC()
 	q, err := parseTraceQuery(r, "24h", now)
 	if err != nil {

@@ -802,3 +802,147 @@ func TestReviewEdgeCasesTodayMinus7PanicBusyAndContextSummaryBudget(t *testing.T
 		t.Fatalf("unexpected recorded calls: %+v", tr.Calls)
 	}
 }
+
+type panicOnDoneWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (w *panicOnDoneWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "event: done") {
+		panic("writer exploded")
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *panicOnDoneWriter) WriteString(s string) (int, error) {
+	if strings.Contains(s, "event: done") {
+		panic("writer exploded")
+	}
+	return w.ResponseRecorder.WriteString(s)
+}
+
+func (w *panicOnDoneWriter) Flush() {}
+
+func TestExpertBlindReviewHardening(t *testing.T) {
+	// 1) GET /v1/traces/metrics must reject any query containing id (even valid 32-hex or empty).
+	s := testServer(t, nil, "")
+	s.operatorID = 9000
+	h := s.routes()
+	op := signIn(s, 9000)
+	validHex := randomID()
+	for _, path := range []string{
+		"/v1/traces/metrics?id=" + validHex + "&window=1h",
+		"/v1/traces/metrics?id=" + validHex,
+		"/v1/traces/metrics?id=",
+	} {
+		if code := request(h, "GET", path, "", op).Code; code != 400 {
+			t.Fatalf("%s returned %d, want 400", path, code)
+		}
+	}
+
+	// 2) Per-day file cache invalidates on file replacement even with identical size and mtime (os.SameFile).
+	dir := filepath.Join(t.TempDir(), "traces")
+	if _, err := openJournal(dir); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	id1 := strings.Repeat("a", 32)
+	id2 := strings.Repeat("b", 32)
+	line1 := mustJSON(t, trace{ID: id1, Start: now, Owner: 1001, Status: 200, Duration: 100_000}) + "\n"
+	line2 := mustJSON(t, trace{ID: id2, Start: now, Owner: 1001, Status: 200, Duration: 100_000}) + "\n"
+	if len(line1) != len(line2) {
+		t.Fatalf("expected identical line lengths: %d vs %d", len(line1), len(line2))
+	}
+	dayPath := filepath.Join(dir, now.Format(traceFile))
+	if err := os.WriteFile(dayPath, []byte(line1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixedTime := now.Add(-time.Minute)
+	if err := os.Chtimes(dayPath, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err := loadTraces(dir, now.Add(-time.Hour), now.Add(time.Hour), false)
+	if err != nil || len(rows) != 1 || rows[0].ID != id1 {
+		t.Fatalf("initial cache prime failed: %+v err=%v", rows, err)
+	}
+	// Atomically replace with a brand new file of identical size and identical mtime.
+	tmpPath := dayPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(line2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmpPath, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpPath, dayPath); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err = loadTraces(dir, now.Add(-time.Hour), now.Add(time.Hour), false)
+	if err != nil || len(rows) != 1 || rows[0].ID != id2 {
+		t.Fatalf("cache did not detect replaced inode with same size & mtime: %+v err=%v", rows, err)
+	}
+
+	// 3) Over-4MiB corrupt line (4.5 MiB) spanning multiple bufio.Reader buffers is skipped and followed by valid trace.
+	oversizedDir := filepath.Join(t.TempDir(), "oversized")
+	if _, err := openJournal(oversizedDir); err != nil {
+		t.Fatal(err)
+	}
+	validAfter := randomID()
+	hugeBad := `{"junk":"` + strings.Repeat("x", (4<<20)+(512<<10)) + `"}`
+	validLine := mustJSON(t, trace{ID: validAfter, Start: now, Owner: 1001, Status: 200, Duration: 55_000})
+	oversizedPath := filepath.Join(oversizedDir, now.Format(traceFile))
+	if err := os.WriteFile(oversizedPath, []byte(hugeBad+"\n"+validLine+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rows, malformed, err := loadTraces(oversizedDir, now.Add(-time.Hour), now.Add(time.Hour), false)
+	if err != nil {
+		t.Fatalf("oversized load failed: %v", err)
+	}
+	if malformed != 1 || len(rows) != 1 || rows[0].ID != validAfter {
+		t.Fatalf("oversized handling wrong: malformed=%d rows=%+v", malformed, rows)
+	}
+
+	// 4) Panic inside stream.finish() still records stream_error=write_failed & error_kind=stream_failed to journal.
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, `{"message":{"role":"assistant","content":"ok"},"done":true,"prompt_eval_count":5,"eval_count":2}`)
+	}))
+	defer model.Close()
+	ps := testServer(t, &fakeStore{}, model.URL)
+	rec := httptest.NewRecorder()
+	pw := &panicOnDoneWriter{ResponseRecorder: rec}
+	ps.routes().ServeHTTP(pw, streamRequest(testOrigin, signIn(ps, 1001), `{"message":"hi"}`))
+	tid := rec.Header().Get("X-Trace-Id")
+	rows, err = recent(ps.journal.dir, tid)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("missing trace after finish panic: %+v err=%v", rows, err)
+	}
+	if rows[0].StreamError != streamErrorWriteFailed || rows[0].ErrorKind != errorKindStreamFailed {
+		t.Fatalf("expected stream_error=write_failed & error_kind=stream_failed on finish panic, got %+v", rows[0])
+	}
+
+	// 5) Scheduled prompt local admission busy defers with 0 traces, whereas admitted upstream 429 records busy trace.
+	busyModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(429)
+	}))
+	defer busyModel.Close()
+	ss := testServer(t, &failingHistoryStore{}, busyModel.URL)
+	if err := ss.admit(1001); err != nil {
+		t.Fatal(err)
+	}
+	// While owner 1001 holds the slot, local admit rejects (deferring without writing a trace).
+	if err := ss.admit(1001); !errors.Is(err, errBusy) {
+		t.Fatalf("expected errBusy when slot held, got %v", err)
+	}
+	rows, err = recent(ss.journal.dir, "")
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("local admission deferral must not write trace, got %d (%v)", len(rows), err)
+	}
+	ss.release(1001)
+	// Once admitted, upstream 429 inside runScheduledPrompt writes a 429 busy trace.
+	if err := ss.runScheduledPrompt(context.Background(), nil, 1001, schedRow{ID: randomID(), Conv: randomID(), NextRunAt: now}, "ping", now.Add(time.Hour), ""); err == nil {
+		t.Fatal("expected error from 429 model")
+	}
+	rows, err = recent(ss.journal.dir, "")
+	if err != nil || len(rows) != 1 || rows[0].Status != 429 || rows[0].ErrorKind != errorKindBusy {
+		t.Fatalf("expected 429 busy trace after admission, got %+v err=%v", rows, err)
+	}
+}

@@ -323,9 +323,10 @@ func traceHasTier(t trace, tier string) bool {
 	return false
 }
 
-// Per-day read-only cache keyed by (path, size, modTime). Reads and
-// aggregations never acquire journal.mu so live trace writes stay unblocked.
+// Per-day read-only cache keyed by (path, size, modTime, os.SameFile). Reads
+// and aggregations never acquire journal.mu so live trace writes stay unblocked.
 type dayCacheEntry struct {
+	info      os.FileInfo
 	size      int64
 	modTime   time.Time
 	rows      map[string]trace
@@ -353,7 +354,7 @@ func (c *traceFileCache) readDay(path string) (map[string]trace, int, error) {
 	c.mu.RLock()
 	cached, ok := c.entries[path]
 	c.mu.RUnlock()
-	if ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+	if ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) && os.SameFile(cached.info, info) {
 		return cached.rows, cached.malformed, nil
 	}
 	rows, malformed, err := parseTraceFile(path)
@@ -363,13 +364,14 @@ func (c *traceFileCache) readDay(path string) (map[string]trace, int, error) {
 		}
 		return nil, 0, err
 	}
-	// Re-stat after reading so a concurrent append is not cached under stale metadata.
-	if after, serr := os.Stat(path); serr == nil && after.Size() == info.Size() && after.ModTime().Equal(info.ModTime()) {
+	// Re-stat after reading so a concurrent append or replacement is not cached under stale metadata.
+	if after, serr := os.Stat(path); serr == nil && after.Size() == info.Size() && after.ModTime().Equal(info.ModTime()) && os.SameFile(info, after) {
 		c.mu.Lock()
 		if len(c.entries) >= 64 {
 			c.entries = make(map[string]dayCacheEntry)
 		}
 		c.entries[path] = dayCacheEntry{
+			info:      info,
 			size:      info.Size(),
 			modTime:   info.ModTime(),
 			rows:      rows,

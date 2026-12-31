@@ -549,3 +549,155 @@ test('empty metrics window with all-null quantiles renders dashes and empty stat
   await expect(diag).toContainText('暂无已完成请求')
   expect(pageErrors).toEqual([])
 })
+
+test('1440px SVG bar center clicks align 1:1 with buckets across first, middle and last bars', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const buckets = Array.from({ length: 12 }, (_, i) => {
+    const pad = n => String(n).padStart(2, '0')
+    return {
+      start: `2026-12-10T${pad(i)}:00:00Z`,
+      end: `2026-12-10T${pad(i + 1)}:00:00Z`,
+      total: 4 + (i % 5) * 3,
+      errors: i % 4 === 0 ? 1 : 0,
+      error_rate: i % 4 === 0 ? 0.1 : 0,
+      p95_duration_us: 400000 + i * 50000,
+      p95_first_answer_us: 150000,
+      p95_ttft_us: 110000,
+      fallback_count: 0,
+      budget_count: 0,
+    }
+  })
+  const metrics = {
+    meta: {
+      window: '24h', from: buckets[0].start, to: buckets[11].end,
+      generated_at: buckets[11].end, bucket_seconds: 3600,
+      sample_count: 80, malformed_lines: 0, incomplete_count: 0,
+    },
+    overview: {
+      total: 80, completed: 80, ok: 77, errors: 3, error_rate: 3 / 80, incomplete: 0, stream_errors: 0,
+      duration_us: { p50: 500000, p95: 900000, p99: 950000, max: 950000, avg: 520000, count: 80 },
+      first_answer_us: { p50: 140000, p95: 150000, p99: 150000, max: 150000, count: 80, coverage: 1 },
+      model_ttft_us: { p50: 100000, p95: 110000, p99: 110000, max: 110000, count: 80, coverage: 1 },
+      fallback_count: 0, fallback_rate: 0, budget_blocked_count: 0, policy_denied_count: 0,
+      tokens: { input: 2000, output: 1000, total: 3000, actual_calls: 80, estimated_calls: 0, cost_cny: null, cost_complete: false, effective_output_tok_per_s: 50 },
+    },
+    buckets,
+    breakdowns: { errors: [], stages: [], tiers: [], relay_hops: [], entries: [] },
+    slowest: [],
+    recent_errors: [],
+  }
+  const seenListURLs = []
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({ json: [] }))
+  await page.route(/\/v1\/traces\/metrics(\?|$)/, r => r.fulfill({ json: metrics }))
+  await page.route(/\/v1\/traces(\?|$)/, r => {
+    seenListURLs.push(new URL(r.request().url()).searchParams)
+    r.fulfill({ json: [sample] })
+  })
+
+  await page.goto('/trace')
+  for (const idx of [0, 5, 11]) {
+    const target = buckets[idx]
+    const bar = page.locator(`[data-bar-bucket="${target.start}"]`)
+    await expect(bar).toBeVisible()
+    const box = await bar.boundingBox()
+    expect(box).not.toBeNull()
+    seenListURLs.length = 0
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+    await expect.poll(() => seenListURLs.some(p => p.get('from') === target.start && p.get('to') === target.end)).toBe(true)
+    const pad = n => String(n).padStart(2, '0')
+    await expect(page.getByLabel('当前下钻筛选')).toContainText(`${pad(idx)}:00–${pad(idx + 1)}:00 UTC`)
+  }
+})
+
+test('stale metrics during window switch cannot lock old buckets, missing direct trace shows empty state, and 39-char login fits 360px', async ({ page }) => {
+  const longLogin = 'W'.repeat(39)
+  const traceA = { ...sample, trace_id: 'a'.repeat(32), owner: 1001, entry: 'chat', stream: 'sse' }
+  const traceB = { ...sample, trace_id: 'b'.repeat(32), owner: 1002, entry: 'chat', stream: 'json' }
+  const missingID = 'e'.repeat(32)
+  const oldBucket = { start: '2026-12-09T00:00:00Z', end: '2026-12-09T01:00:00Z', total: 6, errors: 1, error_rate: 1 / 6, p95_duration_us: 800000, p95_first_answer_us: 200000, p95_ttft_us: 150000, fallback_count: 0, budget_count: 0 }
+  const newBucket = { start: '2026-12-10T11:55:00Z', end: '2026-12-10T12:00:00Z', total: 3, errors: 0, error_rate: 0, p95_duration_us: 300000, p95_first_answer_us: 100000, p95_ttft_us: 80000, fallback_count: 0, budget_count: 0 }
+  const makeMetrics = (win, bucket) => ({
+    meta: {
+      window: win, from: bucket.start, to: bucket.end, generated_at: bucket.end,
+      bucket_seconds: win === '1h' ? 300 : 3600, sample_count: bucket.total, malformed_lines: 0, incomplete_count: 0,
+    },
+    overview: {
+      total: bucket.total, completed: bucket.total, ok: bucket.total - bucket.errors, errors: bucket.errors,
+      error_rate: bucket.error_rate, incomplete: 0, stream_errors: 0,
+      duration_us: { p50: 400000, p95: bucket.p95_duration_us, p99: bucket.p95_duration_us, max: bucket.p95_duration_us, avg: 400000, count: bucket.total },
+      first_answer_us: { p50: 100000, p95: bucket.p95_first_answer_us, p99: bucket.p95_first_answer_us, max: bucket.p95_first_answer_us, count: bucket.total, coverage: 1 },
+      model_ttft_us: { p50: 80000, p95: bucket.p95_ttft_us, p99: bucket.p95_ttft_us, max: bucket.p95_ttft_us, count: bucket.total, coverage: 1 },
+      fallback_count: 0, fallback_rate: 0, budget_blocked_count: 0, policy_denied_count: 0,
+      tokens: { input: 500, output: 300, total: 800, actual_calls: 3, estimated_calls: 0, cost_cny: null, cost_complete: false, effective_output_tok_per_s: 40 },
+    },
+    buckets: [bucket],
+    breakdowns: { errors: [], stages: [], tiers: [], relay_hops: [], entries: [] },
+    slowest: [
+      { trace_id: missingID, start: '2026-12-10T09:00:00Z', entry: 'chat', status: 502, error_kind: 'upstream', duration_us: 8800000, slowest_stage: 'ollama.chat' },
+    ],
+    recent_errors: [],
+  })
+
+  let release1h
+  const gate1h = new Promise(resolve => { release1h = resolve })
+  const seenListSearches = []
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({
+    json: [{ id: 1001, login: longLogin, traces: 12 }, { id: 1002, login: 'short', traces: 2 }],
+  }))
+  await page.route(/\/v1\/traces\/metrics(\?|$)/, async r => {
+    const u = new URL(r.request().url())
+    const win = u.searchParams.get('window') || '24h'
+    if (win === '1h') {
+      await gate1h
+      await r.fulfill({ json: makeMetrics('1h', newBucket) })
+      return
+    }
+    await r.fulfill({ json: makeMetrics(win, oldBucket) })
+  })
+  await page.route(/\/v1\/traces(\?|$)/, r => {
+    const u = new URL(r.request().url())
+    seenListSearches.push(u.search)
+    if (u.searchParams.get('id') === missingID) {
+      r.fulfill({ json: [] })
+      return
+    }
+    if (u.searchParams.get('owner') === '1002') {
+      r.fulfill({ json: [traceB] })
+      return
+    }
+    r.fulfill({ json: [traceA, traceB] })
+  })
+
+  await page.goto('/trace')
+  await expect(page.getByLabel('链路详情').locator('.tr-id code')).toHaveText([traceA.trace_id])
+
+  // (a) Clicking a Top trace whose /v1/traces?id=B returns [] must show empty state, never silently render traceA.
+  await page.getByLabel('诊断拆解').getByRole('button', { name: /8\.800 s/ }).click()
+  await expect(page.getByText('近 7 天未找到该链路记录。')).toBeVisible()
+  await expect(page.getByLabel('链路详情')).toHaveCount(0)
+
+  // (b) Switching owner cleans unrelated old ?id= and syncs URL & detail.
+  await page.getByLabel('按用户筛选').selectOption('1002')
+  await expect(page.getByLabel('链路详情').locator('.tr-id code')).toHaveText([traceB.trace_id])
+  expect(new URL(page.url()).searchParams.get('id')).toBeNull()
+
+  // (c) Stale metrics isolation during window switch (24h -> 1h with delayed response):
+  // clicking the old 24h bucket while 1h metrics are pending must NOT lock the old bucket.
+  seenListSearches.length = 0
+  await page.getByRole('group', { name: '时间窗口' }).getByRole('button', { name: '1 小时' }).click()
+  await expect(page.getByLabel('全窗口可观测面板')).toHaveAttribute('aria-busy', 'true')
+  await page.locator(`[data-bucket-start="${oldBucket.start}"]`).click({ force: true })
+  await expect(page.getByLabel('当前下钻筛选')).toHaveCount(0)
+  expect(seenListSearches.some(s => s.includes('2026-12-09'))).toBe(false)
+  release1h()
+  await expect(page.locator(`[data-bucket-start="${newBucket.start}"]`)).toBeVisible()
+  await expect(page.getByLabel('当前下钻筛选')).toHaveCount(0)
+
+  // (d) 360px mobile viewport with 39-char GitHub login has zero horizontal overflow.
+  await page.getByLabel('按用户筛选').selectOption('1001')
+  await page.setViewportSize({ width: 360, height: 800 })
+  await expect(page.getByLabel('链路详情')).toContainText('@' + longLogin)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+})

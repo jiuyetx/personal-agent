@@ -3,7 +3,7 @@
 .tr-panel .tr-detail { padding: 22px 24px; }
 .tr-detail .tr-id { margin: 6px 0 16px; }
 .tr-detail .tr-summary { padding: 0; border: 0; gap: 12px 28px; }
-.tr-detail .tr-summary > div { display: flex; gap: 8px; align-items: baseline; }
+.tr-detail .tr-summary > div { display: flex; gap: 8px; align-items: baseline; min-width: 0; max-width: 100%; flex-wrap: wrap; }
 .tr-detail .tr-summary strong { font-size: 16px; margin: 0; }
 .tr-list-usage { color: var(--tr-green); font-size: 12px; justify-self:start; }
 .tr-metrics .tr-total strong { color: var(--tr-green); }

@@ -432,6 +432,15 @@ func (s *server) release(owner int64) {
 	s.mu.Unlock()
 }
 
+func finishStreamSafely(stream *eventStream, t *trace, result *chatResult) (err error, panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+	return stream.finish(t, result), false
+}
+
 func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 	t := &trace{ID: randomID(), Start: time.Now(), Entry: traceEntryChat, Stream: traceStreamJSON}
 	w.Header().Set("X-Trace-Id", t.ID)
@@ -445,13 +454,19 @@ func (s *server) chat(w http.ResponseWriter, r *http.Request) {
 			t.ErrorKind = errorKindInternal
 		}
 		if stream.started {
-			if err := stream.finish(t, result); err != nil && t.StreamError == "" {
+			finishErr, finishPanicked := finishStreamSafely(stream, t, result)
+			if finishPanicked {
+				if t.StreamError == "" {
+					t.StreamError = streamErrorWriteFailed
+				}
+				t.ErrorKind = errorKindStreamFailed
+			} else if finishErr != nil && t.StreamError == "" {
 				t.StreamError = streamErrorFor(r.Context(), stream)
 			} else if t.StreamError == "" && (stream.hasFailed() || (t.Status == 504 && r.Context().Err() != nil)) {
 				t.StreamError = streamErrorFor(r.Context(), stream)
 			}
 		}
-		if !panicked {
+		if !panicked && t.ErrorKind == "" {
 			t.ErrorKind = classifyError(t, runErr)
 		}
 		t.Duration = time.Since(t.Start).Microseconds()

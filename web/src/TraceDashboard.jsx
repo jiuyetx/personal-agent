@@ -6,20 +6,20 @@ import {
   formatBucketTick, formatPercent, formatTokPerS, stageLabel, tierLabel,
 } from './traceMetrics'
 
-function TrendChart({ buckets, bucketSeconds, activeBucket, onSelectBucket }) {
+function TrendChart({ buckets, bucketSeconds, activeBucket, disabled, onSelectBucket }) {
   const [mode, setMode] = useState('volume')
   const [hovered, setHovered] = useState(null)
   const width = 720
   const height = 148
   const geo = computeTrendGeometry(buckets, mode, width, height)
-  const focused = hovered != null ? buckets[hovered] : activeBucket
+  const focused = !disabled && hovered != null ? buckets[hovered] : activeBucket
   const stepTick = Math.max(1, Math.ceil((buckets?.length ?? 1) / 6))
 
-  return <section className="tr-card tr-trend" aria-label="趋势图">
+  return <section className={'tr-card tr-trend' + (disabled ? ' is-stale' : '')} aria-label="趋势图" aria-busy={disabled || undefined}>
     <div className="tr-card-head">
       <div>
         <h2><TrendingUp size={15} aria-hidden />分桶趋势</h2>
-        <small>点击任意时间桶可下钻列表至该时段</small>
+        <small>{disabled ? '正在加载新窗口指标…' : '点击任意时间桶可下钻列表至该时段'}</small>
       </div>
       <div className="tr-seg" role="group" aria-label="趋势图指标切换">
         <button type="button" aria-pressed={mode === 'volume'} onClick={() => setMode('volume')}>请求与错误</button>
@@ -37,7 +37,7 @@ function TrendChart({ buckets, bucketSeconds, activeBucket, onSelectBucket }) {
         <span>TTFT P95 {focused.p95_ttft_us != null ? elapsed(focused.p95_ttft_us) : '—'}</span>
         {focused.fallback_count > 0 && <span>回退 {focused.fallback_count}</span>}
         {focused.budget_count > 0 && <span>预算拦截 {focused.budget_count}</span>}
-      </> : <span>悬停查看时间桶详情，点击柱条锁定对应时段。{mode === 'ttft' && ' 绿线：端到端首答 P95 · 紫线：模型 TTFT P95'}</span>}
+      </> : <span>{disabled ? '指标刷新中，请稍候…' : '悬停查看时间桶详情，点击柱条锁定对应时段。'}{!disabled && mode === 'ttft' && ' 绿线：端到端首答 P95 · 紫线：模型 TTFT P95'}</span>}
     </div>
     <div className="tr-chart-wrap">
       <svg viewBox={`0 0 ${width} ${height}`} className="tr-chart-svg" role="img" aria-label="分桶趋势图">
@@ -46,8 +46,8 @@ function TrendChart({ buckets, bucketSeconds, activeBucket, onSelectBucket }) {
         <line x1="8" y1={geo.padT + geo.plotH} x2={width - 8} y2={geo.padT + geo.plotH} className="tr-axisline" />
         {geo.bars.map(bar => {
           const isActive = activeBucket?.start === bar.bucket.start && activeBucket?.end === bar.bucket.end
-          const isHover = hovered === bar.index
-          return <g key={bar.bucket.start}>
+          const isHover = !disabled && hovered === bar.index
+          return <g key={'vis-' + bar.bucket.start} className="tr-chart-visual">
             {(isActive || isHover) && (
               <rect
                 x={bar.slotX}
@@ -59,10 +59,27 @@ function TrendChart({ buckets, bucketSeconds, activeBucket, onSelectBucket }) {
               />
             )}
             {mode === 'volume' && bar.totalH > 0 && (
-              <rect x={bar.x} y={bar.totalY} width={bar.width} height={Math.max(2, bar.totalH)} rx="3" className="tr-bar-total" />
+              <rect
+                data-bar-bucket={bar.bucket.start}
+                x={bar.x}
+                y={bar.totalY}
+                width={bar.width}
+                height={Math.max(2, bar.totalH)}
+                rx="3"
+                className="tr-bar-total"
+              />
             )}
             {mode === 'volume' && bar.errH > 0 && (
               <rect x={bar.x} y={bar.errY} width={bar.width} height={Math.max(2, bar.errH)} rx="3" className="tr-bar-err" />
+            )}
+            {isActive && (
+              <rect
+                x={bar.slotX + 1}
+                y={geo.padT + geo.plotH - 2}
+                width={Math.max(2, bar.slotW - 2)}
+                height="2"
+                className="tr-slot-underline"
+              />
             )}
             {bar.index % stepTick === 0 && (
               <text x={bar.cx} y={height - 3} textAnchor="middle" className="tr-tick">
@@ -72,43 +89,63 @@ function TrendChart({ buckets, bucketSeconds, activeBucket, onSelectBucket }) {
           </g>
         })}
         {mode !== 'volume' && geo.primarySegments.map((pts, i) => (
-          <polyline key={'p' + i} fill="none" points={pts} className="tr-line-primary" />
+          <polyline key={'p' + i} fill="none" points={pts} className="tr-line-primary tr-chart-visual" />
         ))}
         {mode === 'ttft' && geo.secondarySegments.map((pts, i) => (
-          <polyline key={'s' + i} fill="none" points={pts} className="tr-line-secondary" />
+          <polyline key={'s' + i} fill="none" points={pts} className="tr-line-secondary tr-chart-visual" />
         ))}
         {mode !== 'volume' && geo.points.map(pt => (
-          <circle key={'cp' + pt.index} cx={pt.x} cy={pt.y} r="3.5" className="tr-dot-primary" />
+          <circle key={'cp' + pt.index} cx={pt.x} cy={pt.y} r="3.5" className="tr-dot-primary tr-chart-visual" />
         ))}
         {mode === 'ttft' && geo.secondaryPoints.map(pt => (
-          <circle key={'cs' + pt.index} cx={pt.x} cy={pt.y} r="3.5" className="tr-dot-secondary" />
+          <circle key={'cs' + pt.index} cx={pt.x} cy={pt.y} r="3.5" className="tr-dot-secondary tr-chart-visual" />
         ))}
-      </svg>
-      <div className="tr-bucket-hits" style={{ gridTemplateColumns: `repeat(${Math.max(1, buckets.length)}, minmax(0, 1fr))` }}>
-        {buckets.map((b, i) => {
+        {geo.bars.map(bar => {
+          const b = bar.bucket
           const isActive = activeBucket?.start === b.start && activeBucket?.end === b.end
           const label = `${formatBucketRange(b.start, b.end, bucketSeconds)}，请求 ${b.total} 条，错误 ${b.errors} 条`
-          return <button
-            key={b.start}
-            type="button"
-            className={'tr-bucket-hit' + (isActive ? ' is-active' : '')}
-            data-bucket-start={b.start}
+          const activate = () => {
+            if (disabled) return
+            onSelectBucket(isActive ? null : b)
+          }
+          return <g
+            key={'hit-' + b.start}
+            role="button"
+            tabIndex={disabled ? -1 : 0}
             aria-label={label}
             aria-pressed={isActive}
-            onMouseEnter={() => setHovered(i)}
+            aria-disabled={disabled || undefined}
+            data-bucket-start={b.start}
+            className={'tr-bucket-hit' + (isActive ? ' is-active' : '') + (disabled ? ' is-disabled' : '')}
+            onMouseEnter={() => { if (!disabled) setHovered(bar.index) }}
             onMouseLeave={() => setHovered(null)}
-            onFocus={() => setHovered(i)}
+            onFocus={() => { if (!disabled) setHovered(bar.index) }}
             onBlur={() => setHovered(null)}
-            onClick={() => onSelectBucket(isActive ? null : b)}
-          />
+            onClick={activate}
+            onKeyDown={e => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                activate()
+              }
+            }}
+          >
+            <rect
+              x={bar.slotX}
+              y={geo.padT - 2}
+              width={bar.slotW}
+              height={geo.plotH + 4}
+              fill="transparent"
+            />
+          </g>
         })}
-      </div>
+      </svg>
     </div>
   </section>
 }
 
 export default function TraceDashboard({
   metrics,
+  stale = false,
   activeBucket,
   activeErrorKind,
   activeStage,
@@ -128,7 +165,7 @@ export default function TraceDashboard({
   const excluded = Math.max(0, (overview.completed ?? 0) - counted)
   const successRate = counted > 0 ? overview.ok / counted : null
 
-  return <section className="tr-dashboard" aria-label="全窗口可观测面板">
+  return <section className={'tr-dashboard' + (stale ? ' is-stale' : '')} aria-label="全窗口可观测面板" aria-busy={stale || undefined}>
     {(meta.malformed_lines > 0 || (meta.sample_count > 0 && meta.sample_count < 20)) && (
       <div className="tr-alerts" role="status">
         {meta.sample_count > 0 && meta.sample_count < 20 && (
@@ -179,6 +216,7 @@ export default function TraceDashboard({
         buckets={buckets}
         bucketSeconds={meta.bucket_seconds}
         activeBucket={activeBucket}
+        disabled={stale}
         onSelectBucket={onSelectBucket}
       />
     )}

@@ -245,8 +245,10 @@ func (s *server) fireScheduled(ctx context.Context, st *store, owner int64, id s
 		return
 	}
 	if row.Kind == schedule.Prompt {
-		// A prompt occupies the owner's single chat slot; when it is busy the
-		// claim simply expires and the task retries on a later tick.
+		// A prompt occupies the owner's single chat slot. Local admission
+		// rejection defers execution without writing a trace (the claim expires
+		// and retries on a later tick). Once admitted, an upstream 429/busy
+		// inside runScheduledPrompt records a 429 trace with error_kind="busy".
 		if err := s.admit(owner); err != nil {
 			return
 		}

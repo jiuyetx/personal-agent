@@ -13,8 +13,8 @@ import TraceDashboard from './TraceDashboard'
 import TraceMap, { Usage } from './TraceMap'
 import {
   VALID_TRACE_ID, WINDOWS, buildTraceListURL, buildTraceMetricsURL,
-  buildTraceOwnersURL, deriveErrorKind, entryLabel, errorKindLabel,
-  formatBucketRange, reasonLabel, sortTraceRows, stageLabel,
+  buildTraceOwnersURL, callDecodeTokPerS, deriveErrorKind, entryLabel, errorKindLabel,
+  formatBucketRange, formatTokPerS, reasonLabel, sortTraceRows, stageLabel,
   streamErrorLabel, streamLabel, tierLabel, traceTTFT,
 } from './traceMetrics'
 import { callStatus, callTokens, count, elapsed, modelHopLabels, modelHopStatus, usageFor, usageLabel } from './traceUsage'
@@ -117,6 +117,12 @@ function ModelCalls({ calls }) {
         {call.ttft_us > 0 && ' · 首字 ' + elapsed(call.ttft_us)}</div>
       {call.failure !== 'budget' && <div>输入 {count(call.input_tokens)} / 输出 {count(call.output_tokens)} · 合计 {count(callTokens(call))} Token
         {call.estimated && '（估算）'} · {priced(call) ? '约 ¥' + call.cost_cny.toFixed(6) : '未计价'}</div>}
+      {call.failure !== 'budget' && <div className="tr-call-breakdown">
+        冷加载 {call.load_us > 0 ? elapsed(call.load_us) : '—'}
+        {' · '}Prefill {call.prompt_eval_us > 0 ? elapsed(call.prompt_eval_us) : '—'}
+        {' · '}解码 {call.eval_us > 0 ? elapsed(call.eval_us) : '—'}
+        {' · '}解码吞吐 {formatTokPerS(callDecodeTokPerS(call))}
+      </div>}
       {call.model_path && <ul className="tr-model-path">
         {Object.entries(modelHopLabels).map(([key, name]) => {
           const hop = call.model_path[key]

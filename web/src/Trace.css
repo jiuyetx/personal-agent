@@ -389,6 +389,7 @@
 .tr-metrics small { font-size: 11px; }
 .tr-calls h2 { margin: 22px 0 12px; font-size: 16px; font-weight: 600; }
 .tr-call { border-top: 1px solid var(--tr-edge); padding: 10px 0; color: var(--tr-muted); font-size: 12px; line-height: 1.8; }
+.tr-call-breakdown { overflow-wrap: anywhere; }
 .tr-model-path { margin: 6px 0 0; padding: 0 0 0 10px; list-style: none; border-left: 1px solid var(--tr-edge); }
 .tr-model-path li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; }
 .tr-call b { color: #202a2b; font-weight: 600; font-size: 13px; }

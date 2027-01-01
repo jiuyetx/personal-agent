@@ -199,6 +199,8 @@ func checkTimelineChoices(t *testing.T, db *store) {
 		return call("POST", "/v1/chat", body, token, status)
 	}
 	chat(`{"message":"最近准备 Java 面试","timeline":true}`, 200)
+	// Regular long-answer follow-up suggestions are generated asynchronously after commit.
+	s.bgWG.Wait()
 	var page timelinePage
 	if err := json.Unmarshal(call("GET", "/v1/timeline", "", otherDevice, 200), &page); err != nil {
 		t.Fatal(err)
@@ -404,5 +406,83 @@ func checkInlineChoices(t *testing.T, db *store) {
 		if err != nil || len(history) != 2 || history[1].Question != second || history[1].Choice.Revision != 1 {
 			t.Fatalf("missing selected text %+v %v", history, err)
 		}
+	}
+}
+
+func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
+	ctx := t.Context()
+	const owner = int64(19401)
+	id := timelineConversation(owner)
+
+	// 1) Greeting seeded on GET /v1/timeline stays visible, while first simple question routes to fast model.
+	var seenModel string
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Model string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		seenModel = req.Model
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]string{"role": "assistant", "content": "好的"},
+			"done":    true,
+		})
+	}))
+	defer mock.Close()
+
+	s := testServer(t, db, mock.URL)
+	s.fast = "fast-pg-model"
+	h, token := s.routes(), signIn(s, owner)
+
+	var page timelinePage
+	res := request(h, "GET", "/v1/timeline", "", token)
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &page) != nil || len(page.Items) != 1 || page.Items[0].Turn.Question != greetingQuestion {
+		t.Fatalf("greeting not seeded on timeline: %d %s", res.Code, res.Body)
+	}
+	res = request(h, "POST", "/v1/chat", `{"message":"你好","timeline":true}`, token)
+	if res.Code != 200 || seenModel != "fast-pg-model" {
+		t.Fatalf("first simple question after greeting did not hit fast model: code=%d model=%q", res.Code, seenModel)
+	}
+	// Greeting remains visible on timeline after first real turn.
+	res = request(h, "GET", "/v1/timeline", "", token)
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &page) != nil || len(page.Items) != 2 || page.Items[0].Turn.Question != greetingQuestion {
+		t.Fatalf("greeting missing from timeline after chat: %d %+v", res.Code, page)
+	}
+
+	// 2) Postgres saveAsyncSuggestions CAS and contextNoteSaveMonotonic CAS preserve each other without schema changes.
+	opts := []chatSuggestion{
+		{Kind: "plan", Title: "整理下一步计划"},
+		{Kind: "review", Title: "复盘当前进度"},
+	}
+	// Revision mismatch (expected 1, current 2) must discard safely.
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, opts); err != nil || saved {
+		t.Fatalf("stale revision CAS should discard: saved=%v err=%v", saved, err)
+	}
+	// Matching revision (2) persists and surfaces through timeline, history and suggestionSource.
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, opts); err != nil || !saved {
+		t.Fatalf("matching revision CAS failed: saved=%v err=%v", saved, err)
+	}
+	// Duplicate save at same revision is idempotent (no-op).
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, opts); err != nil || saved {
+		t.Fatalf("duplicate revision save should be idempotent: saved=%v err=%v", saved, err)
+	}
+	// Monotonic summary save preserves pending suggestions and rejects lower/equal watermarks.
+	if saved, err := db.contextNoteSaveMonotonic(ctx, owner, id, contextNote{Text: "摘要 A", Through: 10, InterestFiltered: true}); err != nil || !saved {
+		t.Fatalf("monotonic summary save failed: saved=%v err=%v", saved, err)
+	}
+	if saved, err := db.contextNoteSaveMonotonic(ctx, owner, id, contextNote{Text: "过期摘要", Through: 8, InterestFiltered: true}); err != nil || saved {
+		t.Fatalf("stale watermark should be rejected: saved=%v err=%v", saved, err)
+	}
+	src, err := db.suggestionSource(ctx, owner, id, 2)
+	if err != nil || len(src.Suggestions) != 2 || src.Suggestions[0].Title != "整理下一步计划" {
+		t.Fatalf("async suggestions not preserved across monotonic summary write: %+v %v", src, err)
+	}
+	note, err := db.contextNoteLoad(ctx, owner, id)
+	if err != nil || note.Through != 10 || note.Text != "摘要 A" {
+		t.Fatalf("summary lost after suggestion check: %+v %v", note, err)
+	}
+	// Dismissing turn 2 hides async suggestions cleanly.
+	if err := db.dismissSuggestions(ctx, owner, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.suggestionSource(ctx, owner, id, 2); err == nil {
+		t.Fatal("dismissed async suggestions remained selectable")
 	}
 }

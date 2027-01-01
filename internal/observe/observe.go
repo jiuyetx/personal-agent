@@ -23,20 +23,23 @@ type Span struct {
 }
 
 type Call struct {
-	Path      *modeltrace.Path `json:"model_path,omitempty"`
-	Tier      string           `json:"tier"`
-	Reason    string           `json:"reason"`
-	Offset    int64            `json:"offset_us"`
-	Duration  int64            `json:"duration_us"`
-	TTFT      int64            `json:"ttft_us,omitempty"`
-	Queue     int64            `json:"queue_us,omitempty"`
-	Input     int              `json:"input_tokens"`
-	Output    int              `json:"output_tokens"`
-	Estimated bool             `json:"estimated"`
-	Cost      *float64         `json:"cost_cny,omitempty"`
-	OK        bool             `json:"ok"`
-	Failure   string           `json:"failure,omitempty"`
-	Fallback  bool             `json:"fallback,omitempty"`
+	Path         *modeltrace.Path `json:"model_path,omitempty"`
+	Tier         string           `json:"tier"`
+	Reason       string           `json:"reason"`
+	Offset       int64            `json:"offset_us"`
+	Duration     int64            `json:"duration_us"`
+	TTFT         int64            `json:"ttft_us,omitempty"`
+	Queue        int64            `json:"queue_us,omitempty"`
+	LoadUS       int64            `json:"load_us,omitempty"`
+	PromptEvalUS int64            `json:"prompt_eval_us,omitempty"`
+	EvalUS       int64            `json:"eval_us,omitempty"`
+	Input        int              `json:"input_tokens"`
+	Output       int              `json:"output_tokens"`
+	Estimated    bool             `json:"estimated"`
+	Cost         *float64         `json:"cost_cny,omitempty"`
+	OK           bool             `json:"ok"`
+	Failure      string           `json:"failure,omitempty"`
+	Fallback     bool             `json:"fallback,omitempty"`
 }
 
 type Decision struct {

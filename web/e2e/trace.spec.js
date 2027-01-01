@@ -847,3 +847,73 @@ test('clicking a Top trace stays pinned across an in-flight bucket list response
   await page.getByRole('button', { name: '清除全部' }).click()
   expect(new URL(page.url()).searchParams.get('id')).toBeNull()
 })
+
+test('Ollama breakdown timings and decode throughput render cleanly and fall back to dashes for legacy traces at 360px', async ({ page }) => {
+  const withBreakdown = {
+    ...sample,
+    trace_id: '1'.repeat(32),
+    entry: 'chat',
+    stream: 'sse',
+    model_calls: [{
+      tier: 'primary', reason: 'context', offset_us: 1000, duration_us: 1600000, ttft_us: 520000,
+      load_us: 120000, prompt_eval_us: 380000, eval_us: 1000000,
+      input_tokens: 200, output_tokens: 55, estimated: false, ok: true,
+    }],
+  }
+  const legacyCall = {
+    ...sample,
+    trace_id: '2'.repeat(32),
+    entry: 'chat',
+    stream: 'sse',
+    model_calls: [{
+      tier: 'primary', reason: 'context', offset_us: 1000, duration_us: 900000,
+      input_tokens: 100, output_tokens: 30, estimated: false, ok: true,
+    }],
+  }
+  const metrics = {
+    meta: {
+      window: '24h', from: '2026-12-09T12:00:00Z', to: '2026-12-10T12:00:00Z',
+      generated_at: '2026-12-10T12:00:00Z', bucket_seconds: 3600,
+      sample_count: 2, malformed_lines: 0, incomplete_count: 0,
+    },
+    overview: {
+      total: 2, completed: 2, ok: 2, errors: 0, error_rate: 0, incomplete: 0, stream_errors: 0,
+      duration_us: { p50: 900000, p95: 1600000, p99: 1600000, max: 1600000, avg: 1250000, count: 2 },
+      first_answer_us: { p50: null, p95: null, p99: null, max: null, count: 0, coverage: 0 },
+      model_ttft_us: { p50: 520000, p95: 520000, p99: 520000, max: 520000, count: 1, coverage: 0.5 },
+      fallback_count: 0, fallback_rate: 0, budget_blocked_count: 0, policy_denied_count: 0,
+      tokens: {
+        input: 300, output: 85, total: 385, actual_calls: 2, estimated_calls: 0,
+        cost_cny: null, cost_complete: false, effective_output_tok_per_s: 34.0, decode_tok_per_s: 55.0,
+      },
+    },
+    buckets: [],
+    breakdowns: { errors: [], stages: [], tiers: [], relay_hops: [], entries: [] },
+    slowest: [],
+    recent_errors: [],
+  }
+  await page.route('**/v1/session', r => r.fulfill({ json: { session_id: 'operator', operator: true } }))
+  await page.route(/\/v1\/traces\/owners(\?|$)/, r => r.fulfill({ json: [] }))
+  await page.route(/\/v1\/traces\/metrics(\?|$)/, r => r.fulfill({ json: metrics }))
+  await page.route(/\/v1\/traces(\?|$)/, r => r.fulfill({ json: [withBreakdown, legacyCall] }))
+
+  await page.goto('/trace')
+  const kpis = page.getByLabel('全窗口监控总览')
+  await expect(kpis).toContainText('解码吞吐 55.0 tok/s')
+
+  const calls = page.getByLabel('模型调用明细')
+  await expect(calls).toContainText('冷加载 120.00 ms')
+  await expect(calls).toContainText('Prefill 380.00 ms')
+  await expect(calls).toContainText('解码 1.000 s')
+  await expect(calls).toContainText('解码吞吐 55.0 tok/s')
+
+  // Historical trace missing Ollama breakdown renders dashes.
+  await page.getByTitle(legacyCall.trace_id).click()
+  await expect(calls).toContainText('冷加载 — · Prefill — · 解码 — · 解码吞吐 —')
+
+  // Verify 360px mobile viewport has zero horizontal overflow.
+  await page.setViewportSize({ width: 360, height: 800 })
+  await page.getByTitle(withBreakdown.trace_id).click()
+  await expect(calls).toContainText('冷加载 120.00 ms')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360)
+})

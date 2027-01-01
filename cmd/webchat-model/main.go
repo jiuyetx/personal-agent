@@ -441,11 +441,14 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) string {
 	sent, total := false, 0
 	for {
 		var chunk struct {
-			Prompt     int             `json:"prompt_eval_count,omitempty"`
-			Completion int             `json:"eval_count,omitempty"`
-			Message    json.RawMessage `json:"message"`
-			Done       bool            `json:"done"`
-			Error      string          `json:"error,omitempty"`
+			Prompt             int             `json:"prompt_eval_count,omitempty"`
+			Completion         int             `json:"eval_count,omitempty"`
+			LoadDuration       int64           `json:"load_duration,omitempty"`
+			PromptEvalDuration int64           `json:"prompt_eval_duration,omitempty"`
+			EvalDuration       int64           `json:"eval_duration,omitempty"`
+			Message            json.RawMessage `json:"message"`
+			Done               bool            `json:"done"`
+			Error              string          `json:"error,omitempty"`
 		}
 		err := dec.Decode(&chunk)
 		code := ollamaFrameError(err, chunk.Error, bounded.N == 0)
@@ -476,11 +479,22 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) string {
 		}
 		total += len(m.Content)
 		out := struct {
-			Prompt     int     `json:"prompt_eval_count,omitempty"`
-			Completion int     `json:"eval_count,omitempty"`
-			Message    message `json:"message"`
-			Done       bool    `json:"done"`
-		}{Prompt: chunk.Prompt, Completion: chunk.Completion, Message: m, Done: chunk.Done}
+			Prompt             int     `json:"prompt_eval_count,omitempty"`
+			Completion         int     `json:"eval_count,omitempty"`
+			LoadDuration       int64   `json:"load_duration,omitempty"`
+			PromptEvalDuration int64   `json:"prompt_eval_duration,omitempty"`
+			EvalDuration       int64   `json:"eval_duration,omitempty"`
+			Message            message `json:"message"`
+			Done               bool    `json:"done"`
+		}{
+			Prompt:             chunk.Prompt,
+			Completion:         chunk.Completion,
+			LoadDuration:       chunk.LoadDuration,
+			PromptEvalDuration: chunk.PromptEvalDuration,
+			EvalDuration:       chunk.EvalDuration,
+			Message:            m,
+			Done:               chunk.Done,
+		}
 		if code == "" {
 			switch {
 			case total > 32<<10:
@@ -499,6 +513,15 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) string {
 			out.Prompt = 0
 			out.Completion = 0
 		}
+		if !out.Done {
+			out.LoadDuration = 0
+			out.PromptEvalDuration = 0
+			out.EvalDuration = 0
+		} else {
+			out.LoadDuration = boundOllamaDurationNS(out.LoadDuration)
+			out.PromptEvalDuration = boundOllamaDurationNS(out.PromptEvalDuration)
+			out.EvalDuration = boundOllamaDurationNS(out.EvalDuration)
+		}
 		if enc.Encode(out) != nil {
 			return "relay_write"
 		}
@@ -510,6 +533,13 @@ func forward(w http.ResponseWriter, body io.Reader, stream bool) string {
 			return "relay_write"
 		}
 	}
+}
+
+func boundOllamaDurationNS(ns int64) int64 {
+	if ns <= 0 || ns > int64(3*time.Minute) {
+		return 0
+	}
+	return ns
 }
 
 // Ollama may report an error in an NDJSON frame even though HTTP succeeded.

@@ -104,6 +104,7 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		pendingSuggestions := s.pendingSuggestionsTx(ctx, tx, owner, out.Conversation, out.Revision)
 		comparison, direction := "<", "DESC"
 		if anchor != "" {
 			var at time.Time
@@ -163,6 +164,9 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 				}
 				value.Revision = key.Revision
 				value.SuggestionsDismissed = dismissed
+				if !dismissed && len(value.Suggestions) == 0 && key.ID == out.Conversation && key.Revision == out.Revision && len(pendingSuggestions) >= 2 {
+					value.Suggestions = pendingSuggestions
+				}
 				item.Turn = &value
 			} else if key.Kind == "workflow" {
 				item.Title = workflowLabel(item.Title)
@@ -204,6 +208,11 @@ func (s *store) timeline(ctx context.Context, owner int64, cursor *timelineCurso
 	return out, err
 }
 
+const (
+	greetingQuestion = "你好，我是 Personal Agent"
+	greetingAnswer   = "我可以帮你处理邮件、日程、提醒和资料整理。\n\n在下方输入你想做的事，或点「+」连接 Google 账号开始。"
+)
+
 // ensureGreetingTx seeds a first-run greeting for accounts with no timeline
 // content at all, so a new user lands on a real agent message instead of an
 // empty screen. It runs inside the caller's scoped transaction: the greeting
@@ -221,8 +230,8 @@ func (s *store) ensureGreetingTx(ctx context.Context, tx pgx.Tx, owner int64) er
 	}
 	return s.appendTurnTx(ctx, tx, owner, timelineConversation(owner), turn{
 		Revision: 1, Automatic: true,
-		Question: "你好，我是 Personal Agent",
-		Answer:   "我可以帮你处理邮件、日程、提醒和资料整理。\n\n在下方输入你想做的事，或点「+」连接 Google 账号开始。",
+		Question: greetingQuestion,
+		Answer:   greetingAnswer,
 	})
 }
 

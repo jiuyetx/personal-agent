@@ -43,6 +43,13 @@ func isInterestTurn(t turn) bool {
 	return t.InterestBrief || t.Automatic && strings.HasPrefix(t.Question, "个人兴趣简报 · ")
 }
 
+// isGreetingTurn identifies the synthetic first-run greeting seeded by
+// ensureGreetingTx. It stays visible on the timeline UI, but is not real user
+// history and must not force the first simple question onto the primary model.
+func isGreetingTurn(t turn) bool {
+	return t.Automatic && t.Question == greetingQuestion
+}
+
 type storage interface {
 	digestSetting(context.Context, int64, grantRecord, string) (digestStatus, error)
 	listTasks(context.Context, int64) (taskList, error)
@@ -242,6 +249,22 @@ func (s *store) historyTx(ctx context.Context, tx pgx.Tx, owner int64, id string
 	result, err := s.turnRange(ctx, tx, owner, id, 0, before, contextWindow)
 	if err == nil && len(result) == 0 {
 		return nil, errMissing
+	}
+	if err == nil && before == 0 && len(result) > 0 {
+		last := &result[len(result)-1]
+		if len(last.Suggestions) == 0 {
+			var latest int64
+			var dismissed bool
+			qerr := tx.QueryRow(ctx, `SELECT c.revision, t.suggestions_dismissed
+				FROM webchat.conversations c
+				JOIN webchat.turns t ON t.owner_id=c.owner_id AND t.conversation_id=c.id AND t.revision=c.revision
+				WHERE c.owner_id=$1 AND c.id=$2`, owner, id).Scan(&latest, &dismissed)
+			if qerr == nil && latest == last.Revision && !dismissed {
+				if pending := s.pendingSuggestionsTx(ctx, tx, owner, id, latest); len(pending) >= 2 {
+					last.Suggestions = pending
+				}
+			}
+		}
 	}
 	return result, err
 }

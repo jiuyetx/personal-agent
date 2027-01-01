@@ -208,6 +208,7 @@ export default function TraceDashboard({
         <strong>{count(tokens.total)}</strong>
         <small>输入 {count(tokens.input)} · 输出 {count(tokens.output)}</small>
         <small>实测吞吐 {formatTokPerS(tokens.effective_output_tok_per_s)}{tokens.cost_cny != null ? ` · ¥${tokens.cost_cny.toFixed(4)}${tokens.cost_complete ? '' : '（部分）'}` : ''}</small>
+        <small>解码吞吐 {formatTokPerS(tokens.decode_tok_per_s)}</small>
       </div>
     </section>
 

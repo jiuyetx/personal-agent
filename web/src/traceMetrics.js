@@ -92,6 +92,14 @@ export function formatTokPerS(value) {
   return value.toFixed(1) + ' tok/s'
 }
 
+export function callDecodeTokPerS(call) {
+  if (!call || call.estimated) return null
+  const out = call.output_tokens
+  const evalUS = call.eval_us
+  if (!Number.isFinite(out) || out <= 0 || !Number.isFinite(evalUS) || evalUS <= 0) return null
+  return out / (evalUS / 1e6)
+}
+
 export function formatBucketRange(startISO, endISO, bucketSeconds) {
   const start = new Date(startISO)
   const end = new Date(endISO)

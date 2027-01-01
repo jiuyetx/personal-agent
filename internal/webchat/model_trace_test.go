@@ -96,3 +96,50 @@ func TestTraceRelayConnectionRefused(t *testing.T) {
 		t.Fatalf("failure incorrectly attributed: %+v", p)
 	}
 }
+
+func TestOllamaBreakdownTimingsPassthroughAndLegacyCompat(t *testing.T) {
+	t.Run("streaming breakdown timings", func(t *testing.T) {
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintln(w, `{"message":{"role":"assistant","content":"hi"},"done":false}`)
+			fmt.Fprintln(w, `{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":120,"eval_count":50,"load_duration":150000000,"prompt_eval_duration":420000000,"eval_duration":1000000000}`)
+		}))
+		defer relay.Close()
+		s := testServer(t, savedTurn{saved: make(chan turn, 1)}, relay.URL)
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, streamRequest(testOrigin, signIn(s, 1001), `{"message":"hello"}`))
+		rows, err := recent(s.journal.dir, w.Header().Get("X-Trace-Id"))
+		if err != nil || len(rows) != 1 || len(rows[0].Calls) != 1 {
+			t.Fatalf("unexpected trace: %+v %v", rows, err)
+		}
+		c := rows[0].Calls[0]
+		if c.LoadUS != 150000 || c.PromptEvalUS != 420000 || c.EvalUS != 1000000 || c.Output != 50 || c.Estimated {
+			t.Fatalf("unexpected breakdown call: %+v", c)
+		}
+	})
+
+	t.Run("non-streaming and legacy relay without fields", func(t *testing.T) {
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintln(w, `{"message":{"role":"assistant","content":"ok"},"done":true,"prompt_eval_count":10,"eval_count":5}`)
+		}))
+		defer relay.Close()
+		s := testServer(t, &fakeStore{}, relay.URL)
+		w := request(s.routes(), "POST", "/v1/chat", `{"message":"hello"}`, signIn(s, 1001))
+		if w.Code != 200 {
+			t.Fatalf("status=%d", w.Code)
+		}
+		rows, err := recent(s.journal.dir, w.Header().Get("X-Trace-Id"))
+		if err != nil || len(rows) != 1 || len(rows[0].Calls) != 1 {
+			t.Fatalf("unexpected trace: %+v %v", rows, err)
+		}
+		c := rows[0].Calls[0]
+		if c.LoadUS != 0 || c.PromptEvalUS != 0 || c.EvalUS != 0 {
+			t.Fatalf("legacy relay should leave breakdown zero: %+v", c)
+		}
+		raw, _ := json.Marshal(c)
+		for _, k := range []string{"load_us", "prompt_eval_us", "eval_us"} {
+			if strings.Contains(string(raw), k) {
+				t.Fatalf("zero breakdown field %s must be omitted from JSONL: %s", k, raw)
+			}
+		}
+	})
+}

@@ -228,6 +228,7 @@ func (m ollama) complete(ctx context.Context, body []byte, emit func(string) err
 		return "", errModel
 	}
 	observe.Usage(ctx, result.Prompt, result.Completion)
+	observe.OllamaTimings(ctx, nsToUS(result.LoadDuration), nsToUS(result.PromptEvalDuration), nsToUS(result.EvalDuration))
 	return result.Message.Content, nil
 }
 
@@ -289,6 +290,7 @@ func (m ollama) completeTools(ctx context.Context, body []byte) (chat.ToolReply,
 		return chat.ToolReply{}, errModel
 	}
 	observe.Usage(ctx, result.Prompt, result.Completion)
+	observe.OllamaTimings(ctx, nsToUS(result.LoadDuration), nsToUS(result.PromptEvalDuration), nsToUS(result.EvalDuration))
 	if len(result.Message.ToolCalls) > 0 {
 		reply := chat.ToolReply{}
 		for _, call := range result.Message.ToolCalls {
@@ -318,11 +320,21 @@ func (m ollama) completeTools(ctx context.Context, body []byte) (chat.ToolReply,
 }
 
 type modelChunk struct {
-	Prompt     int     `json:"prompt_eval_count"`
-	Completion int     `json:"eval_count"`
-	Message    message `json:"message"`
-	Done       bool    `json:"done"`
-	Error      string  `json:"error"`
+	Prompt             int     `json:"prompt_eval_count"`
+	Completion         int     `json:"eval_count"`
+	LoadDuration       int64   `json:"load_duration"`
+	PromptEvalDuration int64   `json:"prompt_eval_duration"`
+	EvalDuration       int64   `json:"eval_duration"`
+	Message            message `json:"message"`
+	Done               bool    `json:"done"`
+	Error              string  `json:"error"`
+}
+
+func nsToUS(ns int64) int64 {
+	if ns <= 0 || ns > int64(3*time.Minute) {
+		return 0
+	}
+	return ns / 1000
 }
 
 // Ollama uses NDJSON. A clean EOF without its completion marker still means
@@ -365,6 +377,7 @@ func streamModel(ctx context.Context, reader io.Reader, emit func(string) error)
 				return "", errModel
 			}
 			observe.Usage(ctx, part.Prompt, part.Completion)
+			observe.OllamaTimings(ctx, nsToUS(part.LoadDuration), nsToUS(part.PromptEvalDuration), nsToUS(part.EvalDuration))
 			return answer.String(), nil
 		}
 	}

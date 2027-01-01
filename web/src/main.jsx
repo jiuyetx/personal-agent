@@ -1,10 +1,11 @@
-import React, { useEffect, useState, useRef, useCallback } from 'react'
+import React, { lazy, Suspense, useEffect, useState, useRef, useCallback } from 'react'
 import { createRoot } from 'react-dom/client'
 import { LoaderCircle, ShieldCheck } from 'lucide-react'
 import './style.css'
-import Chat from './Chat'
-import Trace from './Trace'
 import { request } from './api'
+
+const Chat = lazy(() => import('./Chat'))
+const Trace = lazy(() => import('./Trace'))
 
 const tracePage = /^\/trace\/?$/.test(location.pathname)
 document.title = (tracePage ? '请求链路' : '聊天') + ' · Personal Agent'
@@ -114,7 +115,9 @@ function App() {
       <div hidden={checking}>
         {logoutFailed && <div className="pa-warning" role="alert">未能确认退出登录，请检查网络后重新退出。<button onClick={() => { setLogoutFailed(false); verify() }}>检查登录状态</button></div>}
         {session?.session_id && (!tracePage || session.operator) ?
-          <Page key={session.session_id} session={session} onLogout={logout} onUnauthorized={onUnauthorized} /> :
+          <Suspense fallback={<div className="pa-checking" role="status"><LoaderCircle className="pa-spin" />正在加载页面</div>}>
+            <Page key={session.session_id} session={session} onLogout={logout} onUnauthorized={onUnauthorized} />
+          </Suspense> :
           <SignIn mode={session === 'locked' ? 'locked' : session ? 'denied' : null} onRetry={verify} onLogout={logout} />}
       </div>
     </>

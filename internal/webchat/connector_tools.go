@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -256,21 +257,39 @@ func (s *server) gmailDigest(ctx context.Context, owner int64, args gmailDigestA
 	if len(page.Items) == 0 {
 		return fmt.Sprintf("No mail in the inbox during the last %d hours.", hours), nil
 	}
-	// Fetch bodies for the first few high-priority mails so the summary can
-	// quote substance, not just snippets.
+	// Fetch bodies for the first few high-priority mails concurrently (bounded
+	// by digestBodyFetch) while preserving original list order and isolating
+	// per-message errors.
 	bodies := map[string]string{}
+	var candidates []string
 	for _, m := range page.Items {
-		if len(bodies) >= digestBodyFetch {
-			break
+		if m.Priority == "高" {
+			candidates = append(candidates, m.ID)
 		}
-		if m.Priority != "高" {
-			continue
+	}
+	for pos := 0; pos < len(candidates) && len(bodies) < digestBodyFetch && ctx.Err() == nil; {
+		need := digestBodyFetch - len(bodies)
+		end := min(len(candidates), pos+need)
+		batch := candidates[pos:end]
+		pos = end
+		fetched := make([]string, len(batch))
+		var wg sync.WaitGroup
+		for i, id := range batch {
+			idx, msgID := i, id
+			wg.Go(func() {
+				row, e := s.googleRead(ctx, owner, "gmail", args.Account, "get", connectorRequest{ID: msgID})
+				if e != nil {
+					return
+				}
+				fetched[idx] = clipRunes(strings.TrimSpace(row.(mailRow).Body), digestBodyRunes)
+			})
 		}
-		row, e := s.googleRead(ctx, owner, "gmail", args.Account, "get", connectorRequest{ID: m.ID})
-		if e != nil {
-			continue
+		wg.Wait()
+		for i, id := range batch {
+			if fetched[i] != "" {
+				bodies[id] = fetched[i]
+			}
 		}
-		bodies[m.ID] = clipRunes(strings.TrimSpace(row.(mailRow).Body), digestBodyRunes)
 	}
 	return formatMailDigest(page, bodies, hours), nil
 }

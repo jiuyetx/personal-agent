@@ -275,14 +275,20 @@ func toolMessages(results []chat.ToolResult) []message {
 	return msgs
 }
 
-// completeTools performs one non-streaming tool-loop round. The request body
-// is built by the caller; this only validates and decodes the reply.
-func (m ollama) completeTools(ctx context.Context, body []byte) (chat.ToolReply, error) {
+// completeTools performs one tool-loop round. When onChunk is nil it reads a
+// single non-streaming JSON frame; when onChunk is non-nil it decodes an NDJSON
+// stream, forwarding text chunks only while no tool_calls have been observed.
+func (m ollama) completeTools(ctx context.Context, body []byte, onChunk func(string) error) (chat.ToolReply, error) {
 	resp, err := m.post(ctx, body)
 	if err != nil {
 		return chat.ToolReply{}, err
 	}
 	defer resp.Body.Close()
+	if onChunk != nil {
+		reply, err := streamToolModel(ctx, resp, onChunk)
+		resp.record(ctx, err == nil || resp.atEOF)
+		return reply, err
+	}
 	var result modelChunk
 	raw, err := io.ReadAll(io.LimitReader(resp, 512<<10))
 	resp.record(ctx, resp.atEOF)
@@ -292,31 +298,94 @@ func (m ollama) completeTools(ctx context.Context, body []byte) (chat.ToolReply,
 	observe.Usage(ctx, result.Prompt, result.Completion)
 	observe.OllamaTimings(ctx, nsToUS(result.LoadDuration), nsToUS(result.PromptEvalDuration), nsToUS(result.EvalDuration))
 	if len(result.Message.ToolCalls) > 0 {
-		reply := chat.ToolReply{}
-		for _, call := range result.Message.ToolCalls {
-			if call.Type != "function" || call.Function.Name == "" {
-				return chat.ToolReply{}, errModel
-			}
-			args := call.Function.Arguments
-			// Some models serialize arguments as a JSON string; unwrap once.
-			var encoded string
-			if len(args) > 0 && args[0] == '"' && json.Unmarshal(args, &encoded) == nil {
-				args = json.RawMessage(encoded)
-			}
-			if len(bytes.TrimSpace(args)) == 0 {
-				args = json.RawMessage(`{}`)
-			}
-			reply.Calls = append(reply.Calls, chat.ToolCall{Name: call.Function.Name, Arguments: args})
-			if len(reply.Calls) > 8 {
-				return chat.ToolReply{}, errModel
-			}
+		calls, ok := decodeToolCalls(result.Message.ToolCalls, 0)
+		if !ok {
+			return chat.ToolReply{}, errModel
 		}
-		return reply, nil
+		return chat.ToolReply{Calls: calls}, nil
 	}
 	if strings.TrimSpace(result.Message.Content) == "" || len(result.Message.Content) > 32<<10 {
 		return chat.ToolReply{}, errModel
 	}
 	return chat.ToolReply{Answer: result.Message.Content}, nil
+}
+
+func decodeToolCalls(raw []toolCall, existing int) ([]chat.ToolCall, bool) {
+	calls := make([]chat.ToolCall, 0, len(raw))
+	for _, call := range raw {
+		if call.Type != "function" || call.Function.Name == "" {
+			return nil, false
+		}
+		args := call.Function.Arguments
+		// Some models serialize arguments as a JSON string; unwrap once.
+		var encoded string
+		if len(args) > 0 && args[0] == '"' && json.Unmarshal(args, &encoded) == nil {
+			args = json.RawMessage(encoded)
+		}
+		if len(bytes.TrimSpace(args)) == 0 {
+			args = json.RawMessage(`{}`)
+		}
+		calls = append(calls, chat.ToolCall{Name: call.Function.Name, Arguments: args})
+		if existing+len(calls) > 8 {
+			return nil, false
+		}
+	}
+	return calls, true
+}
+
+func streamToolModel(ctx context.Context, reader io.Reader, onChunk func(string) error) (chat.ToolReply, error) {
+	dec := json.NewDecoder(io.LimitReader(reader, 2<<20))
+	var answer strings.Builder
+	var calls []chat.ToolCall
+	seenContent := false
+	pendingBytes := 0
+	for {
+		var part modelChunk
+		if dec.Decode(&part) != nil || part.Error != "" || part.Message.Role != "assistant" {
+			if answer.Len() > 0 && len(calls) == 0 {
+				observe.Failure(ctx, "interrupted")
+			}
+			return chat.ToolReply{}, errModel
+		}
+		if len(part.Message.ToolCalls) > 0 {
+			parsed, ok := decodeToolCalls(part.Message.ToolCalls, len(calls))
+			if !ok {
+				return chat.ToolReply{}, errModel
+			}
+			calls = append(calls, parsed...)
+		} else if len(calls) == 0 && part.Message.Content != "" {
+			text := part.Message.Content
+			if answer.Len()+len(text) > 32<<10 {
+				return chat.ToolReply{}, errModel
+			}
+			if !seenContent {
+				if strings.TrimSpace(text) != "" {
+					seenContent = true
+					observe.Delta(ctx, pendingBytes+len(text))
+					pendingBytes = 0
+				} else {
+					pendingBytes += len(text)
+				}
+			} else {
+				observe.Delta(ctx, len(text))
+			}
+			answer.WriteString(text)
+			if err := onChunk(text); err != nil {
+				return chat.ToolReply{}, err
+			}
+		}
+		if part.Done {
+			observe.Usage(ctx, part.Prompt, part.Completion)
+			observe.OllamaTimings(ctx, nsToUS(part.LoadDuration), nsToUS(part.PromptEvalDuration), nsToUS(part.EvalDuration))
+			if len(calls) > 0 {
+				return chat.ToolReply{Calls: calls}, nil
+			}
+			if strings.TrimSpace(answer.String()) == "" {
+				return chat.ToolReply{}, errModel
+			}
+			return chat.ToolReply{Answer: answer.String()}, nil
+		}
+	}
 }
 
 type modelChunk struct {

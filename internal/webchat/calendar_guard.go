@@ -20,14 +20,64 @@ const (
 
 var (
 	// Match either order, including a heading followed by a list or time range.
-	calendarClaim       = regexp.MustCompile(`(?is)(?:` + calendarTime + `.{0,40}` + calendarKeyword + `|` + calendarKeyword + `.{0,40}` + calendarTime + `)`)
-	calendarClock       = regexp.MustCompile(`(?i)` + calendarTime)
-	calendarTopic       = regexp.MustCompile(`(?i)` + calendarKeyword)
-	pastQuestion        = regexp.MustCompile(`(?i)昨天|昨日|前天|上周|上星期|上个月|之前|历史|上次|过去|\b(?:yesterday|last\s+(?:week|month|year)|previous(?:ly)?|history)\b`)
-	currentPeriod       = regexp.MustCompile(`(?i)今日|今[天晚]|明[日天晚]|本[周月]|下[周月]|接下来|未来|\b(?:today|tonight|tomorrow|upcoming|next)\b`)
-	calendarQuestion    = regexp.MustCompile(`(?i)今[日天]简报|每日简报|日历|日程|行程|会议|开会|幽灵事件|\b(?:briefing|calendar|agenda|meetings?)\b`)
-	calendarLookupClaim = regexp.MustCompile(`(?i)(?:经查询|我查[了到]|查询结果|来自\s*(?:iPhone|Google)|根据).{0,30}(?:日历|calendar|device_events)|(?:iPhone\s*|Google\s*)?(?:日历|calendar).{0,15}(?:无相关记录|没有记录|没有找到|查到|显示|shows|found)`)
+	calendarClaim        = regexp.MustCompile(`(?is)(?:` + calendarTime + `.{0,40}` + calendarKeyword + `|` + calendarKeyword + `.{0,40}` + calendarTime + `)`)
+	calendarClock        = regexp.MustCompile(`(?i)` + calendarTime)
+	calendarTopic        = regexp.MustCompile(`(?i)` + calendarKeyword)
+	pastQuestion         = regexp.MustCompile(`(?i)昨天|昨日|前天|上周|上星期|上个月|之前|历史|上次|过去|\b(?:yesterday|last\s+(?:week|month|year)|previous(?:ly)?|history)\b`)
+	currentPeriod        = regexp.MustCompile(`(?i)今日|今[天晚]|明[日天晚]|本[周月]|下[周月]|接下来|未来|\b(?:today|tonight|tomorrow|upcoming|next)\b`)
+	calendarQuestion     = regexp.MustCompile(`(?i)今[日天]简报|每日简报|日历|日程|行程|会议|开会|幽灵事件|\b(?:briefing|calendar|agenda|meetings?)\b`)
+	calendarRiskQuestion = regexp.MustCompile(`(?i)简报|日程|日历|行程|会议|开会|例会|安排|预约|约见|面试|幽灵事件|\b(?:briefing|calendar|agenda|meetings?|schedules?|appointments?)\b`)
+	calendarPartialClock = regexp.MustCompile(`[0-9][:：]`)
+	calendarLookupClaim  = regexp.MustCompile(`(?i)(?:经查询|我查[了到]|查询结果|来自\s*(?:iPhone|Google)|根据).{0,30}(?:日历|calendar|device_events)|(?:iPhone\s*|Google\s*)?(?:日历|calendar).{0,15}(?:无相关记录|没有记录|没有找到|查到|显示|shows|found)`)
 )
+
+func isPastCalendarQuestion(question string) bool {
+	return pastQuestion.MatchString(question) && !currentPeriod.MatchString(question)
+}
+
+// hasCalendarStreamRisk reports whether the question carries schedule/briefing
+// or current/upcoming time intent that could trigger calendar_guard retries.
+func hasCalendarStreamRisk(question string) bool {
+	if isPastCalendarQuestion(question) {
+		return false
+	}
+	return calendarQuestion.MatchString(question) || calendarRiskQuestion.MatchString(question) || currentPeriod.MatchString(question)
+}
+
+// hasSuccessfulCalendarTool reports whether a calendar tool actually succeeded
+// in an earlier tool round of this turn.
+func hasSuccessfulCalendarTool(results []chat.ToolResult) bool {
+	for _, r := range results {
+		if r.Failed {
+			continue
+		}
+		switch r.Call.Name {
+		case "google_calendar":
+			if strings.HasPrefix(r.Output, "Google Calendar events:\n") || r.Output == "No events in that range." {
+				return true
+			}
+		case "device_events":
+			if strings.HasPrefix(r.Output, "iPhone calendar, next seven days:\n") || r.Output == "iPhone calendar: no events in the next seven days." {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasCalendarTextHazard reports whether a buffered text fragment may form an
+// unverified calendar claim (clock time, partial clock, calendar topic, or
+// lookup attribution) and therefore must be held until a full line is verified.
+func hasCalendarTextHazard(s string) bool {
+	return calendarClock.MatchString(s) || calendarPartialClock.MatchString(s) ||
+		calendarTopic.MatchString(s) || calendarLookupClaim.MatchString(s)
+}
+
+func scheduleIntentQuestion(question string) bool {
+	return containsAny(strings.ToLower(question),
+		"提醒我", "定时", "每天", "每周", "工作日", "到时提醒", "周期", "主动通知", "主动发",
+		"remind me", "schedule", "cron", "automated task", "proactive")
+}
 
 type calendarEventEvidence struct {
 	title  string

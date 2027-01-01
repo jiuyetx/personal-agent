@@ -3,6 +3,7 @@ package webchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -452,16 +453,21 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		{Kind: "plan", Title: "整理下一步计划"},
 		{Kind: "review", Title: "复盘当前进度"},
 	}
+	rev2FP := turnContentFingerprint("你好", "好的")
 	// Revision mismatch (expected 1, current 2) must discard safely.
-	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, opts); err != nil || saved {
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, turnContentFingerprint(greetingQuestion, greetingAnswer), opts); err != nil || saved {
 		t.Fatalf("stale revision CAS should discard: saved=%v err=%v", saved, err)
 	}
-	// Matching revision (2) persists and surfaces through timeline, history and suggestionSource.
-	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, opts); err != nil || !saved {
+	// Matching revision (2) with mismatched content fingerprint must discard safely.
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, turnContentFingerprint("别的问题", "别的回答"), opts); err != nil || saved {
+		t.Fatalf("mismatched fingerprint should discard: saved=%v err=%v", saved, err)
+	}
+	// Matching revision (2) and fingerprint persists and surfaces through timeline, history and suggestionSource.
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, rev2FP, opts); err != nil || !saved {
 		t.Fatalf("matching revision CAS failed: saved=%v err=%v", saved, err)
 	}
 	// Duplicate save at same revision is idempotent (no-op).
-	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, opts); err != nil || saved {
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, rev2FP, opts); err != nil || saved {
 		t.Fatalf("duplicate revision save should be idempotent: saved=%v err=%v", saved, err)
 	}
 	// Monotonic summary save preserves pending suggestions and rejects lower/equal watermarks.
@@ -487,8 +493,14 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		t.Fatal("dismissed async suggestions remained selectable")
 	}
 
-	// 3) [M2] Deleting and recreating the deterministic timeline conversation resets
-	//    stale context_notes so old SuggestionsRevision/summary never suppress or leak.
+	// 3) [M2 + P1] Deleting and recreating the deterministic timeline conversation resets
+	//    stale context_notes AND rejects an in-flight async suggestion from the deleted
+	//    session whose expectedRevision collides with the recreated revision 1!
+	staleRev1FP := turnContentFingerprint(greetingQuestion, greetingAnswer)
+	staleOpts := []chatSuggestion{
+		{Kind: "plan", Title: "旧会话的过期建议 A"},
+		{Kind: "review", Title: "旧会话的过期建议 B"},
+	}
 	if err := db.remove(ctx, owner, id); err != nil {
 		t.Fatalf("remove timeline conversation: %v", err)
 	}
@@ -496,14 +508,25 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 	if saved, err := db.contextNoteSaveMonotonic(ctx, owner, id, contextNote{Text: "孤儿摘要", Through: 20, InterestFiltered: true}); err != nil || saved {
 		t.Fatalf("deleted conversation should reject summary save: saved=%v err=%v", saved, err)
 	}
-	if err := db.appendTurn(ctx, owner, id, turn{Revision: 1, Question: "重启后的第一句", Answer: "这是重建时间线后的回答"}); err != nil {
+	const recreatedQ = "重启后的第一句"
+	const recreatedA = "这是重建时间线后的回答"
+	if err := db.appendTurn(ctx, owner, id, turn{Revision: 1, Question: recreatedQ, Answer: recreatedA}); err != nil {
 		t.Fatalf("recreate timeline conversation: %v", err)
 	}
 	resetNote, err := db.contextNoteLoad(ctx, owner, id)
 	if err != nil || resetNote.Through != 0 || resetNote.Text != "" || resetNote.SuggestionsRevision != 0 {
 		t.Fatalf("stale context_notes not cleared on recreate: %+v err=%v", resetNote, err)
 	}
-	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, opts); err != nil || !saved {
+	// Stale in-flight suggestion from deleted timeline session at revision 1 MUST be rejected!
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, staleRev1FP, staleOpts); err != nil || saved {
+		t.Fatalf("stale suggestion from deleted session crossed into recreated rev 1: saved=%v err=%v", saved, err)
+	}
+	if _, err := db.suggestionSource(ctx, owner, id, 1); !errors.Is(err, errMissing) {
+		t.Fatalf("stale suggestions should not be selectable after delete+recreate: %v", err)
+	}
+	// Fresh suggestion matching recreated revision 1 content fingerprint persists cleanly.
+	recreatedFP := turnContentFingerprint(recreatedQ, recreatedA)
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, recreatedFP, opts); err != nil || !saved {
 		t.Fatalf("recreated timeline rev 1 async suggestions were suppressed: saved=%v err=%v", saved, err)
 	}
 
@@ -515,6 +538,7 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		if err := db.appendTurn(ctx, owner, conv, turn{Revision: 1, Question: "q", Answer: "a"}); err != nil {
 			t.Fatal(err)
 		}
+		convFP := turnContentFingerprint("q", "a")
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		var suggSaved, sumSaved bool
@@ -523,7 +547,7 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		go func() {
 			defer wg.Done()
 			<-start
-			suggSaved, suggErr = db.saveAsyncSuggestions(ctx, owner, conv, 1, opts)
+			suggSaved, suggErr = db.saveAsyncSuggestions(ctx, owner, conv, 1, convFP, opts)
 		}()
 		go func() {
 			defer wg.Done()

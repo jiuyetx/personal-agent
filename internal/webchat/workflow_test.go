@@ -1,6 +1,7 @@
 package webchat
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -213,5 +214,101 @@ func TestWorkflowBrowserTextIsolation(t *testing.T) {
 	}
 	if _, err := readWorkflowPage(t.Context(), "https://localhost/"); err != errInvalid {
 		t.Fatal("accepted external URL", err)
+	}
+}
+
+// checkP1WorkflowChainingAndWakeup verifies against real isolated PostgreSQL that:
+//  1. creating a multi-step workflow wakes the worker immediately (without waiting for the ticker)
+//     and chains all immediately-due steps in one cycle well under 500ms;
+//  2. resuming a paused workflow also wakes the worker immediately and finishes promptly.
+func checkP1WorkflowChainingAndWakeup(t *testing.T, st *store) {
+	ctx := t.Context()
+	s := testServer(t, st, "")
+	s.workflowWake = make(chan struct{}, 1)
+	owner := int64(4599)
+	token := signIn(s, owner)
+	h := s.routes()
+
+	original := workflowBrowser
+	t.Cleanup(func() { workflowBrowser = original })
+	workflowBrowser = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		res := workflowTestResponse(r, 200, `<title>Fast Go</title><main><p>Chained step payload</p></main>`)
+		res.Header.Set("Content-Type", "text/html; charset=utf-8")
+		return res, nil
+	})}
+
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		// Use a 10-second ticker interval so sub-second completion is only possible
+		// via immediate wakeup + chained multi-step execution.
+		s.runWorkflowWorker(workerCtx, st, 10*time.Second)
+	}()
+	defer func() {
+		stopWorker()
+		select {
+		case <-workerDone:
+		case <-time.After(2 * time.Second):
+			t.Error("workflow worker did not exit cleanly")
+		}
+	}()
+
+	// 1) Create a 3-step workflow (web + knowledge -> report): must wake & chain in <500ms.
+	id := randomID()
+	start := time.Now()
+	if res := request(h, "POST", "/v1/workflows", fmt.Sprintf(`{"id":%q,"kind":"web_brief","page":"go-releases"}`, id), token); res.Code != 200 {
+		t.Fatalf("create workflow failed: %d %s", res.Code, res.Body)
+	}
+	deadline := time.Now().Add(time.Second)
+	var detail workflowView
+	for time.Now().Before(deadline) {
+		res := request(h, "GET", "/v1/workflows/"+id, "", token)
+		if res.Code == 200 && json.Unmarshal(res.Body.Bytes(), &detail) == nil && detail.Status == workflow.Completed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	elapsed := time.Since(start)
+	if detail.Status != workflow.Completed || elapsed > 500*time.Millisecond {
+		t.Fatalf("chained workflow did not complete promptly via wakeup: status=%s elapsed=%v", detail.Status, elapsed)
+	}
+
+	// 2) Create a paused goal_review workflow, then resume it: resume must wake immediately!
+	goalID := randomID()
+	sealed, err := st.goalSeal(owner, goalID, goalPayload{Steps: []goalStep{{ID: randomID(), Title: "Resume wakeup check", Status: "pending"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.goalCreate(ctx, owner, goalID, "Wakeup goal", nil, sealed); err != nil {
+		t.Fatal(err)
+	}
+	id2 := randomID()
+	v, err := s.newWorkflow(ctx, st, owner, workflowInput{ID: id2, Kind: "goal_review", Goal: goalID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.Run.Control("pause", time.Now()) {
+		t.Fatal("pause failed")
+	}
+	if _, err := st.workflowCreate(ctx, workflowRef{owner, id2}, v); err != nil {
+		t.Fatal(err)
+	}
+	resumeStart := time.Now()
+	if res := request(h, "POST", "/v1/workflows/"+id2, `{"action":"resume"}`, token); res.Code != 200 {
+		t.Fatalf("resume failed: %d %s", res.Code, res.Body)
+	}
+	deadline = time.Now().Add(time.Second)
+	detail = workflowView{}
+	for time.Now().Before(deadline) {
+		res := request(h, "GET", "/v1/workflows/"+id2, "", token)
+		if res.Code == 200 && json.Unmarshal(res.Body.Bytes(), &detail) == nil && detail.Status == workflow.Completed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	resumeElapsed := time.Since(resumeStart)
+	if detail.Status != workflow.Completed || resumeElapsed > 500*time.Millisecond {
+		t.Fatalf("resumed workflow did not wake & complete promptly: status=%s elapsed=%v", detail.Status, resumeElapsed)
 	}
 }

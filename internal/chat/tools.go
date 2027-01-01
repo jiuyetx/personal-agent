@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -37,6 +38,11 @@ type Tool struct {
 	// means an object with no properties.
 	Parameters json.RawMessage
 	ReadOnly   bool
+	// Concurrent marks a ReadOnly tool as explicitly safe to execute in parallel
+	// with other Concurrent+ReadOnly tools in the same model round. Tools with
+	// side effects, policy approvals, or interactive client roundtrips must leave
+	// Concurrent false.
+	Concurrent bool
 	Run        func(context.Context, json.RawMessage) (string, error)
 }
 
@@ -210,45 +216,126 @@ func (a *Agent) Reply(ctx context.Context, req Request) (string, error) {
 
 // execute runs one round of calls. Every call produces a ToolResult, including
 // rejected or failed ones, so the model always sees a bounded outcome.
+// Contiguous runs of explicitly Concurrent+ReadOnly tools (capped at
+// maxToolCallsPerReply) run in parallel while preserving exact call order and
+// deterministic budget clipping. Write, policy-sensitive, and interactive tools
+// always run serially.
 func (a *Agent) execute(ctx context.Context, index map[string]Tool, calls []ToolCall, remaining *int) []ToolResult {
-	results := make([]ToolResult, 0, len(calls))
+	type preparedCall struct {
+		call       ToolCall
+		tool       Tool
+		args       json.RawMessage
+		reject     string
+		concurrent bool
+	}
+	prepared := make([]preparedCall, len(calls))
 	for i, call := range calls {
-		if ctx.Err() != nil {
-			break
-		}
-		res := ToolResult{Call: call}
+		p := preparedCall{call: call}
 		tool, ok := index[call.Name]
 		switch {
 		case i >= maxToolCallsPerReply:
-			res.Failed, res.Output = true, "error: too many tool calls in one reply"
+			p.reject = "error: too many tool calls in one reply"
 		case !ok:
-			res.Failed, res.Output = true, "error: unknown tool"
+			p.reject = "error: unknown tool"
 		default:
 			args := call.Arguments
 			if len(bytes.TrimSpace(args)) == 0 {
 				args = json.RawMessage(`{}`)
 			}
 			if len(args) > maxToolArgsBytes || !isJSONObject(args) {
-				res.Failed, res.Output = true, "error: arguments must be a JSON object"
+				p.reject = "error: arguments must be a JSON object"
 			} else {
-				if a.OnToolStart != nil {
-					a.OnToolStart(tool.Name)
-					if ctx.Err() != nil {
-						return results
-					}
-				}
-				start := time.Now()
-				out, err := tool.Run(ctx, args)
-				observe.Step(ctx, "tool", start, err, len(out))
-				if err != nil {
-					res.Failed = true
-					res.Output = "error: " + truncateBytes(err.Error(), maxToolErrorBytes)
-				} else {
-					res.Output = a.clip(out, remaining)
-				}
+				p.tool = tool
+				p.args = args
+				p.concurrent = tool.ReadOnly && tool.Concurrent
 			}
 		}
+		prepared[i] = p
+	}
+
+	runSafely := func(tool Tool, args json.RawMessage) (out string, err error) {
+		start := time.Now()
+		defer func() {
+			if recover() != nil {
+				err = errors.New("tool execution failed")
+			}
+			observe.Step(ctx, "tool", start, err, len(out))
+		}()
+		return tool.Run(ctx, args)
+	}
+
+	results := make([]ToolResult, 0, len(calls))
+	for i := 0; i < len(prepared); {
+		if ctx.Err() != nil {
+			break
+		}
+		p := prepared[i]
+		if p.reject != "" {
+			results = append(results, ToolResult{Call: p.call, Failed: true, Output: p.reject})
+			i++
+			continue
+		}
+		if p.concurrent {
+			end := i + 1
+			for end < len(prepared) && prepared[end].reject == "" && prepared[end].concurrent {
+				end++
+			}
+			batch := prepared[i:end]
+			if len(batch) > 1 {
+				for _, item := range batch {
+					if a.OnToolStart != nil {
+						a.OnToolStart(item.tool.Name)
+						if ctx.Err() != nil {
+							return results
+						}
+					}
+				}
+				type outcome struct {
+					out string
+					err error
+				}
+				outcomes := make([]outcome, len(batch))
+				var wg sync.WaitGroup
+				for j, item := range batch {
+					wg.Add(1)
+					go func(idx int, tool Tool, args json.RawMessage) {
+						defer wg.Done()
+						out, err := runSafely(tool, args)
+						outcomes[idx] = outcome{out: out, err: err}
+					}(j, item.tool, item.args)
+				}
+				wg.Wait()
+				for j, item := range batch {
+					res := ToolResult{Call: item.call}
+					if outcomes[j].err != nil {
+						res.Failed = true
+						res.Output = "error: " + truncateBytes(outcomes[j].err.Error(), maxToolErrorBytes)
+					} else {
+						res.Output = a.clip(outcomes[j].out, remaining)
+					}
+					results = append(results, res)
+				}
+				i = end
+				continue
+			}
+		}
+
+		if a.OnToolStart != nil {
+			a.OnToolStart(p.tool.Name)
+			if ctx.Err() != nil {
+				return results
+			}
+		}
+		res := ToolResult{Call: p.call}
+		out, err := runSafely(p.tool, p.args)
+		if err != nil {
+			res.Failed = true
+			res.Output = "error: " + truncateBytes(err.Error(), maxToolErrorBytes)
+		} else {
+			res.Output = a.clip(out, remaining)
+		}
 		results = append(results, res)
+		i++
 	}
 	return results
 }

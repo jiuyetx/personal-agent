@@ -89,6 +89,9 @@ func (s *server) workflowsAPI(ctx context.Context, st *store, owner int64, r *ht
 		}
 		if err == nil {
 			v, err = st.workflowCreate(ctx, workflowRef{owner, in.ID}, v)
+			if err == nil && v.Run.Due(time.Now()) {
+				s.wakeWorkflowWorker()
+			}
 		}
 		return workflowViewOf(v), err
 	default:
@@ -119,6 +122,8 @@ func (s *server) workflowsAPI(ctx context.Context, st *store, owner int64, r *ht
 		})
 		if err == nil && !ok {
 			err = errConflict
+		} else if err == nil && v.Run.Due(time.Now()) {
+			s.wakeWorkflowWorker()
 		}
 		return workflowViewOf(v), err
 	}

@@ -158,35 +158,62 @@ func (s *server) interestPreviewAPI(ctx context.Context, _ *store, owner int64, 
 			snap.reasons["模型暂不可用，采用规则结果"]++
 		}
 	}
-	verified := items[:0]
+	verified := make([]interestItem, 0, 5)
 	topics := map[string]int{}
 	jobs := 0
 	linkCtx, stopLinks := context.WithTimeout(ctx, 20*time.Second)
-	for _, item := range items {
+	linkCtx, closeLinkClient := withInterestLinkClient(linkCtx)
+	for pos := 0; pos < len(items) && len(verified) < 5; {
 		if linkCtx.Err() != nil {
 			snap.reasons["链接验证超时"]++
 			break
 		}
-		if !item.evidence {
-			snap.reasons["缺乏可核实的中文摘要"]++
-			continue
-		}
-		if topics[item.topic] >= 3 || body.IncludeJobs && item.record.source == jobsSource && jobs >= 2 {
-			continue
-		}
-		if s.interest.linkOK != nil && s.interest.linkOK(linkCtx, item.record.link) {
-			verified = append(verified, item)
-			topics[item.topic]++
-			if item.record.source == jobsSource {
-				jobs++
+		var wave []interestItem
+		var waveLinks []string
+		for pos < len(items) && len(wave) < interestLinkConcurrency {
+			item := items[pos]
+			pos++
+			if !item.evidence {
+				snap.reasons["缺乏可核实的中文摘要"]++
+				continue
 			}
+			if topics[item.topic] >= 3 || body.IncludeJobs && item.record.source == jobsSource && jobs >= 2 {
+				continue
+			}
+			wave = append(wave, item)
+			waveLinks = append(waveLinks, item.record.link)
+		}
+		if len(wave) == 0 {
+			break
+		}
+		checks := checkInterestLinksBatch(linkCtx, waveLinks, s.interest.linkOK)
+		timedOut := false
+		for i, item := range wave {
 			if len(verified) == 5 {
 				break
 			}
-		} else {
-			snap.reasons["链接未验证"]++
+			if topics[item.topic] >= 3 || body.IncludeJobs && item.record.source == jobsSource && jobs >= 2 {
+				continue
+			}
+			if checks[i] {
+				verified = append(verified, item)
+				topics[item.topic]++
+				if item.record.source == jobsSource {
+					jobs++
+				}
+			} else if linkCtx.Err() != nil {
+				snap.reasons["链接验证超时"]++
+				timedOut = true
+				break
+			} else {
+				snap.reasons["链接未验证"]++
+			}
+		}
+		if timedOut {
+			break
 		}
 	}
+	closeLinkClient()
 	stopLinks()
 	items = interestLimit(verified, body.IncludeJobs)
 	text := interestFormat(items)

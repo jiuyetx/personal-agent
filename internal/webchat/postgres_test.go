@@ -157,6 +157,14 @@ func TestIsolatedPostgres(t *testing.T) {
 	})
 	t.Run("MailDigest", func(t *testing.T) { checkMailDigest(t, db) })
 	t.Run("V2Workflows", func(t *testing.T) { checkV2Workflows(t, db) })
+	t.Run("P1WorkflowChainingAndWakeup", func(t *testing.T) {
+		parallel, err := openStore(t.Context(), strings.Replace(runtimeDSN, "pool_max_conns=1", "pool_max_conns=4", 1), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer parallel.db.Close()
+		checkP1WorkflowChainingAndWakeup(t, parallel)
+	})
 	t.Run("DelegatedChat", func(t *testing.T) { checkDelegatedChat(t, db) })
 	t.Run("Personalization", func(t *testing.T) { checkPersonalization(t, db) })
 	t.Run("AgentFeed", func(t *testing.T) { checkAgentFeed(t, db) })

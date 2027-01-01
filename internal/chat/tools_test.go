@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type scriptedChat struct {
@@ -202,5 +205,131 @@ func TestToolProgressOnlyBeforeExecution(t *testing.T) {
 		} else if err != nil || answer != "done" || strings.Join(steps, ",") != "read_thing,run" {
 			t.Fatal(err, answer, steps)
 		}
+	}
+}
+
+func TestAgentConcurrentReadOnlyToolsAndSerialSafety(t *testing.T) {
+	// 1) Three Concurrent+ReadOnly tools execute in parallel, preserve exact call
+	//    order, apply deterministic budget clipping, and recover cleanly from panic.
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+	var active, maxActive atomic.Int32
+	track := func(fn func(context.Context, json.RawMessage) (string, error)) func(context.Context, json.RawMessage) (string, error) {
+		return func(ctx context.Context, raw json.RawMessage) (string, error) {
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer active.Add(-1)
+			return fn(ctx, raw)
+		}
+	}
+
+	tools := []Tool{
+		{Name: "read_a", Description: "read a", ReadOnly: true, Concurrent: true,
+			Run: track(func(ctx context.Context, _ json.RawMessage) (string, error) {
+				entered <- struct{}{}
+				<-release
+				return strings.Repeat("a", 12), nil
+			})},
+		{Name: "read_b", Description: "read b", ReadOnly: true, Concurrent: true,
+			Run: track(func(ctx context.Context, _ json.RawMessage) (string, error) {
+				entered <- struct{}{}
+				<-release
+				return strings.Repeat("b", 12), nil
+			})},
+		{Name: "read_panic", Description: "panicking read", ReadOnly: true, Concurrent: true,
+			Run: track(func(ctx context.Context, _ json.RawMessage) (string, error) {
+				entered <- struct{}{}
+				<-release
+				panic("synthetic read panic")
+			})},
+	}
+	model := &scriptedChat{rounds: []ToolReply{
+		{Calls: []ToolCall{
+			{Name: "read_a", Arguments: json.RawMessage(`{}`)},
+			{Name: "read_b", Arguments: json.RawMessage(`{}`)},
+			{Name: "read_panic", Arguments: json.RawMessage(`{}`)},
+		}},
+		{Answer: "ok"},
+	}}
+	agent := &Agent{Chat: model, Tools: tools, MaxResultBytes: 10, MaxTotalResultBytes: 16}
+	done := make(chan error, 1)
+	go func() {
+		_, err := agent.Reply(t.Context(), Request{Question: "q"})
+		done <- err
+	}()
+	// All 3 concurrent tools must enter simultaneously before release!
+	for i := 0; i < 3; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("only %d/3 read-only concurrent tools ran in parallel", i)
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if maxActive.Load() < 2 {
+		t.Fatalf("expected concurrent execution, maxActive=%d", maxActive.Load())
+	}
+	res := model.seen[1].Results
+	if len(res) != 3 || res[0].Call.Name != "read_a" || res[1].Call.Name != "read_b" || res[2].Call.Name != "read_panic" {
+		t.Fatalf("order mismatch: %+v", res)
+	}
+	// Deterministic budget clipping: read_a gets 10 bytes, read_b gets remaining 6 bytes.
+	if res[0].Output != strings.Repeat("a", 10)+"\n[truncated]" {
+		t.Fatalf("unexpected read_a clip: %q", res[0].Output)
+	}
+	if res[1].Output != strings.Repeat("b", 6)+"\n[truncated]" {
+		t.Fatalf("unexpected read_b clip: %q", res[1].Output)
+	}
+	if !res[2].Failed || !strings.HasPrefix(res[2].Output, "error:") {
+		t.Fatalf("panic not recovered cleanly: %+v", res[2])
+	}
+
+	// 2) Non-concurrent ReadOnly (e.g. device roundtrip) and write tools stay strictly serial.
+	var serialActive, serialMax atomic.Int32
+	var orderMu sync.Mutex
+	var order []string
+	serialRun := func(label string) func(context.Context, json.RawMessage) (string, error) {
+		return func(ctx context.Context, _ json.RawMessage) (string, error) {
+			cur := serialActive.Add(1)
+			for {
+				prev := serialMax.Load()
+				if cur <= prev || serialMax.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			orderMu.Lock()
+			order = append(order, label)
+			orderMu.Unlock()
+			serialActive.Add(-1)
+			return label, nil
+		}
+	}
+	serialTools := []Tool{
+		{Name: "device_like", Description: "interactive", ReadOnly: true, Concurrent: false, Run: serialRun("device")},
+		{Name: "write_like", Description: "mutation", ReadOnly: false, Concurrent: true, Run: serialRun("write")},
+	}
+	model2 := &scriptedChat{rounds: []ToolReply{
+		{Calls: []ToolCall{
+			{Name: "device_like", Arguments: json.RawMessage(`{}`)},
+			{Name: "write_like", Arguments: json.RawMessage(`{}`)},
+			{Name: "device_like", Arguments: json.RawMessage(`{}`)},
+		}},
+		{Answer: "serial ok"},
+	}}
+	if got, err := (&Agent{Chat: model2, Tools: serialTools}).Reply(t.Context(), Request{}); err != nil || got != "serial ok" {
+		t.Fatalf("serial tools failed: %q %v", got, err)
+	}
+	if serialMax.Load() != 1 || strings.Join(order, ",") != "device,write,device" {
+		t.Fatalf("non-concurrent or write tools overlapped: max=%d order=%v", serialMax.Load(), order)
 	}
 }

@@ -6,8 +6,64 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sync"
 	"time"
 )
+
+const interestLinkConcurrency = 4
+
+type interestExpectedHostKey struct{}
+type interestLinkClientKey struct{}
+
+// newInterestLinkClient creates a controlled HTTP client for public HTTPS link
+// verification. Every dial resolves fresh DNS and connects directly to a
+// verified public IP (preventing SSRF and DNS rebinding), disables proxies and
+// redirects, and enforces per-link handshake/header timeouts. Call closeFn when
+// the batch finishes to release idle connections.
+func newInterestLinkClient() (*http.Client, func()) {
+	tr := &http.Transport{
+		Proxy:                 nil,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   interestLinkConcurrency,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   4 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Second,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			expectedHost, _ := ctx.Value(interestExpectedHostKey{}).(string)
+			host, port, err := net.SplitHostPort(address)
+			if err != nil || expectedHost == "" || host != expectedHost || port != "443" {
+				return nil, errInterest
+			}
+			addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, errInterest
+			}
+			var dial net.Dialer
+			for _, ip := range addresses {
+				if !interestPublicIP(ip) {
+					continue
+				}
+				conn, err := dial.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+			}
+			return nil, errInterest
+		},
+	}
+	c := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return c, tr.CloseIdleConnections
+}
+
+func withInterestLinkClient(ctx context.Context) (context.Context, func()) {
+	c, closeFn := newInterestLinkClient()
+	return context.WithValue(ctx, interestLinkClientKey{}, c), closeFn
+}
 
 // Resolve at connection time and reject local and special-use addresses. No
 // proxy, cookies or redirects are used for user-supplied export links.
@@ -16,32 +72,16 @@ func interestPublicLink(ctx context.Context, raw string) bool {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Port() != "" {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil || host != u.Hostname() || port != "443" {
-			return nil, errInterest
-		}
-		addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			return nil, errInterest
-		}
-		var dial net.Dialer
-		for _, ip := range addresses {
-			if !interestPublicIP(ip) {
-				continue
-			}
-			conn, err := dial.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-		}
-		return nil, errInterest
-	}}
-	defer tr.CloseIdleConnections()
-	c := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, raw, nil)
+	reqCtx = context.WithValue(reqCtx, interestExpectedHostKey{}, u.Hostname())
+	c, _ := ctx.Value(interestLinkClientKey{}).(*http.Client)
+	if c == nil {
+		var closeFn func()
+		c, closeFn = newInterestLinkClient()
+		defer closeFn()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, raw, nil)
 	if err != nil {
 		return false
 	}
@@ -51,6 +91,34 @@ func interestPublicLink(ctx context.Context, raw string) bool {
 	}
 	defer res.Body.Close()
 	return res.StatusCode >= 200 && res.StatusCode < 300
+}
+
+// checkInterestLinksBatch checks a batch of links with bounded concurrency
+// (up to interestLinkConcurrency) and returns results in the exact input order.
+func checkInterestLinksBatch(ctx context.Context, links []string, check func(context.Context, string) bool) []bool {
+	results := make([]bool, len(links))
+	if check == nil || len(links) == 0 {
+		return results
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, interestLinkConcurrency)
+	for i, link := range links {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			continue
+		}
+		idx, target := i, link
+		wg.Go(func() {
+			defer func() {
+				_ = recover()
+				<-slots
+			}()
+			results[idx] = check(ctx, target)
+		})
+	}
+	wg.Wait()
+	return results
 }
 
 var interestReserved = func() []netip.Prefix {

@@ -223,17 +223,24 @@ func (s *server) readBriefInbox(ctx context.Context, owner int64, a briefMailbox
 	}
 	// The metadata endpoint may omit snippets. Take short excerpts from the
 	// most actionable messages only, never attachments or security-code mail.
-	fetched := 0
+	var targetIdx []int
+	var targetIDs []string
 	for i, item := range out.items.Highlights {
-		if fetched >= digestBodyFetch || ctx.Err() != nil {
+		if len(targetIDs) >= digestBodyFetch || ctx.Err() != nil {
 			break
 		}
 		if item.Category == "安全" || item.Preview != "" && item.Priority != "高" {
 			continue
 		}
-		fetched++
-		if msg, e := b.get(ctx, item.ID, true); e == nil && msg.Body != "" && msg.Inbox {
-			out.items.Highlights[i].Preview = mailtext.Clean(msg.Body, digestPreviewRun)
+		targetIdx = append(targetIdx, i)
+		targetIDs = append(targetIDs, item.ID)
+	}
+	if len(targetIDs) > 0 {
+		msgs, errs := b.mailFullRows(ctx, targetIDs)
+		for j, idx := range targetIdx {
+			if errs[j] == nil && msgs[j].Body != "" && msgs[j].Inbox {
+				out.items.Highlights[idx].Preview = mailtext.Clean(msgs[j].Body, digestPreviewRun)
+			}
 		}
 	}
 	return out

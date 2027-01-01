@@ -67,6 +67,10 @@ type server struct {
 	barkOwner int64
 	apns      *apnsClient
 
+	// workflowWake receives non-blocking nudges whenever a workflow is created,
+	// resumed, retried, or yields after hitting the per-cycle step cap.
+	workflowWake chan struct{}
+
 	// Bounded background workers for async follow-up suggestions and rolling
 	// context summaries. Share one slot so background work never saturates
 	// cmd/webchat-model's 2-slot relay. Cancelled and joined on server shutdown.
@@ -201,6 +205,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		social: newSocialLogin(c, db, client(12*time.Second)),
 		store:  db, model: ollama{client(90 * time.Second), c.Model, c.OllamaURL}, limiter: budget.FromEnv(),
 		journal: j, active: make(map[int64]bool), notifier: push, barkOwner: barkOwner, apns: apns,
+		workflowWake: make(chan struct{}, 1),
 	}
 	if (c.GoogleClientID == "") != (c.GoogleSecret == "") {
 		db.db.Close()
@@ -236,7 +241,7 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 	}
 	every(20*time.Second, s.scheduleTick)
 	every(20*time.Second, s.interestScheduleTick)
-	every(2*time.Second, s.workflowTick)
+	wg.Go(func() { s.runWorkflowWorker(workers, db, 2*time.Second) })
 	every(30*time.Second, func(ctx context.Context, st *store) { s.followupTick(ctx, st, time.Now()) })
 	if s.apns != nil {
 		every(12*time.Second, s.pushTick)

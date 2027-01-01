@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"personal-agent/internal/chat"
 )
@@ -30,6 +31,7 @@ func (e *connectionRequired) Error() string {
 }
 
 type connectionCheckpoint struct {
+	mu             sync.Mutex
 	blocked        *connectionRequired
 	mayHaveChanged bool
 	multiple       bool
@@ -38,11 +40,16 @@ type connectionCheckpoint struct {
 func (c *connectionCheckpoint) wrap(tool chat.Tool) chat.Tool {
 	run := tool.Run
 	tool.Run = func(ctx context.Context, raw json.RawMessage) (string, error) {
-		if c.blocked != nil && !tool.ReadOnly {
-			return "", c.blocked
+		c.mu.Lock()
+		blocked := c.blocked
+		c.mu.Unlock()
+		if blocked != nil && !tool.ReadOnly {
+			return "", blocked
 		}
 		result, err := run(ctx, raw)
 		var needed *connectionRequired
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		if errors.As(err, &needed) {
 			if c.blocked == nil {
 				copy := *needed
@@ -60,6 +67,8 @@ func (c *connectionCheckpoint) wrap(tool chat.Tool) chat.Tool {
 }
 
 func (c *connectionCheckpoint) event() *connectionRequired {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.blocked == nil {
 		return nil
 	}

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"personal-agent/internal/budget"
 	"personal-agent/internal/chat"
@@ -206,30 +208,154 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 	// back to the one-shot path.
 	w, inTimeline := ctx.Value(timelineWriteKey{}).(*timelineWrite)
 	if s.tools && s.store != nil && (!inTimeline || w.choice == nil && w.followupEvent == "") {
-		answer, e := s.inferTools(ctx, t, owner, h, memories, q, conv, reason, events, device)
+		answer, alreadyEmitted, e := s.inferTools(ctx, t, owner, h, memories, q, conv, reason, emit, events, device)
 		if e == nil {
-			if emit != nil {
-				// Tool rounds are non-streaming; deliver the final answer as
-				// one delta so SSE clients still get meta/delta/done.
+			if emit != nil && !alreadyEmitted {
 				if err := emit(answer); err != nil {
 					return "", err
 				}
 			}
 			return answer, nil
 		}
-		// A tool-less retry cannot recover connector data. Report the failure
-		// instead of saving a misleading answer about device access.
-		if connectorQuery || knowledgeQuery || delegation || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
+		// Never fall back after partial output has already reached the client.
+		if emitted || connectorQuery || knowledgeQuery || delegation || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
 			return "", e
 		}
 	}
 	return attempt("primary", s.model.model, fast)
 }
 
+const toolDraftHoldRunes = 32
+
+type toolStreamGate struct {
+	q            string
+	results      []chat.ToolResult
+	evidence     []calendarEventEvidence
+	hasTools     bool
+	calendarMode bool
+	emit         func(string) error
+
+	pending   strings.Builder
+	emitted   strings.Builder
+	inSection bool
+	aborted   bool
+}
+
+func newToolStreamGate(q string, results []chat.ToolResult, hasTools, calendarMode bool, emit func(string) error) *toolStreamGate {
+	return &toolStreamGate{
+		q:            q,
+		results:      results,
+		evidence:     calendarEvidence(results),
+		hasTools:     hasTools,
+		calendarMode: calendarMode,
+		emit:         emit,
+	}
+}
+
+func (g *toolStreamGate) emitSlice(s string) error {
+	if s == "" {
+		return nil
+	}
+	if err := g.emit(s); err != nil {
+		return err
+	}
+	g.emitted.WriteString(s)
+	g.updateSection(s)
+	return nil
+}
+
+func (g *toolStreamGate) updateSection(s string) {
+	for line := range strings.SplitSeq(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || len(calendarClocks(line)) > 0 {
+			continue
+		}
+		if strings.HasPrefix(line, "#") || strings.HasSuffix(strings.TrimRight(line, "*_"), ":") ||
+			strings.HasSuffix(strings.TrimRight(line, "*_"), "：") {
+			g.inSection = calendarTopic.MatchString(line)
+		}
+	}
+}
+
+func holdIncompleteLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "#") || strings.ContainsAny(trimmed, "0123456789:：") {
+		return true
+	}
+	return hasCalendarTextHazard(trimmed)
+}
+
+func (g *toolStreamGate) onChunk(chunk string) error {
+	g.pending.WriteString(chunk)
+	if g.aborted {
+		return nil
+	}
+	p := g.pending.String()
+	if g.emitted.Len() == 0 {
+		trimmed := strings.TrimLeftFunc(p, unicode.IsSpace)
+		if trimmed == "" {
+			return nil
+		}
+		if g.hasTools && utf8.RuneCountInString(trimmed) < toolDraftHoldRunes {
+			return nil
+		}
+		p = trimmed
+	}
+	if g.calendarMode {
+		idx := strings.LastIndexByte(p, '\n')
+		if idx < 0 {
+			return nil
+		}
+		candidate := p[:idx+1]
+		if unverifiedCalendarAnswer(g.q, g.emitted.String()+candidate, g.results) {
+			g.aborted = true
+			return nil
+		}
+		g.pending.Reset()
+		g.pending.WriteString(p[idx+1:])
+		return g.emitSlice(candidate)
+	}
+
+	idx := strings.LastIndexByte(p, '\n')
+	if g.inSection || hasCalendarTextHazard(p) {
+		if idx < 0 {
+			return nil
+		}
+		candidate := p[:idx+1]
+		if needsCalendarCheck(g.q, g.emitted.String()+candidate, g.evidence) {
+			g.aborted = true
+			return nil
+		}
+		g.pending.Reset()
+		g.pending.WriteString(p[idx+1:])
+		return g.emitSlice(candidate)
+	}
+
+	if idx >= 0 {
+		complete := p[:idx+1]
+		tail := p[idx+1:]
+		if holdIncompleteLine(tail) {
+			g.pending.Reset()
+			g.pending.WriteString(tail)
+			return g.emitSlice(complete)
+		}
+		g.pending.Reset()
+		return g.emitSlice(p)
+	}
+	if holdIncompleteLine(p) {
+		return nil
+	}
+	g.pending.Reset()
+	return g.emitSlice(p)
+}
+
 // inferTools runs the chat.Agent loop against Ollama's native tool calling.
 // Every round is a separate bounded upstream call; the agent feeds tool
 // results back until the model produces a final answer.
-func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat.Turn, memories []string, q, conv, reason string, events func(string, any) error, device bool) (string, error) {
+func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat.Turn, memories []string, q, conv, reason string, emit func(string) error, events func(string, any) error, device bool) (string, bool, error) {
 	base := withExtras(promptMessages(h, q, memories, false), chatExtras(ctx))
 	_, background := ctx.Value(scheduledExecutionKey{}).(scheduledExecution)
 	base[0].Content = chat.WebchatAgentPrompt(time.Now(), background)
@@ -282,6 +408,7 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			return false
 		}
 	})
+	markConcurrentReadOnly(tools)
 	checkpoint := connectionCheckpoint{}
 	for i := range tools {
 		if device && events != nil {
@@ -289,12 +416,25 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		}
 		tools[i] = t.tracedTool(tools[i])
 	}
+	timeline, _ := ctx.Value(timelineWriteKey{}).(*timelineWrite)
+	calRisk := hasCalendarStreamRisk(q)
+	schedIntent := scheduleIntentQuestion(q)
+	inCalendarRetry := false
 	var lastResults []chat.ToolResult
+	var lastGate *toolStreamGate
 	round := func(ctx context.Context, tr chat.ToolRequest) (chat.ToolReply, error) {
 		lastResults = tr.Results
+		lastGate = nil
 		messages := append([]message{}, base...)
 		messages = append(messages, toolMessages(tr.Results)...)
-		payload := map[string]any{"model": s.model.model, "messages": messages, "stream": false, "think": false, "options": map[string]int{"num_predict": 2048}}
+		hasCalEvidence := hasSuccessfulCalendarTool(tr.Results)
+		mustBuffer := emit == nil ||
+			inCalendarRetry ||
+			(timeline != nil && len(timeline.schedules) > 0) ||
+			schedIntent ||
+			(calRisk && !hasCalEvidence)
+		streamRound := !mustBuffer
+		payload := map[string]any{"model": s.model.model, "messages": messages, "stream": streamRound, "think": false, "options": map[string]int{"num_predict": 2048}}
 		if len(tr.Tools) > 0 {
 			payload["tools"] = ollamaSpecs(tr.Tools)
 		}
@@ -302,9 +442,19 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		if err != nil {
 			return chat.ToolReply{}, errModel
 		}
+		var roundEmitted bool
+		var onChunk func(string) error
+		if streamRound {
+			gate := newToolStreamGate(q, tr.Results, len(tr.Tools) > 0, calRisk && hasCalEvidence, func(delta string) error {
+				roundEmitted = true
+				return emit(delta)
+			})
+			lastGate = gate
+			onChunk = gate.onChunk
+		}
 		var reply chat.ToolReply
-		_, err = s.modelRound(ctx, owner, "primary", reason, len(body), false, nil, func(sub context.Context) (string, int, error) {
-			r, e := s.model.completeTools(sub, body)
+		_, err = s.modelRound(ctx, owner, "primary", reason, len(body), false, &roundEmitted, func(sub context.Context) (string, int, error) {
+			r, e := s.model.completeTools(sub, body, onChunk)
 			reply = r
 			// Estimate output from the serialized reply when upstream sent no
 			// counters; Usage() already recorded real counters when present.
@@ -326,14 +476,46 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		answer, e = agent.Reply(ctx, chat.Request{Question: q})
 		return e
 	})
-	if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok && ctx.Err() == nil {
-		if receipt := scheduleReceipt(w.schedules, lastResults); receipt != "" {
-			return receipt, nil
+	if err != nil {
+		return "", lastGate != nil && lastGate.emitted.Len() > 0, err
+	}
+	if lastGate != nil && lastGate.emitted.Len() > 0 {
+		// Safe prefix was already streamed to the client. Verify the full answer
+		// before flushing any withheld tail so unverified schedule text never leaks.
+		if unverifiedCalendarAnswer(q, answer, lastResults) {
+			suffix := "\n\n" + calendarUnverified
+			if e := emit(suffix); e != nil {
+				return "", true, e
+			}
+			answer = lastGate.emitted.String() + suffix
+		} else {
+			tail := strings.TrimRightFunc(lastGate.pending.String(), unicode.IsSpace)
+			if tail != "" {
+				if e := emit(tail); e != nil {
+					return "", true, e
+				}
+				lastGate.emitted.WriteString(tail)
+			}
+			answer = lastGate.emitted.String()
+		}
+		if ctx.Err() == nil && device && events != nil {
+			if required := checkpoint.event(); required != nil {
+				if e := events("connection_required", required); e != nil {
+					return "", true, e
+				}
+			}
+		}
+		return answer, true, nil
+	}
+	if timeline != nil && ctx.Err() == nil {
+		if receipt := scheduleReceipt(timeline.schedules, lastResults); receipt != "" {
+			return receipt, false, nil
 		}
 	}
-	if err == nil && unverifiedCalendarAnswer(q, answer, lastResults) {
+	if unverifiedCalendarAnswer(q, answer, lastResults) {
 		// Carry forward the original results. Never repeat a write, request
 		// HealthKit approval again, or expand this turn's tool permissions.
+		inCalendarRetry = true
 		priorResults := lastResults
 		base = calendarRetryMessages(base, priorResults)
 		agent.Tools = slices.DeleteFunc(slices.Clone(tools), func(tool chat.Tool) bool {
@@ -354,7 +536,7 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			return e
 		})
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", false, ctx.Err()
 		}
 		if retryErr == nil && !unverifiedCalendarAnswer(q, revised, append(priorResults, lastResults...)) {
 			answer = revised
@@ -362,19 +544,19 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			answer = calendarUnverified
 		}
 	}
-	if err == nil && ctx.Err() == nil {
+	if ctx.Err() == nil {
 		if st, ok := s.store.(*store); ok {
 			if fixed := st.correctScheduleDenial(ctx, owner, answer); fixed != "" {
 				answer = fixed
 			}
 		}
 	}
-	if err == nil && device && events != nil {
+	if device && events != nil {
 		if required := checkpoint.event(); required != nil {
 			if e := events("connection_required", required); e != nil {
-				return "", e
+				return "", false, e
 			}
 		}
 	}
-	return answer, err
+	return answer, false, nil
 }

@@ -237,6 +237,9 @@ func (s *server) personalTaskTools(st *store, owner int64, conversation, questio
 				if !changed {
 					return "", errConflict
 				}
+				if v.Run.Due(time.Now()) {
+					s.wakeWorkflowWorker()
+				}
 				return fmt.Sprintf("任务「%s」已更新，状态 %s。", v.title(), v.Run.Status), nil
 			}},
 	}
@@ -399,6 +402,9 @@ func (s *server) startPersonalTask(ctx context.Context, st *store, owner int64, 
 		return value, false, err
 	}
 	saved, err := st.workflowCreate(ctx, workflowRef{owner, input.ID}, value)
+	if err == nil && saved.Run.Due(time.Now()) {
+		s.wakeWorkflowWorker()
+	}
 	return saved, saved.Input.ID == input.ID, err
 }
 

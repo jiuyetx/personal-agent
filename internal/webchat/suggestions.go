@@ -2,6 +2,8 @@ package webchat
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,15 +77,30 @@ func parseSuggestions(text string) []chatSuggestion {
 type timelineWriteKey struct{}
 
 type asyncSuggestionJob struct {
-	owner    int64
-	conv     string
-	revision int64
-	question string
-	answer   string
+	owner       int64
+	conv        string
+	revision    int64
+	question    string
+	answer      string
+	fingerprint [32]byte
+}
+
+func turnContentFingerprint(question, answer string) [32]byte {
+	h := sha256.New()
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], uint64(len(question)))
+	h.Write(n[:])
+	h.Write([]byte(question))
+	binary.BigEndian.PutUint64(n[:], uint64(len(answer)))
+	h.Write(n[:])
+	h.Write([]byte(answer))
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 type asyncSuggestionStore interface {
-	saveAsyncSuggestions(ctx context.Context, owner int64, conv string, expectedRevision int64, suggestions []chatSuggestion) (bool, error)
+	saveAsyncSuggestions(ctx context.Context, owner int64, conv string, expectedRevision int64, expectedFingerprint [32]byte, suggestions []chatSuggestion) (bool, error)
 }
 
 type timelineTurnAppender interface {
@@ -342,10 +359,14 @@ func (s *server) runAsyncSuggestions(bgCtx context.Context, job asyncSuggestionJ
 	}
 	saveCtx, saveCancel := context.WithTimeout(bgCtx, 5*time.Second)
 	defer saveCancel()
-	_, _ = updater.saveAsyncSuggestions(saveCtx, job.owner, job.conv, job.revision, options)
+	fp := job.fingerprint
+	if fp == ([32]byte{}) {
+		fp = turnContentFingerprint(job.question, job.answer)
+	}
+	_, _ = updater.saveAsyncSuggestions(saveCtx, job.owner, job.conv, job.revision, fp, options)
 }
 
-func (s *store) saveAsyncSuggestions(ctx context.Context, owner int64, conv string, expectedRevision int64, suggestions []chatSuggestion) (bool, error) {
+func (s *store) saveAsyncSuggestions(ctx context.Context, owner int64, conv string, expectedRevision int64, expectedFingerprint [32]byte, suggestions []chatSuggestion) (bool, error) {
 	if len(suggestions) < 2 {
 		return false, nil
 	}
@@ -360,12 +381,20 @@ func (s *store) saveAsyncSuggestions(ctx context.Context, owner int64, conv stri
 			return err
 		}
 		var dismissed bool
-		err = tx.QueryRow(ctx, `SELECT suggestions_dismissed FROM webchat.turns WHERE owner_id=$1 AND conversation_id=$2 AND revision=$3`, owner, conv, expectedRevision).Scan(&dismissed)
+		var turnSealed []byte
+		err = tx.QueryRow(ctx, `SELECT suggestions_dismissed, payload FROM webchat.turns WHERE owner_id=$1 AND conversation_id=$2 AND revision=$3`, owner, conv, expectedRevision).Scan(&dismissed, &turnSealed)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && dismissed) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		var currentTurn turn
+		if err := s.openJSON(binding(owner, conv, expectedRevision), turnSealed, &currentTurn); err != nil {
+			return err
+		}
+		if turnContentFingerprint(currentTurn.Question, currentTurn.Answer) != expectedFingerprint {
+			return nil
 		}
 		var note contextNote
 		var sealed []byte
@@ -491,11 +520,12 @@ func (s *store) appendTimelineTurn(ctx context.Context, id string, w *timelineWr
 	})
 	if err == nil && asyncFollowup {
 		w.pendingSuggestion = &asyncSuggestionJob{
-			owner:    w.owner,
-			conv:     id,
-			revision: value.Revision,
-			question: value.Question,
-			answer:   value.Answer,
+			owner:       w.owner,
+			conv:        id,
+			revision:    value.Revision,
+			question:    value.Question,
+			answer:      value.Answer,
+			fingerprint: turnContentFingerprint(value.Question, value.Answer),
 		}
 	}
 	return err

@@ -68,22 +68,23 @@ type server struct {
 	apns      *apnsClient
 
 	// Bounded background workers for async follow-up suggestions and rolling
-	// context summaries. Cancelled and joined on server shutdown.
+	// context summaries. Share one slot so background work never saturates
+	// cmd/webchat-model's 2-slot relay. Cancelled and joined on server shutdown.
 	bgMu        sync.Mutex
 	bgCtx       context.Context
 	bgCancel    context.CancelFunc
 	bgWG        sync.WaitGroup
 	bgClosed    bool
-	suggSem     chan struct{}
-	summarySem  chan struct{}
+	bgSem       chan struct{}
 	summaryInFl map[summaryKey]struct{}
 }
 
 const (
-	asyncSuggestionConcurrency = 4
-	asyncSummaryConcurrency    = 2
-	asyncSuggestionTimeout     = 12 * time.Second
-	asyncSummaryTimeout        = 25 * time.Second
+	// Keep background concurrency strictly below cmd/webchat-model's 2 relay slots
+	// so live interactive turns always retain at least 1 dedicated slot.
+	asyncBGConcurrency     = 1
+	asyncSuggestionTimeout = 12 * time.Second
+	asyncSummaryTimeout    = 25 * time.Second
 )
 
 type summaryKey struct {
@@ -100,11 +101,8 @@ func (s *server) initBG() bool {
 	if s.bgCtx == nil {
 		s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	}
-	if s.suggSem == nil {
-		s.suggSem = make(chan struct{}, asyncSuggestionConcurrency)
-	}
-	if s.summarySem == nil {
-		s.summarySem = make(chan struct{}, asyncSummaryConcurrency)
+	if s.bgSem == nil {
+		s.bgSem = make(chan struct{}, asyncBGConcurrency)
 	}
 	if s.summaryInFl == nil {
 		s.summaryInFl = make(map[summaryKey]struct{})
@@ -125,7 +123,10 @@ func (s *server) startBG(fn func(context.Context)) bool {
 	s.bgWG.Add(1)
 	s.bgMu.Unlock()
 	go func() {
-		defer s.bgWG.Done()
+		defer func() {
+			_ = recover()
+			s.bgWG.Done()
+		}()
 		fn(ctx)
 	}()
 	return true

@@ -235,31 +235,39 @@ func TestAsyncSuggestionsDoNotBlockDoneOrAdmissionAndHonorCAS(t *testing.T) {
 
 	// 2) While revision 1's async suggestion is still blocked, the user's admission
 	//    slot must already be free so a second message succeeds (no 429) and advances revision to 2.
+	//    Because the shared background semaphore has cap 1, rev 2's async suggestion drops cleanly
+	//    while rev 1 is in flight instead of piling up or saturating the 2-slot relay.
 	w2 := request(api, "POST", "/v1/chat", `{"message":"我再补充一个条件","timeline":true}`, token)
 	if w2.Code != 200 {
 		t.Fatalf("follow-up turn blocked by async suggestion (expected 200, got %d): %s", w2.Code, w2.Body)
 	}
 
-	// Wait for revision 2's suggestion goroutine to also start, then release both.
-	select {
-	case <-suggStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("second async suggestion goroutine never started")
-	}
+	// Release revision 1's blocked suggestion: its CAS write must be rejected (rev 1 != current rev 2).
 	close(releaseSugg)
 	s.bgWG.Wait()
 
-	// 3) CAS check: revision 1's stale suggestion must have been rejected, and only
-	//    revision 2's suggestion is stored on contextNote.
 	db.mu.Lock()
-	note := db.notes[memKey(1001, conv)]
+	noteAfterRev2 := db.notes[memKey(1001, conv)]
 	casRejected := db.casRejected
 	db.mu.Unlock()
-	if note.SuggestionsRevision != 2 || len(note.PendingSuggestions) != 2 {
-		t.Fatalf("expected revision 2 suggestions persisted via CAS, got rev=%d len=%d", note.SuggestionsRevision, len(note.PendingSuggestions))
+	if noteAfterRev2.SuggestionsRevision != 0 || len(noteAfterRev2.PendingSuggestions) != 0 {
+		t.Fatalf("stale rev 1 suggestion must not persist onto rev 2: %+v", noteAfterRev2)
 	}
 	if casRejected < 1 {
 		t.Fatalf("expected stale revision 1 CAS rejection, got casRejected=%d", casRejected)
+	}
+
+	// 3) Now that the shared bg slot is free, revision 3's async suggestion runs and persists via CAS.
+	w3 := request(api, "POST", "/v1/chat", `{"message":"确认方案并继续","timeline":true}`, token)
+	if w3.Code != 200 {
+		t.Fatalf("third turn failed: %d %s", w3.Code, w3.Body)
+	}
+	s.bgWG.Wait()
+	db.mu.Lock()
+	note := db.notes[memKey(1001, conv)]
+	db.mu.Unlock()
+	if note.SuggestionsRevision != 3 || len(note.PendingSuggestions) != 2 {
+		t.Fatalf("expected revision 3 suggestions persisted via CAS, got rev=%d len=%d", note.SuggestionsRevision, len(note.PendingSuggestions))
 	}
 }
 
@@ -295,6 +303,9 @@ func TestExplicitChoiceSuggestionsStaySynchronous(t *testing.T) {
 
 func TestAsyncSuggestionsBoundedConcurrencyAndGracefulShutdown(t *testing.T) {
 	blocked := make(chan struct{})
+	var closeBlockedOnce sync.Once
+	unblock := func() { closeBlockedOnce.Do(func() { close(blocked) }) }
+	started := make(chan struct{}, 2)
 	var running, maxRunning atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cur := running.Add(1)
@@ -304,6 +315,10 @@ func TestAsyncSuggestionsBoundedConcurrencyAndGracefulShutdown(t *testing.T) {
 				break
 			}
 		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
 		defer running.Add(-1)
 		select {
 		case <-blocked:
@@ -311,10 +326,10 @@ func TestAsyncSuggestionsBoundedConcurrencyAndGracefulShutdown(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
+	defer unblock()
 
 	db := newMemP0Store()
 	s := testServer(t, db, upstream.URL)
-	s.suggSem = make(chan struct{}, 2)
 
 	baseGoroutines := runtime.NumGoroutine()
 	accepted := 0
@@ -326,8 +341,13 @@ func TestAsyncSuggestionsBoundedConcurrencyAndGracefulShutdown(t *testing.T) {
 			accepted++
 		}
 	}
-	if accepted != 2 {
-		t.Fatalf("expected bounded semaphore to accept 2 jobs, accepted %d", accepted)
+	if accepted != asyncBGConcurrency {
+		t.Fatalf("expected shared bg semaphore to accept %d job, accepted %d", asyncBGConcurrency, accepted)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background suggestion did not reach upstream")
 	}
 	// Shutdown cancels in-flight HTTP calls and joins cleanly without leaking goroutines.
 	done := make(chan struct{})
@@ -338,17 +358,224 @@ func TestAsyncSuggestionsBoundedConcurrencyAndGracefulShutdown(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		close(blocked)
 		t.Fatal("shutdownBG hung on in-flight async suggestions")
 	}
-	if maxRunning.Load() > 2 {
-		t.Fatalf("concurrency exceeded semaphore cap: %d", maxRunning.Load())
+	unblock()
+	if maxRunning.Load() > asyncBGConcurrency {
+		t.Fatalf("concurrency exceeded shared bg cap: %d", maxRunning.Load())
+	}
+	if len(s.bgSem) != 0 {
+		t.Fatalf("bgSem leaked %d tokens after shutdown", len(s.bgSem))
 	}
 	// Enqueuing after shutdown must be a safe no-op.
 	if s.enqueueAsyncSuggestions(asyncSuggestionJob{owner: 1001, conv: randomID(), revision: 1}) {
 		t.Fatal("accepted job after shutdown")
 	}
-	_ = baseGoroutines
+	// Verify goroutine count settles back near baseline (no leaked background workers).
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() > baseGoroutines+4 && time.Now().Before(deadline) {
+		runtime.Gosched()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > baseGoroutines+4 {
+		t.Fatalf("possible goroutine leak: before=%d after=%d", baseGoroutines, after)
+	}
+}
+
+func TestSharedBGSemaphorePreservesRelaySlotForLiveChat(t *testing.T) {
+	// Emulate cmd/webchat-model's exact 2-slot admission limit (returns 429 when full).
+	relaySlots := make(chan struct{}, 2)
+	bgStarted := make(chan struct{}, 1)
+	releaseBG := make(chan struct{})
+
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case relaySlots <- struct{}{}:
+			defer func() { <-relaySlots }()
+		default:
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "把此前对话压缩成") {
+			select {
+			case bgStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseBG:
+			case <-r.Context().Done():
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"message": map[string]string{"role": "assistant", "content": "阶段摘要完成。"},
+				"done":    true,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]string{"role": "assistant", "content": "实时交互正常返回"},
+			"done":    true,
+		})
+	}))
+	defer relay.Close()
+
+	db := newMemP0Store()
+	convA, convB := randomID(), randomID()
+	const owner = int64(1001)
+	for _, conv := range []string{convA, convB} {
+		for i := int64(1); i <= 25; i++ {
+			db.turns[memKey(owner, conv)] = append(db.turns[memKey(owner, conv)], turn{
+				Revision: i, Question: fmt.Sprintf("问题 %d", i), Answer: fmt.Sprintf("回答 %d", i),
+			})
+		}
+	}
+
+	s := testServer(t, db, relay.URL)
+	api := s.routes()
+	token := signIn(s, owner)
+
+	// 1) Start background summary for convA -> holds the 1 shared bgSem slot and 1/2 relay slots.
+	if !s.enqueueAsyncSummary(db, owner, convA, 25) {
+		t.Fatal("failed to start background summary for convA")
+	}
+	select {
+	case <-bgStarted:
+	case <-time.After(2 * time.Second):
+		close(releaseBG)
+		t.Fatal("background summary did not acquire relay slot")
+	}
+
+	// 2) Concurrent async suggestion AND convB summary must be dropped cleanly because bgSem cap=1,
+	//    leaving the 2nd relay slot free for live chat AND leaving no stale entry in summaryInFl.
+	if s.enqueueAsyncSuggestions(asyncSuggestionJob{owner: owner, conv: convA, revision: 25, question: "q", answer: strings.Repeat("长", 40)}) {
+		t.Fatal("async suggestion should drop when shared bgSem is held by summary")
+	}
+	if s.enqueueAsyncSummary(db, owner, convB, 25) {
+		t.Fatal("convB summary should drop when shared bgSem is full")
+	}
+	s.bgMu.Lock()
+	_, leakedB := s.summaryInFl[summaryKey{owner: owner, conv: convB}]
+	s.bgMu.Unlock()
+	if leakedB {
+		t.Fatal("dropped convB summary leaked key in summaryInFl")
+	}
+
+	// 3) Live interactive /v1/chat succeeds with 200 (never 429) while background summary occupies 1/2 relay slots!
+	w := request(api, "POST", "/v1/chat", `{"message":"帮我快速看一眼"}`, token)
+	if w.Code != 200 {
+		close(releaseBG)
+		t.Fatalf("live chat hit %d while background job held 1/2 relay slots: %s", w.Code, w.Body)
+	}
+
+	// 4) After convA finishes, convB can be enqueued cleanly and completes.
+	close(releaseBG)
+	s.bgWG.Wait()
+	if !s.enqueueAsyncSummary(db, owner, convB, 25) {
+		t.Fatal("convB summary should enqueue once bgSem freed")
+	}
+	s.bgWG.Wait()
+	noteB, err := db.contextNoteLoad(t.Context(), owner, convB)
+	if err != nil || noteB.Through != 5 || noteB.Text != "阶段摘要完成。" {
+		t.Fatalf("convB summary did not persist after slot freed: %+v err=%v", noteB, err)
+	}
+}
+
+func TestAsyncSummarySkipsModelWhenFilteredBatchEmpty(t *testing.T) {
+	var modelCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modelCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message": map[string]string{"role": "assistant", "content": "没有可压缩的对话内容"},
+			"done":    true,
+		})
+	}))
+	defer upstream.Close()
+
+	db := newMemP0Store()
+	s := testServer(t, db, upstream.URL)
+	const owner = int64(1001)
+
+	// Case 1: Turn 21 with Revision 1 == automatic greeting turn.
+	conv1 := randomID()
+	db.turns[memKey(owner, conv1)] = []turn{
+		{Revision: 1, Automatic: true, Question: greetingQuestion, Answer: greetingAnswer},
+	}
+	for i := int64(2); i <= 21; i++ {
+		db.turns[memKey(owner, conv1)] = append(db.turns[memKey(owner, conv1)], turn{
+			Revision: i, Question: fmt.Sprintf("问题 %d", i), Answer: fmt.Sprintf("回答 %d", i),
+		})
+	}
+	_ = s.summarizeContext(t.Context(), nil, owner, conv1, 21)
+	s.bgWG.Wait()
+	if modelCalls.Load() != 0 {
+		t.Fatalf("greeting-only batch at turn 21 must not call model, got %d calls", modelCalls.Load())
+	}
+	note1, err := db.contextNoteLoad(t.Context(), owner, conv1)
+	if err != nil || note1.Through != 1 || note1.Text != "" || !note1.InterestFiltered {
+		t.Fatalf("unexpected note after greeting-only skip: %+v err=%v", note1, err)
+	}
+
+	// Case 2: Range (5, 8] contains only interest briefings and filtered sensitive text -> preserve prior summary text.
+	conv2 := randomID()
+	db.notes[memKey(owner, conv2)] = contextNote{Text: "保留原摘要", Through: 5, InterestFiltered: true}
+	db.turns[memKey(owner, conv2)] = []turn{
+		{Revision: 6, Automatic: true, InterestBrief: true, Question: "个人兴趣简报 · 01-01 08:00", Answer: "简报正文"},
+		{Revision: 7, Question: "我的密码是 hunter2", Answer: "已收到"},
+		{Revision: 8, Automatic: true, Question: greetingQuestion, Answer: greetingAnswer},
+	}
+	_ = s.summarizeContext(t.Context(), nil, owner, conv2, 28)
+	s.bgWG.Wait()
+	if modelCalls.Load() != 0 {
+		t.Fatalf("all-filtered batch must not call model, got %d calls", modelCalls.Load())
+	}
+	note2, err := db.contextNoteLoad(t.Context(), owner, conv2)
+	if err != nil || note2.Through != 8 || note2.Text != "保留原摘要" {
+		t.Fatalf("existing summary text was polluted or watermark did not advance: %+v err=%v", note2, err)
+	}
+}
+
+type panickingContextStore struct {
+	fakeStore
+}
+
+func (panickingContextStore) contextNoteLoad(context.Context, int64, string) (contextNote, error) {
+	panic("synthetic context note panic")
+}
+func (panickingContextStore) contextBatch(context.Context, int64, string, int64, int64) ([]turn, error) {
+	return nil, nil
+}
+func (panickingContextStore) contextNoteSaveMonotonic(context.Context, int64, string, contextNote) (bool, error) {
+	return false, nil
+}
+
+func TestBackgroundPanicRecoveredAndResourcesReleased(t *testing.T) {
+	ps := &panickingContextStore{}
+	s := testServer(t, ps, "http://127.0.0.1:1")
+	if !s.initBG() {
+		t.Fatal("initBG failed")
+	}
+	// 1) Panic inside startBG recovers cleanly and releases bgWG.
+	if !s.startBG(func(context.Context) { panic("synthetic startBG panic") }) {
+		t.Fatal("startBG failed")
+	}
+	s.bgWG.Wait()
+
+	// 2) Panic inside enqueueAsyncSummary recovers cleanly and releases summaryInFl, bgSem and bgWG.
+	conv := randomID()
+	if !s.enqueueAsyncSummary(ps, 1001, conv, 25) {
+		t.Fatal("enqueueAsyncSummary failed")
+	}
+	s.bgWG.Wait()
+	if len(s.bgSem) != 0 {
+		t.Fatalf("bgSem not released after panic: %d", len(s.bgSem))
+	}
+	s.bgMu.Lock()
+	_, stillActive := s.summaryInFl[summaryKey{owner: 1001, conv: conv}]
+	s.bgMu.Unlock()
+	if stillActive {
+		t.Fatal("summaryInFl key leaked after panic")
+	}
 }
 
 func TestAsyncSummarizeContextNonBlockingDedupMonotonicAndDegrade(t *testing.T) {

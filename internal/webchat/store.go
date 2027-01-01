@@ -309,6 +309,17 @@ func (s *store) appendTurnTx(ctx context.Context, tx pgx.Tx, owner int64, id str
 		if _, err := tx.Exec(ctx, `INSERT INTO webchat.conversations(owner_id,id,revision) VALUES($1,$2,1)`, owner, id); err != nil {
 			return err
 		}
+		// Reset any pre-existing context_notes row for this deterministic ID
+		// (e.g. recreated timeline conversation) using pa_webchat's existing
+		// UPDATE privilege so stale summaries or SuggestionsRevision never leak.
+		emptyNote, err := s.sealJSON(contextBinding(owner, id), contextNote{InterestFiltered: true})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE webchat.context_notes SET through_revision=0, payload=$3, updated_at=now()
+			WHERE owner_id=$1 AND conversation_id=$2`, owner, id, emptyNote); err != nil {
+			return err
+		}
 	} else {
 		tag, err := tx.Exec(ctx, `UPDATE webchat.conversations SET revision=$3, updated_at=now()
                 WHERE owner_id=$1 AND id=$2 AND revision=$3::bigint-1`, owner, id, t.Revision)
@@ -336,5 +347,20 @@ func (s *store) deleteOwned(ctx context.Context, owner int64, id, query string) 
 }
 
 func (s *store) remove(ctx context.Context, owner int64, id string) error {
-	return s.deleteOwned(ctx, owner, id, "DELETE FROM webchat.conversations WHERE owner_id=$1 AND id=$2")
+	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "DELETE FROM webchat.conversations WHERE owner_id=$1 AND id=$2", owner, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errMissing
+		}
+		emptyNote, err := s.sealJSON(contextBinding(owner, id), contextNote{InterestFiltered: true})
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE webchat.context_notes SET through_revision=0, payload=$3, updated_at=now()
+			WHERE owner_id=$1 AND conversation_id=$2`, owner, id, emptyNote)
+		return err
+	})
 }

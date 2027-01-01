@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -484,5 +485,66 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 	}
 	if _, err := db.suggestionSource(ctx, owner, id, 2); err == nil {
 		t.Fatal("dismissed async suggestions remained selectable")
+	}
+
+	// 3) [M2] Deleting and recreating the deterministic timeline conversation resets
+	//    stale context_notes so old SuggestionsRevision/summary never suppress or leak.
+	if err := db.remove(ctx, owner, id); err != nil {
+		t.Fatalf("remove timeline conversation: %v", err)
+	}
+	// Saving summary on deleted conversation must be a no-op (no orphan row).
+	if saved, err := db.contextNoteSaveMonotonic(ctx, owner, id, contextNote{Text: "孤儿摘要", Through: 20, InterestFiltered: true}); err != nil || saved {
+		t.Fatalf("deleted conversation should reject summary save: saved=%v err=%v", saved, err)
+	}
+	if err := db.appendTurn(ctx, owner, id, turn{Revision: 1, Question: "重启后的第一句", Answer: "这是重建时间线后的回答"}); err != nil {
+		t.Fatalf("recreate timeline conversation: %v", err)
+	}
+	resetNote, err := db.contextNoteLoad(ctx, owner, id)
+	if err != nil || resetNote.Through != 0 || resetNote.Text != "" || resetNote.SuggestionsRevision != 0 {
+		t.Fatalf("stale context_notes not cleared on recreate: %+v err=%v", resetNote, err)
+	}
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, opts); err != nil || !saved {
+		t.Fatalf("recreated timeline rev 1 async suggestions were suppressed: saved=%v err=%v", saved, err)
+	}
+
+	// 4) [B1] Truly concurrent first-time inserts into webchat.context_notes from
+	//    saveAsyncSuggestions and contextNoteSaveMonotonic on separate PG connections
+	//    must serialize via webchat.conversations FOR UPDATE without losing either payload.
+	for i := 0; i < 8; i++ {
+		conv := randomID()
+		if err := db.appendTurn(ctx, owner, conv, turn{Revision: 1, Question: "q", Answer: "a"}); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var suggSaved, sumSaved bool
+		var suggErr, sumErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			suggSaved, suggErr = db.saveAsyncSuggestions(ctx, owner, conv, 1, opts)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			sumSaved, sumErr = db.contextNoteSaveMonotonic(ctx, owner, conv, contextNote{
+				Text: "并发摘要内容", Through: 5, InterestFiltered: true,
+			})
+		}()
+		close(start)
+		wg.Wait()
+		if suggErr != nil || !suggSaved || sumErr != nil || !sumSaved {
+			t.Fatalf("iter %d: concurrent first insert failed: sugg=(%v,%v) sum=(%v,%v)", i, suggSaved, suggErr, sumSaved, sumErr)
+		}
+		gotNote, err := db.contextNoteLoad(ctx, owner, conv)
+		if err != nil || gotNote.Text != "并发摘要内容" || gotNote.Through != 5 ||
+			gotNote.SuggestionsRevision != 1 || len(gotNote.PendingSuggestions) != 2 {
+			t.Fatalf("iter %d: lost update in concurrent first insert: %+v err=%v", i, gotNote, err)
+		}
+		gotSrc, err := db.suggestionSource(ctx, owner, conv, 1)
+		if err != nil || len(gotSrc.Suggestions) != 2 {
+			t.Fatalf("iter %d: suggestionSource lost after concurrent first insert: %+v err=%v", i, gotSrc, err)
+		}
 	}
 }

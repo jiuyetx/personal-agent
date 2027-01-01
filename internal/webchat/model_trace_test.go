@@ -142,4 +142,33 @@ func TestOllamaBreakdownTimingsPassthroughAndLegacyCompat(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("completeTools breakdown timings", func(t *testing.T) {
+		var round int
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			round++
+			if round == 1 {
+				fmt.Fprintln(w, `{"message":{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"memory_search","arguments":{"query":"go"}}}]},"done":true,"prompt_eval_count":90,"eval_count":20,"load_duration":80000000,"prompt_eval_duration":210000000,"eval_duration":400000000}`)
+				return
+			}
+			fmt.Fprintln(w, `{"message":{"role":"assistant","content":"已找到相关记录"},"done":true,"prompt_eval_count":140,"eval_count":35,"load_duration":5000000,"prompt_eval_duration":180000000,"eval_duration":700000000}`)
+		}))
+		defer relay.Close()
+		s := testServer(t, &fakeStore{}, relay.URL)
+		s.tools = true
+		tr := &trace{ID: randomID(), Start: time.Now()}
+		ans, err := s.infer(t.Context(), tr, 1001, nil, nil, "帮我查一下记忆里的 Go 笔记", randomID(), nil, nil, false)
+		if err != nil || ans != "已找到相关记录" {
+			t.Fatalf("unexpected infer result: %q %v", ans, err)
+		}
+		if len(tr.Calls) != 2 {
+			t.Fatalf("expected 2 completeTools calls, got %d: %+v", len(tr.Calls), tr.Calls)
+		}
+		if tr.Calls[0].LoadUS != 80000 || tr.Calls[0].PromptEvalUS != 210000 || tr.Calls[0].EvalUS != 400000 || tr.Calls[0].Output != 20 {
+			t.Fatalf("unexpected round 1 completeTools breakdown: %+v", tr.Calls[0])
+		}
+		if tr.Calls[1].LoadUS != 5000 || tr.Calls[1].PromptEvalUS != 180000 || tr.Calls[1].EvalUS != 700000 || tr.Calls[1].Output != 35 {
+			t.Fatalf("unexpected round 2 completeTools breakdown: %+v", tr.Calls[1])
+		}
+	})
 }

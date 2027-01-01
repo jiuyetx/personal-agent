@@ -300,15 +300,15 @@ func (s *server) enqueueAsyncSuggestions(job asyncSuggestionJob) bool {
 		return false
 	}
 	select {
-	case s.suggSem <- struct{}{}:
+	case s.bgSem <- struct{}{}:
 	default:
 		return false
 	}
 	if !s.startBG(func(bgCtx context.Context) {
-		defer func() { <-s.suggSem }()
+		defer func() { <-s.bgSem }()
 		s.runAsyncSuggestions(bgCtx, job)
 	}) {
-		<-s.suggSem
+		<-s.bgSem
 		return false
 	}
 	return true

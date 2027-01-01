@@ -127,10 +127,21 @@ func (b mailbox) mailRows(ctx context.Context, messages []*gmail.Message) ([]mai
 			problems[i] = errModel
 			continue
 		}
-		slots <- struct{}{}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			problems[i] = ctx.Err()
+			continue
+		}
+		idx, msgID := i, m.Id
 		wg.Go(func() {
-			defer func() { <-slots }()
-			rows[i], problems[i] = b.get(ctx, m.Id, false)
+			defer func() {
+				if recover() != nil {
+					problems[idx] = errModel
+				}
+				<-slots
+			}()
+			rows[idx], problems[idx] = b.get(ctx, msgID, false)
 		})
 	}
 	wg.Wait()
@@ -146,6 +157,39 @@ func (b mailbox) mailRows(ctx context.Context, messages []*gmail.Message) ([]mai
 		out = append(out, rows[i])
 	}
 	return out, nil
+}
+
+// mailFullRows fetches full message bodies for the given IDs using bounded
+// concurrency (at most digestBodyFetch concurrent Gmail requests), preserving
+// original order and isolating per-message errors and panics.
+func (b mailbox) mailFullRows(ctx context.Context, ids []string) ([]mailRow, []error) {
+	rows := make([]mailRow, len(ids))
+	problems := make([]error, len(ids))
+	if len(ids) == 0 {
+		return rows, problems
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, digestBodyFetch)
+	for i, id := range ids {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			problems[i] = ctx.Err()
+			continue
+		}
+		idx, msgID := i, id
+		wg.Go(func() {
+			defer func() {
+				if recover() != nil {
+					problems[idx] = errModel
+				}
+				<-slots
+			}()
+			rows[idx], problems[idx] = b.get(ctx, msgID, true)
+		})
+	}
+	wg.Wait()
+	return rows, problems
 }
 
 func (b mailbox) modify(ctx context.Context, id, action string) (mailRow, error) {

@@ -463,3 +463,102 @@ func TestRelayPromptStablePrefixAndLegacyCompat(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayToolCallingStreamAndLegacyCompat(t *testing.T) {
+	now := time.Date(2026, 12, 31, 1, 30, 15, 0, time.UTC)
+	agent := chat.WebchatAgentPrompt(now, false)
+	tools := `,"tools":[{"type":"function","function":{"name":"memory_search","description":"search memories","parameters":{"type":"object","properties":{"query":{"type":"string"}},"additionalProperties":false}}}]`
+	user := `{"role":"user","content":"帮我查一下笔记"}`
+	reqBody := func(stream bool) string {
+		return fmt.Sprintf(`{"model":%q,"messages":[{"role":"system","content":%s},%s],"stream":%t,"think":false,"options":{"num_predict":2048}%s}`,
+			sampleModel, mustJSON(agent), user, stream, tools)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		stream   bool
+		upstream string
+		wantCall bool
+	}{
+		{
+			name:   "stream-text-with-tools",
+			stream: true,
+			upstream: `{"message":{"role":"assistant","content":"第一段","thinking":"secret"},"done":false,"load_duration":999,"prompt_eval_duration":888,"eval_duration":777}` + "\n" +
+				`{"message":{"role":"assistant","content":"第二段"},"done":true,"prompt_eval_count":42,"eval_count":15,"load_duration":100000000,"prompt_eval_duration":200000000,"eval_duration":300000000}`,
+		},
+		{
+			name:     "stream-tool-calls",
+			stream:   true,
+			wantCall: true,
+			upstream: `{"message":{"role":"assistant","content":"","tool_calls":[{"id":"p1","function":{"index":0,"name":"memory_search","arguments":{"query":"茶"}}}]},"done":false,"eval_duration":555}` + "\n" +
+				`{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":30,"eval_count":10,"load_duration":50000000,"prompt_eval_duration":150000000,"eval_duration":250000000}`,
+		},
+		{
+			name:     "legacy-non-stream-with-tools",
+			stream:   false,
+			wantCall: true,
+			upstream: `{"message":{"role":"assistant","content":"","tool_calls":[{"type":"function","function":{"name":"memory_search","arguments":{"query":"茶"}}}]},"done":true,"prompt_eval_count":30,"eval_count":10,"load_duration":50000000,"prompt_eval_duration":150000000,"eval_duration":250000000}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newRelay(sampleModel)
+			var gotReq input
+			p.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+				if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+					t.Fatal(err)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tc.upstream))}, nil
+			})
+			srv := httptest.NewServer(p)
+			defer srv.Close()
+			resp, err := srv.Client().Post(srv.URL+"/api/chat", "application/json", strings.NewReader(reqBody(tc.stream)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bodyBytes, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || resp.StatusCode != 200 {
+				t.Fatalf("status=%d err=%v body=%s", resp.StatusCode, err, bodyBytes)
+			}
+			if gotReq.Stream != tc.stream || len(gotReq.Tools) != 1 {
+				t.Fatalf("forwarded stream=%v tools=%d", gotReq.Stream, len(gotReq.Tools))
+			}
+			if strings.Contains(string(bodyBytes), "secret") || strings.Contains(string(bodyBytes), `"p1"`) {
+				t.Fatalf("unfiltered upstream field leaked: %s", bodyBytes)
+			}
+			lines := strings.Split(strings.TrimSpace(string(bodyBytes)), "\n")
+			if tc.stream && len(lines) != 2 {
+				t.Fatalf("expected 2 NDJSON lines, got %d: %s", len(lines), bodyBytes)
+			}
+			if !tc.stream && len(lines) != 1 {
+				t.Fatalf("expected 1 JSON line, got %d: %s", len(lines), bodyBytes)
+			}
+			if tc.stream {
+				for _, field := range []string{"load_duration", "prompt_eval_duration", "eval_duration"} {
+					if strings.Contains(lines[0], field) {
+						t.Fatalf("non-terminal frame leaked %s: %s", field, lines[0])
+					}
+				}
+			}
+			if tc.wantCall && !strings.Contains(string(bodyBytes), `"type":"function"`) {
+				t.Fatalf("tool_calls not normalized/forwarded: %s", bodyBytes)
+			}
+			var last struct {
+				LoadDuration       int64 `json:"load_duration"`
+				PromptEvalDuration int64 `json:"prompt_eval_duration"`
+				EvalDuration       int64 `json:"eval_duration"`
+				Done               bool  `json:"done"`
+			}
+			if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil || !last.Done {
+				t.Fatalf("invalid terminal frame: %v %s", err, lines[len(lines)-1])
+			}
+			if last.LoadDuration <= 0 || last.PromptEvalDuration <= 0 || last.EvalDuration <= 0 {
+				t.Fatalf("terminal durations not forwarded: %+v", last)
+			}
+			ollamaTrace, ok := modeltrace.Decode(resp.Trailer.Get(modeltrace.OllamaTrailer), modeltrace.OllamaTrailer)
+			if !ok || ollamaTrace.Code != "ok" || ollamaTrace.Status != 200 {
+				t.Fatalf("X-Pa-Ollama-Trace trailer missing or bad: %q (%+v)", resp.Trailer.Get(modeltrace.OllamaTrailer), ollamaTrace)
+			}
+		})
+	}
+}

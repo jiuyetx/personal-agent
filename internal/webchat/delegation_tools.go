@@ -68,6 +68,7 @@ func (s *server) delegationTools(st *store, owner int64) []chat.Tool {
 				if _, err = st.workflowCreate(ctx, workflowRef{owner, in.ID}, v); err != nil {
 					return "", err
 				}
+				s.wakeWorkflowWorker()
 				return fmt.Sprintf("已在后台开始%s（%s）。可以在对话里查看、暂停或取消，完成后会在这里交付。", workflowLabel(in.Kind), in.ID), nil
 			}),
 		},

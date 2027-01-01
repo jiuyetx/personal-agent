@@ -83,17 +83,28 @@ func (m *memP0Store) appendTimelineTurn(ctx context.Context, id string, w *timel
 	}
 	if asyncFollowup {
 		w.pendingSuggestion = &asyncSuggestionJob{
-			owner:    w.owner,
-			conv:     id,
-			revision: value.Revision,
-			question: value.Question,
-			answer:   value.Answer,
+			owner:       w.owner,
+			conv:        id,
+			revision:    value.Revision,
+			question:    value.Question,
+			answer:      value.Answer,
+			fingerprint: turnContentFingerprint(value.Question, value.Answer),
 		}
 	}
 	return nil
 }
 
-func (m *memP0Store) saveAsyncSuggestions(_ context.Context, owner int64, conv string, expectedRevision int64, suggestions []chatSuggestion) (bool, error) {
+func (m *memP0Store) remove(_ context.Context, owner int64, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := memKey(owner, id)
+	delete(m.turns, k)
+	delete(m.notes, k)
+	delete(m.dismissed, k)
+	return nil
+}
+
+func (m *memP0Store) saveAsyncSuggestions(_ context.Context, owner int64, conv string, expectedRevision int64, expectedFingerprint [32]byte, suggestions []chatSuggestion) (bool, error) {
 	if len(suggestions) < 2 {
 		return false, nil
 	}
@@ -107,6 +118,11 @@ func (m *memP0Store) saveAsyncSuggestions(_ context.Context, owner int64, conv s
 		return false, nil
 	}
 	if m.dismissed[k][expectedRevision] {
+		m.casRejected++
+		return false, nil
+	}
+	currentTurn := list[len(list)-1]
+	if turnContentFingerprint(currentTurn.Question, currentTurn.Answer) != expectedFingerprint {
 		m.casRejected++
 		return false, nil
 	}

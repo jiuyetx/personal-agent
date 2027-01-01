@@ -307,3 +307,20 @@ test('an automatic interest briefing can be read with its original link', async 
   await page.reload()
   await expect(page.getByText(/项目支持从检查点恢复智能体任务/)).toHaveCount(1)
 })
+
+test('high-frequency multi-delta SSE streaming coalesces cleanly and stays overflow-free at 360px', async ({ context, page }) => {
+  await page.setViewportSize({ width: 360, height: 740 })
+  await mockChat(context)
+  const chunks = Array.from({ length: 40 }, (_, i) => `片段${i + 1} `)
+  const full = chunks.join('')
+  await context.route('**/v1/chat', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: frame('meta', meta) + chunks.map(text => frame('delta', { text })).join('') + frame('done', { ...meta, revision: 1 }),
+  }))
+  await page.goto('/chat')
+  await send(page, '流式性能验证')
+  await expect(page.locator('.pa-answer')).toContainText('片段1 ')
+  await expect(page.locator('.pa-answer')).toContainText('片段40')
+  await expect(page.locator('.pa-answer')).toContainText(full.trim())
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true)
+})

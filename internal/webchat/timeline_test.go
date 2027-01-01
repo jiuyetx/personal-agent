@@ -3,6 +3,7 @@ package webchat
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -452,16 +453,21 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		{Kind: "plan", Title: "整理下一步计划"},
 		{Kind: "review", Title: "复盘当前进度"},
 	}
+	rev2FP := turnContentFingerprint("你好", "好的")
 	// Revision mismatch (expected 1, current 2) must discard safely.
-	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, opts); err != nil || saved {
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, turnContentFingerprint(greetingQuestion, greetingAnswer), opts); err != nil || saved {
 		t.Fatalf("stale revision CAS should discard: saved=%v err=%v", saved, err)
 	}
-	// Matching revision (2) persists and surfaces through timeline, history and suggestionSource.
-	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, opts); err != nil || !saved {
+	// Matching revision (2) with mismatched content fingerprint must discard safely.
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, turnContentFingerprint("别的问题", "别的回答"), opts); err != nil || saved {
+		t.Fatalf("mismatched fingerprint should discard: saved=%v err=%v", saved, err)
+	}
+	// Matching revision (2) and fingerprint persists and surfaces through timeline, history and suggestionSource.
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, rev2FP, opts); err != nil || !saved {
 		t.Fatalf("matching revision CAS failed: saved=%v err=%v", saved, err)
 	}
 	// Duplicate save at same revision is idempotent (no-op).
-	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, opts); err != nil || saved {
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 2, rev2FP, opts); err != nil || saved {
 		t.Fatalf("duplicate revision save should be idempotent: saved=%v err=%v", saved, err)
 	}
 	// Monotonic summary save preserves pending suggestions and rejects lower/equal watermarks.
@@ -487,8 +493,14 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		t.Fatal("dismissed async suggestions remained selectable")
 	}
 
-	// 3) [M2] Deleting and recreating the deterministic timeline conversation resets
-	//    stale context_notes so old SuggestionsRevision/summary never suppress or leak.
+	// 3) [M2 + P1] Deleting and recreating the deterministic timeline conversation resets
+	//    stale context_notes AND rejects an in-flight async suggestion from the deleted
+	//    session whose expectedRevision collides with the recreated revision 1!
+	staleRev1FP := turnContentFingerprint(greetingQuestion, greetingAnswer)
+	staleOpts := []chatSuggestion{
+		{Kind: "plan", Title: "旧会话的过期建议 A"},
+		{Kind: "review", Title: "旧会话的过期建议 B"},
+	}
 	if err := db.remove(ctx, owner, id); err != nil {
 		t.Fatalf("remove timeline conversation: %v", err)
 	}
@@ -496,14 +508,25 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 	if saved, err := db.contextNoteSaveMonotonic(ctx, owner, id, contextNote{Text: "孤儿摘要", Through: 20, InterestFiltered: true}); err != nil || saved {
 		t.Fatalf("deleted conversation should reject summary save: saved=%v err=%v", saved, err)
 	}
-	if err := db.appendTurn(ctx, owner, id, turn{Revision: 1, Question: "重启后的第一句", Answer: "这是重建时间线后的回答"}); err != nil {
+	const recreatedQ = "重启后的第一句"
+	const recreatedA = "这是重建时间线后的回答"
+	if err := db.appendTurn(ctx, owner, id, turn{Revision: 1, Question: recreatedQ, Answer: recreatedA}); err != nil {
 		t.Fatalf("recreate timeline conversation: %v", err)
 	}
 	resetNote, err := db.contextNoteLoad(ctx, owner, id)
 	if err != nil || resetNote.Through != 0 || resetNote.Text != "" || resetNote.SuggestionsRevision != 0 {
 		t.Fatalf("stale context_notes not cleared on recreate: %+v err=%v", resetNote, err)
 	}
-	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, opts); err != nil || !saved {
+	// Stale in-flight suggestion from deleted timeline session at revision 1 MUST be rejected!
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, staleRev1FP, staleOpts); err != nil || saved {
+		t.Fatalf("stale suggestion from deleted session crossed into recreated rev 1: saved=%v err=%v", saved, err)
+	}
+	if _, err := db.suggestionSource(ctx, owner, id, 1); !errors.Is(err, errMissing) {
+		t.Fatalf("stale suggestions should not be selectable after delete+recreate: %v", err)
+	}
+	// Fresh suggestion matching recreated revision 1 content fingerprint persists cleanly.
+	recreatedFP := turnContentFingerprint(recreatedQ, recreatedA)
+	if saved, err := db.saveAsyncSuggestions(ctx, owner, id, 1, recreatedFP, opts); err != nil || !saved {
 		t.Fatalf("recreated timeline rev 1 async suggestions were suppressed: saved=%v err=%v", saved, err)
 	}
 
@@ -515,6 +538,7 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		if err := db.appendTurn(ctx, owner, conv, turn{Revision: 1, Question: "q", Answer: "a"}); err != nil {
 			t.Fatal(err)
 		}
+		convFP := turnContentFingerprint("q", "a")
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		var suggSaved, sumSaved bool
@@ -523,7 +547,7 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		go func() {
 			defer wg.Done()
 			<-start
-			suggSaved, suggErr = db.saveAsyncSuggestions(ctx, owner, conv, 1, opts)
+			suggSaved, suggErr = db.saveAsyncSuggestions(ctx, owner, conv, 1, convFP, opts)
 		}()
 		go func() {
 			defer wg.Done()
@@ -546,5 +570,58 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 		if err != nil || len(gotSrc.Suggestions) != 2 {
 			t.Fatalf("iter %d: suggestionSource lost after concurrent first insert: %+v err=%v", i, gotSrc, err)
 		}
+	}
+
+	// 5) [B2] Schedule capability denial questions ("关闭 App 后你还能给我发消息吗？" /
+	//    "你能自己在后台跑任务吗？") must buffer and run correctScheduleDenial on
+	//    real PostgreSQL without leaking false denials over SSE!
+	for _, q := range []string{"关闭 App 后你还能给我发消息吗？", "你能自己在后台跑任务吗？"} {
+		denialModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Stream bool `json:"stream"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Stream {
+				t.Errorf("schedule denial intent %q must buffer (stream=false)", q)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"message": map[string]string{
+					"role":    "assistant",
+					"content": "抱歉，我无法在后台自动运行定时任务，也不能在关闭 App 后主动发消息给你。",
+				},
+				"done": true,
+			})
+		}))
+		ds := testServer(t, db, denialModel.URL)
+		ds.tools = true
+		dh, dtok := ds.routes(), signIn(ds, owner+55)
+		sw := httptest.NewRecorder()
+		dh.ServeHTTP(sw, streamRequest(testOrigin, dtok, fmt.Sprintf(`{"message":%q}`, q)))
+		denialModel.Close()
+		if sw.Code != 200 {
+			t.Fatalf("denial guard SSE failed for %q: %d %s", q, sw.Code, sw.Body)
+		}
+		if strings.Contains(sw.Body.String(), "我无法在后台") || !strings.Contains(sw.Body.String(), "纠正一下：系统支持服务器端后台定时任务") {
+			t.Fatalf("correctScheduleDenial bypassed or leaked false denial for %q: %s", q, sw.Body)
+		}
+	}
+	// Even on a generic question that streams a safe intro first, a trailing false
+	// schedule denial line must be withheld and corrected by correctScheduleDenial.
+	genericDenialModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintln(w, `{"message":{"role":"assistant","content":"这是一段超过四十个字的普通说明内容，用来确认前面的安全介绍可以先流式展示给用户阅读。\n"},"done":false}`)
+		fmt.Fprintln(w, `{"message":{"role":"assistant","content":"不过我无法在后台自动运行定时任务，也不能主动发消息。"},"done":true}`)
+	}))
+	defer genericDenialModel.Close()
+	gds := testServer(t, db, genericDenialModel.URL)
+	gds.tools = true
+	gdh, gdtok := gds.routes(), signIn(gds, owner+56)
+	gsw := httptest.NewRecorder()
+	gdh.ServeHTTP(gsw, streamRequest(testOrigin, gdtok, `{"message":"帮我整理一下这份方案的整体思路"}`))
+	if gsw.Code != 200 {
+		t.Fatalf("generic denial guard SSE failed: %d %s", gsw.Code, gsw.Body)
+	}
+	if strings.Contains(gsw.Body.String(), "我无法在后台") || !strings.Contains(gsw.Body.String(), "纠正一下：系统支持服务器端后台定时任务") {
+		t.Fatalf("correctScheduleDenial bypassed on streamed generic turn: %s", gsw.Body)
 	}
 }

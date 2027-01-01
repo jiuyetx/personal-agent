@@ -256,6 +256,60 @@ func (s *server) workflowModelText(ctx context.Context, owner int64, text, reaso
 	return clipRunes(answer, 2400), usage, err
 }
 
+const maxWorkflowStepsPerTurn = 8
+
+func (s *server) wakeWorkflowWorker() {
+	if s == nil || s.workflowWake == nil {
+		return
+	}
+	select {
+	case s.workflowWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *server) runWorkflowWorker(ctx context.Context, st *store, interval time.Duration) {
+	s.runWorkflowLoop(ctx, interval, func(runCtx context.Context) {
+		s.workflowTick(runCtx, st)
+	})
+}
+
+func (s *server) runWorkflowLoop(ctx context.Context, interval time.Duration, tick func(context.Context)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			tick(ctx)
+		case <-s.workflowWake:
+			tick(ctx)
+		}
+	}
+}
+
+func runWorkflowChain(ctx context.Context, maxSteps int, step func(context.Context) (executed, moreDue bool), onYield func()) int {
+	steps := 0
+	for steps < maxSteps {
+		if ctx.Err() != nil {
+			return steps
+		}
+		executed, moreDue := step(ctx)
+		if !executed {
+			return steps
+		}
+		steps++
+		if !moreDue {
+			return steps
+		}
+	}
+	if onYield != nil {
+		onYield()
+	}
+	return steps
+}
+
 func (s *server) workflowTick(ctx context.Context, st *store) {
 	read, cancel := context.WithTimeout(ctx, 5*time.Second)
 	rows, err := st.db.Query(read, "SELECT owner_id,id FROM webchat.due_workflows()")
@@ -279,6 +333,12 @@ func (s *server) workflowTick(ctx context.Context, st *store) {
 }
 
 func (s *server) runWorkflowStep(ctx context.Context, st *store, ref workflowRef) {
+	runWorkflowChain(ctx, maxWorkflowStepsPerTurn, func(stepCtx context.Context) (bool, bool) {
+		return s.executeOneWorkflowStep(stepCtx, st, ref)
+	}, s.wakeWorkflowWorker)
+}
+
+func (s *server) executeOneWorkflowStep(ctx context.Context, st *store, ref workflowRef) (executed, moreDue bool) {
 	lock, cancel := context.WithTimeout(ctx, 5*time.Second)
 	var claim workflow.Claim
 	v, err := st.workflowChange(lock, ref, func(v *workflowState) bool {
@@ -290,16 +350,18 @@ func (s *server) runWorkflowStep(ctx context.Context, st *store, ref workflowRef
 	})
 	cancel()
 	if err != nil || claim.Token == "" {
-		return
+		return false, false
 	}
 	e, out := s.workflowExecutor(st, ref.Owner, v)
 	res := e.Execute(ctx, v.Run, claim)
 	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, _ = st.workflowChange(commit, ref, func(current *workflowState) bool {
+	var finished bool
+	updated, err := st.workflowChange(commit, ref, func(current *workflowState) bool {
 		if !current.Run.Finish(claim, res, time.Now()) {
 			return false
 		}
+		finished = true
 		current.Usage.add(out.usage)
 		if out.connection != nil {
 			current.Connection = out.connection
@@ -309,6 +371,18 @@ func (s *server) runWorkflowStep(ctx context.Context, st *store, ref workflowRef
 		}
 		return true
 	})
+	if err != nil {
+		return true, false
+	}
+	// When Finish returns false (e.g. the 30s lease expired before commit),
+	// nextDue remains true only if the expired lease can be recovered immediately
+	// in the next loop iteration (Recover -> backoff). If the workflow was paused
+	// or cancelled concurrently, nextDue is false and chaining stops cleanly.
+	nextDue := updated.Run.Due(time.Now())
+	if !finished {
+		return true, nextDue
+	}
+	return true, nextDue
 }
 
 func (s *server) newWorkflow(ctx context.Context, st *store, owner int64, in workflowInput) (workflowState, error) {

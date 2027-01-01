@@ -212,30 +212,57 @@ func (s *server) fireInterestBrief(parent context.Context, db *store, owner int6
 	var ready []interestItem
 	jobsReady := 0
 	linkCtx, stopLinks := context.WithTimeout(ctx, 35*time.Second)
-	for _, x := range items {
+	linkCtx, closeLinkClient := withInterestLinkClient(linkCtx)
+	for pos := 0; pos < len(items) && len(ready) < 12; {
 		if linkCtx.Err() != nil {
 			snap.reasons["链接验证超时"]++
 			break
 		}
-		if !interestSafeItem(x) {
-			snap.reasons["缺乏可核实的中文摘要"]++
-			continue
+		var wave []interestItem
+		var waveLinks []string
+		for pos < len(items) && len(wave) < interestLinkConcurrency {
+			x := items[pos]
+			pos++
+			if !interestSafeItem(x) {
+				snap.reasons["缺乏可核实的中文摘要"]++
+				continue
+			}
+			if x.record.source == jobsSource && jobsReady >= 2 {
+				continue
+			}
+			wave = append(wave, x)
+			waveLinks = append(waveLinks, x.record.link)
 		}
-		if x.record.source == jobsSource && jobsReady >= 2 {
-			continue
+		if len(wave) == 0 {
+			break
 		}
-		if s.interest.linkOK == nil || !s.interest.linkOK(linkCtx, x.record.link) {
-			snap.reasons["链接未验证"]++
-			continue
+		checks := checkInterestLinksBatch(linkCtx, waveLinks, s.interest.linkOK)
+		timedOut := false
+		for i, x := range wave {
+			if len(ready) == 12 {
+				break
+			}
+			if x.record.source == jobsSource && jobsReady >= 2 {
+				continue
+			}
+			if checks[i] {
+				ready = append(ready, x)
+				if x.record.source == jobsSource {
+					jobsReady++
+				}
+			} else if linkCtx.Err() != nil {
+				snap.reasons["链接验证超时"]++
+				timedOut = true
+				break
+			} else {
+				snap.reasons["链接未验证"]++
+			}
 		}
-		ready = append(ready, x)
-		if x.record.source == jobsSource {
-			jobsReady++
-		}
-		if len(ready) == 12 {
+		if timedOut {
 			break
 		}
 	}
+	closeLinkClient()
 	stopLinks()
 	ready = reserveInterestNovelty(ready, items, p)
 	_ = s.commitInterest(ctx, db, owner, row, payload.Interest, p, snap, ready, next, false)

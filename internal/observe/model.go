@@ -130,6 +130,15 @@ func Delta(ctx context.Context, n int) {
 	}
 }
 
+// ResetTTFT clears TTFT when a streaming tool-loop round emits tool_calls
+// instead of a user-facing text answer, so suppressed draft chunks do not
+// pollute model TTFT metrics.
+func ResetTTFT(ctx context.Context) {
+	if a, _ := ctx.Value(attemptKey{}).(*attempt); a != nil {
+		a.TTFT = 0
+	}
+}
+
 func Gateway(ctx context.Context, tier string, queue int64, fallback bool) {
 	if a, _ := ctx.Value(attemptKey{}).(*attempt); a != nil {
 		if tier == "fast" || tier == "primary" {

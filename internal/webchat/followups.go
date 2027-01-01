@@ -433,7 +433,9 @@ func (s *server) calendarFollowups(ctx context.Context, st *store, owner int64, 
 		input := workflowInput{Kind: "personal_task", ID: task.Track, Task: task}
 		value, err := s.newWorkflow(sub, st, owner, input)
 		if err == nil {
-			_, _ = st.workflowCreate(sub, workflowRef{owner, input.ID}, value)
+			if saved, createErr := st.workflowCreate(sub, workflowRef{owner, input.ID}, value); createErr == nil && saved.Run.Due(time.Now()) {
+				s.wakeWorkflowWorker()
+			}
 		}
 		break
 	}

@@ -1,14 +1,17 @@
-import React, { useState, useEffect, useRef, useCallback, useLayoutEffect } from 'react'
+import React, { lazy, Suspense, useState, useEffect, useRef, useCallback, useLayoutEffect } from 'react'
 import {
   Activity, ArrowUp, Bell, Check, ChevronDown, ChevronRight,
   Clipboard, FilePenLine, FileText, Lightbulb, ListChecks, LoaderCircle,
   LogOut, RotateCcw, ShieldCheck, Square, X,
 } from 'lucide-react'
 import { request, streamChat, explain } from './api'
+import { createFrameBatcher } from './frameBatch'
+import ErrorBoundary from './ErrorBoundary'
 import Message from './Message'
-import Tasks from './Tasks'
-import Workflows from './Workflows'
-import ActionReview from './ActionReview'
+
+const Tasks = lazy(() => import('./Tasks'))
+const Workflows = lazy(() => import('./Workflows'))
+const ActionReview = lazy(() => import('./ActionReview'))
 
 const suggestions = [
   [Lightbulb, '探索新知识', '用生活中的例子，帮我理解'],
@@ -212,6 +215,7 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
   const [timelineError, setTimelineError] = useState('')
   const controller = useRef(null)
   const syncController = useRef(null)
+  const deltaBatcher = useRef(null)
   const input = useRef(null)
   const log = useRef(null)
   const stick = useRef(true)
@@ -320,6 +324,8 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
       window.removeEventListener('focus', onVisible)
       controller.current?.abort()
       syncController.current?.abort()
+      deltaBatcher.current?.cancel()
+      deltaBatcher.current = null
     }
   }, [loadInitial, syncNewer, refreshLatest, refreshList, session])
 
@@ -369,6 +375,9 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
   }
 
   function stop() {
+    deltaBatcher.current?.flush()
+    deltaBatcher.current?.cancel()
+    deltaBatcher.current = null
     controller.current?.abort()
     setPendingTurn(item => item && {...item, pending:false, progress:null, error:'已停止生成'})
     setPhase('')
@@ -385,6 +394,12 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
     let turn = {question: shown, answer:'', pending:true, choice, followup,
       progress:{started:performance.now(), current:null, completed:[]}}
     setPendingTurn(turn)
+    deltaBatcher.current?.cancel()
+    const batcher = createFrameBatcher(next => {
+      if (!ctrl.signal.aborted) setPendingTurn(next)
+    })
+    deltaBatcher.current = batcher
+    let firstAnswerPainted = false
     try {
       const response = await request('/v1/chat', session, {
         method:'POST', signal:ctrl.signal,
@@ -398,12 +413,23 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
       const done = await streamChat(response, ({trace, text, status}) => {
         if (ctrl.signal.aborted) return
         let progress = turn.progress
-        if (text?.trim()) progress = null
-        else if (status && progress) progress = advanceProgress(progress, status)
+        let immediate = false
+        if (text?.trim()) {
+          progress = null
+          if (!firstAnswerPainted) {
+            firstAnswerPainted = true
+            immediate = true
+          }
+        } else if (status && progress) {
+          progress = advanceProgress(progress, status)
+          immediate = true
+        }
         turn = {...turn, trace:trace || turn.trace, answer:turn.answer + (text || ''), progress}
-        setPendingTurn(turn)
+        batcher.push(turn, immediate)
       }, convId)
       if (ctrl.signal.aborted) return
+      batcher.flush()
+      batcher.cancel()
       setPendingTurn(null)
       setConvId(done.conversation_id)
       setRevision(done.revision)
@@ -422,13 +448,18 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
       refreshLatest()
       refreshList(new AbortController().signal)
     } catch (e) {
+      batcher.cancel()
       if (ctrl.signal.aborted) return
       if (e.status === 401) { setPendingTurn(null); onUnauthorized() }
       else {
         setPendingTurn({...turn, pending:false, progress:null, trace:e.trace || turn.trace, error:explain(e)})
         afterRef.current ? syncNewer() : refreshLatest()
       }
-    } finally { if (!ctrl.signal.aborted) setPhase('') }
+    } finally {
+      batcher.cancel()
+      if (deltaBatcher.current === batcher) deltaBatcher.current = null
+      if (!ctrl.signal.aborted) setPhase('')
+    }
   }
 
   async function dismissFollowup(id) {
@@ -552,11 +583,15 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
           </div>
         </div>
       </main>
-      {workflowsOpen && <Workflows initialID={typeof workflowsOpen === 'string' ? workflowsOpen : ''} session={session} onUnauthorized={onUnauthorized} close={() => setWorkflowsOpen(false)}/>}
-      {tasksOpen && <Tasks session={session} onUnauthorized={onUnauthorized} close={() => setTasksOpen(false)}
-        conversations={conversations} active={convId} revision={!busy && revision || undefined}/>}
-      {reviewing && <ActionReview session={session} onUnauthorized={onUnauthorized} id={reviewing}
-        close={() => setReviewing('')} onDone={syncNewer}/>}
+      <ErrorBoundary>
+        <Suspense fallback={null}>
+          {workflowsOpen && <Workflows initialID={typeof workflowsOpen === 'string' ? workflowsOpen : ''} session={session} onUnauthorized={onUnauthorized} close={() => setWorkflowsOpen(false)}/>}
+          {tasksOpen && <Tasks session={session} onUnauthorized={onUnauthorized} close={() => setTasksOpen(false)}
+            conversations={conversations} active={convId} revision={!busy && revision || undefined}/>}
+          {reviewing && <ActionReview session={session} onUnauthorized={onUnauthorized} id={reviewing}
+            close={() => setReviewing('')} onDone={syncNewer}/>}
+        </Suspense>
+      </ErrorBoundary>
     </div>
   )
 }

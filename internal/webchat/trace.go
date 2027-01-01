@@ -59,11 +59,18 @@ type trace struct {
 	Spans       []span             `json:"spans"`
 }
 
+// traceSpanMu serializes concurrent span appends from parallel read-only tools
+// without embedding a non-copyable sync.Mutex in the value-copied trace struct.
+var traceSpanMu sync.Mutex
+
 func (t *trace) step(stage string, run func() error) (err error) {
 	start := time.Now()
 	ok := false
 	defer func() {
-		t.Spans = append(t.Spans, span{stage, start.Sub(t.Start).Microseconds(), time.Since(start).Microseconds(), ok})
+		s := span{stage, start.Sub(t.Start).Microseconds(), time.Since(start).Microseconds(), ok}
+		traceSpanMu.Lock()
+		t.Spans = append(t.Spans, s)
+		traceSpanMu.Unlock()
 	}()
 	err = run()
 	ok = err == nil

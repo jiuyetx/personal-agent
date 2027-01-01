@@ -270,9 +270,8 @@ func (in *input) rejection(raw []byte, model string, fast ...string) string {
 	toolMode := offered || agentPrompt
 	switch {
 	case agentPrompt:
-		if in.Stream {
-			return "options"
-		}
+		// Both stream: false (legacy/buffered) and stream: true (live tool-path
+		// streaming) are permitted under the verified agent prompt contract.
 	case offered:
 		if system.Content != systemPrompt && system.Content != chat.ToolSystemPrompt {
 			return "system_prompt"

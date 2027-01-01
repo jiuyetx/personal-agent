@@ -356,10 +356,12 @@ func (s *server) executeOneWorkflowStep(ctx context.Context, st *store, ref work
 	res := e.Execute(ctx, v.Run, claim)
 	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	var finished bool
 	updated, err := st.workflowChange(commit, ref, func(current *workflowState) bool {
 		if !current.Run.Finish(claim, res, time.Now()) {
 			return false
 		}
+		finished = true
 		current.Usage.add(out.usage)
 		if out.connection != nil {
 			current.Connection = out.connection
@@ -372,7 +374,15 @@ func (s *server) executeOneWorkflowStep(ctx context.Context, st *store, ref work
 	if err != nil {
 		return true, false
 	}
-	return true, updated.Run.Due(time.Now())
+	// When Finish returns false (e.g. the 30s lease expired before commit),
+	// nextDue remains true only if the expired lease can be recovered immediately
+	// in the next loop iteration (Recover -> backoff). If the workflow was paused
+	// or cancelled concurrently, nextDue is false and chaining stops cleanly.
+	nextDue := updated.Run.Due(time.Now())
+	if !finished {
+		return true, nextDue
+	}
+	return true, nextDue
 }
 
 func (s *server) newWorkflow(ctx context.Context, st *store, owner int64, in workflowInput) (workflowState, error) {

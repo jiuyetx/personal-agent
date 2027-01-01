@@ -278,14 +278,18 @@ func toolMessages(results []chat.ToolResult) []message {
 // completeTools performs one tool-loop round. When onChunk is nil it reads a
 // single non-streaming JSON frame; when onChunk is non-nil it decodes an NDJSON
 // stream, forwarding text chunks only while no tool_calls have been observed.
-func (m ollama) completeTools(ctx context.Context, body []byte, onChunk func(string) error) (chat.ToolReply, error) {
+// If hasEmitted reports that user-visible SSE deltas were already emitted in
+// this round and a late tool_calls frame still arrives, completeTools aborts
+// with errModel instead of silently discarding emitted text and splitting SSE
+// from PostgreSQL.
+func (m ollama) completeTools(ctx context.Context, body []byte, onChunk func(string) error, hasEmitted func() bool) (chat.ToolReply, error) {
 	resp, err := m.post(ctx, body)
 	if err != nil {
 		return chat.ToolReply{}, err
 	}
 	defer resp.Body.Close()
 	if onChunk != nil {
-		reply, err := streamToolModel(ctx, resp, onChunk)
+		reply, err := streamToolModel(ctx, resp, onChunk, hasEmitted)
 		resp.record(ctx, err == nil || resp.atEOF)
 		return reply, err
 	}
@@ -333,7 +337,7 @@ func decodeToolCalls(raw []toolCall, existing int) ([]chat.ToolCall, bool) {
 	return calls, true
 }
 
-func streamToolModel(ctx context.Context, reader io.Reader, onChunk func(string) error) (chat.ToolReply, error) {
+func streamToolModel(ctx context.Context, reader io.Reader, onChunk func(string) error, hasEmitted func() bool) (chat.ToolReply, error) {
 	dec := json.NewDecoder(io.LimitReader(reader, 2<<20))
 	var answer strings.Builder
 	var calls []chat.ToolCall
@@ -348,6 +352,14 @@ func streamToolModel(ctx context.Context, reader io.Reader, onChunk func(string)
 			return chat.ToolReply{}, errModel
 		}
 		if len(part.Message.ToolCalls) > 0 {
+			if hasEmitted != nil && hasEmitted() {
+				// Never silently drop already-emitted SSE deltas and start another
+				// tool round that would diverge from the committed database turn.
+				observe.Failure(ctx, "interrupted")
+				return chat.ToolReply{}, errModel
+			}
+			// Suppressed tool-call draft frames must not pollute this round's TTFT.
+			observe.ResetTTFT(ctx)
 			parsed, ok := decodeToolCalls(part.Message.ToolCalls, len(calls))
 			if !ok {
 				return chat.ToolReply{}, errModel

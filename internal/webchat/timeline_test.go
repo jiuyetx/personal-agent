@@ -571,4 +571,57 @@ func checkP0PostgresCASAndGreeting(t *testing.T, db *store) {
 			t.Fatalf("iter %d: suggestionSource lost after concurrent first insert: %+v err=%v", i, gotSrc, err)
 		}
 	}
+
+	// 5) [B2] Schedule capability denial questions ("关闭 App 后你还能给我发消息吗？" /
+	//    "你能自己在后台跑任务吗？") must buffer and run correctScheduleDenial on
+	//    real PostgreSQL without leaking false denials over SSE!
+	for _, q := range []string{"关闭 App 后你还能给我发消息吗？", "你能自己在后台跑任务吗？"} {
+		denialModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Stream bool `json:"stream"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Stream {
+				t.Errorf("schedule denial intent %q must buffer (stream=false)", q)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"message": map[string]string{
+					"role":    "assistant",
+					"content": "抱歉，我无法在后台自动运行定时任务，也不能在关闭 App 后主动发消息给你。",
+				},
+				"done": true,
+			})
+		}))
+		ds := testServer(t, db, denialModel.URL)
+		ds.tools = true
+		dh, dtok := ds.routes(), signIn(ds, owner+55)
+		sw := httptest.NewRecorder()
+		dh.ServeHTTP(sw, streamRequest(testOrigin, dtok, fmt.Sprintf(`{"message":%q}`, q)))
+		denialModel.Close()
+		if sw.Code != 200 {
+			t.Fatalf("denial guard SSE failed for %q: %d %s", q, sw.Code, sw.Body)
+		}
+		if strings.Contains(sw.Body.String(), "我无法在后台") || !strings.Contains(sw.Body.String(), "纠正一下：系统支持服务器端后台定时任务") {
+			t.Fatalf("correctScheduleDenial bypassed or leaked false denial for %q: %s", q, sw.Body)
+		}
+	}
+	// Even on a generic question that streams a safe intro first, a trailing false
+	// schedule denial line must be withheld and corrected by correctScheduleDenial.
+	genericDenialModel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprintln(w, `{"message":{"role":"assistant","content":"这是一段超过四十个字的普通说明内容，用来确认前面的安全介绍可以先流式展示给用户阅读。\n"},"done":false}`)
+		fmt.Fprintln(w, `{"message":{"role":"assistant","content":"不过我无法在后台自动运行定时任务，也不能主动发消息。"},"done":true}`)
+	}))
+	defer genericDenialModel.Close()
+	gds := testServer(t, db, genericDenialModel.URL)
+	gds.tools = true
+	gdh, gdtok := gds.routes(), signIn(gds, owner+56)
+	gsw := httptest.NewRecorder()
+	gdh.ServeHTTP(gsw, streamRequest(testOrigin, gdtok, `{"message":"帮我整理一下这份方案的整体思路"}`))
+	if gsw.Code != 200 {
+		t.Fatalf("generic denial guard SSE failed: %d %s", gsw.Code, gsw.Body)
+	}
+	if strings.Contains(gsw.Body.String(), "我无法在后台") || !strings.Contains(gsw.Body.String(), "纠正一下：系统支持服务器端后台定时任务") {
+		t.Fatalf("correctScheduleDenial bypassed on streamed generic turn: %s", gsw.Body)
+	}
 }

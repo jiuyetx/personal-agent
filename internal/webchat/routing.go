@@ -228,28 +228,32 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 const toolDraftHoldRunes = 32
 
 type toolStreamGate struct {
-	q            string
-	results      []chat.ToolResult
-	evidence     []calendarEventEvidence
-	hasTools     bool
-	calendarMode bool
-	emit         func(string) error
+	q        string
+	results  []chat.ToolResult
+	evidence []calendarEventEvidence
+	hasTools bool
+	emit     func(string) error
 
-	pending   strings.Builder
-	emitted   strings.Builder
-	inSection bool
-	aborted   bool
+	pending        strings.Builder
+	emitted        strings.Builder
+	currentLine    strings.Builder // complete logical line from the last '\n' across chunk splits
+	inSection      bool
+	holdingSection bool
+	aborted        bool
 }
 
-func newToolStreamGate(q string, results []chat.ToolResult, hasTools, calendarMode bool, emit func(string) error) *toolStreamGate {
+func newToolStreamGate(q string, results []chat.ToolResult, hasTools bool, emit func(string) error) *toolStreamGate {
 	return &toolStreamGate{
-		q:            q,
-		results:      results,
-		evidence:     calendarEvidence(results),
-		hasTools:     hasTools,
-		calendarMode: calendarMode,
-		emit:         emit,
+		q:        q,
+		results:  results,
+		evidence: calendarEvidence(results),
+		hasTools: hasTools,
+		emit:     emit,
 	}
+}
+
+func (g *toolStreamGate) hasEmitted() bool {
+	return g.emitted.Len() > 0
 }
 
 func (g *toolStreamGate) emitSlice(s string) error {
@@ -260,37 +264,112 @@ func (g *toolStreamGate) emitSlice(s string) error {
 		return err
 	}
 	g.emitted.WriteString(s)
-	g.updateSection(s)
+	g.trackLineState(s)
 	return nil
 }
 
-func (g *toolStreamGate) updateSection(s string) {
-	for line := range strings.SplitSeq(s, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || len(calendarClocks(line)) > 0 {
-			continue
+// trackLineState maintains the exact logical line across arbitrary token splits
+// so multi-token headings like "会"+"议"+"安"+"排"+"："+"\n" are never missed.
+func (g *toolStreamGate) trackLineState(s string) {
+	for {
+		idx := strings.IndexByte(s, '\n')
+		if idx < 0 {
+			g.currentLine.WriteString(s)
+			return
 		}
-		if strings.HasPrefix(line, "#") || strings.HasSuffix(strings.TrimRight(line, "*_"), ":") ||
-			strings.HasSuffix(strings.TrimRight(line, "*_"), "：") {
-			g.inSection = calendarTopic.MatchString(line)
+		g.currentLine.WriteString(s[:idx])
+		line := strings.TrimSpace(g.currentLine.String())
+		g.currentLine.Reset()
+		if line != "" && len(calendarClocks(line)) == 0 {
+			if strings.HasPrefix(line, "#") || strings.HasSuffix(strings.TrimRight(line, "*_"), ":") ||
+				strings.HasSuffix(strings.TrimRight(line, "*_"), "：") {
+				g.inSection = calendarTopic.MatchString(line)
+			}
 		}
+		s = s[idx+1:]
 	}
 }
 
-func holdIncompleteLine(line string) bool {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" {
-		return false
+// lastCompleteBoundary returns the byte offset right after the last complete
+// line ('\n') or complete sentence terminator ('。','！','？', or ASCII '.','!','?'
+// followed by whitespace/end). Flushing only at complete boundaries prevents
+// mid-sentence dangling fragments and split-token heading misses.
+func lastCompleteBoundary(s string) int {
+	best := -1
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		end := i + size
+		switch r {
+		case '\n', '。', '！', '？':
+			best = end
+		case '.', '!', '?':
+			if end == len(s) {
+				best = end
+			} else if next, _ := utf8.DecodeRuneInString(s[end:]); unicode.IsSpace(next) {
+				best = end
+			}
+		}
+		i = end
 	}
-	if strings.HasPrefix(trimmed, "#") || strings.ContainsAny(trimmed, "0123456789:：") {
-		return true
+	return best
+}
+
+// safeEmitPrefix returns the longest prefix of candidate (up to a complete line
+// or sentence boundary) that neither enters a calendar section heading nor
+// contains any unverified calendar/schedule-denial hazard.
+func (g *toolStreamGate) safeEmitPrefix(candidate string) (emitPart, holdPart string, heldSection, abort bool) {
+	// Evaluate full logical lines in candidate first so a trailing heading like
+	// "以下是你的会议：\n" is held cleanly without leaking a dangling heading.
+	offset := 0
+	simLine := g.currentLine.String()
+	simInSection := g.inSection
+	for offset < len(candidate) {
+		relNL := strings.IndexByte(candidate[offset:], '\n')
+		var seg string
+		completeLine := false
+		if relNL >= 0 {
+			seg = candidate[offset : offset+relNL+1]
+			completeLine = true
+		} else {
+			seg = candidate[offset:]
+		}
+		fullLine := simLine + strings.TrimSuffix(seg, "\n")
+		if hasScheduleDenialHazard(fullLine) {
+			return candidate[:offset], candidate[offset:], false, true
+		}
+		if simInSection || hasCalendarTextHazard(fullLine) {
+			if !completeLine {
+				// Hold an incomplete hazardous line until '\n' or done:true.
+				return candidate[:offset], candidate[offset:], false, false
+			}
+			if isCalendarSectionHeading(fullLine) {
+				// Hold the heading itself so it never leaks dangling before a ghost event.
+				return candidate[:offset], candidate[offset:], true, false
+			}
+			if needsCalendarCheck(g.q, g.emitted.String()+candidate[:offset+len(seg)], g.evidence) {
+				return candidate[:offset], candidate[offset:], false, true
+			}
+		}
+		if completeLine {
+			trimmed := strings.TrimSpace(fullLine)
+			if trimmed != "" && len(calendarClocks(trimmed)) == 0 {
+				if strings.HasPrefix(trimmed, "#") || strings.HasSuffix(strings.TrimRight(trimmed, "*_"), ":") ||
+					strings.HasSuffix(strings.TrimRight(trimmed, "*_"), "：") {
+					simInSection = calendarTopic.MatchString(trimmed)
+				}
+			}
+			simLine = ""
+		} else {
+			simLine = fullLine
+		}
+		offset += len(seg)
 	}
-	return hasCalendarTextHazard(trimmed)
+	return candidate, "", false, false
 }
 
 func (g *toolStreamGate) onChunk(chunk string) error {
 	g.pending.WriteString(chunk)
-	if g.aborted {
+	if g.aborted || g.holdingSection {
 		return nil
 	}
 	p := g.pending.String()
@@ -299,57 +378,48 @@ func (g *toolStreamGate) onChunk(chunk string) error {
 		if trimmed == "" {
 			return nil
 		}
-		if g.hasTools && utf8.RuneCountInString(trimmed) < toolDraftHoldRunes {
-			return nil
+		if g.hasTools {
+			if looksLikeToolDraft(trimmed) {
+				return nil
+			}
+			if utf8.RuneCountInString(trimmed) < toolDraftHoldRunes {
+				return nil
+			}
 		}
 		p = trimmed
 	}
-	if g.calendarMode {
-		idx := strings.LastIndexByte(p, '\n')
-		if idx < 0 {
-			return nil
-		}
-		candidate := p[:idx+1]
-		if unverifiedCalendarAnswer(g.q, g.emitted.String()+candidate, g.results) {
-			g.aborted = true
-			return nil
-		}
-		g.pending.Reset()
-		g.pending.WriteString(p[idx+1:])
-		return g.emitSlice(candidate)
-	}
 
-	idx := strings.LastIndexByte(p, '\n')
-	if g.inSection || hasCalendarTextHazard(p) {
-		if idx < 0 {
-			return nil
-		}
-		candidate := p[:idx+1]
-		if needsCalendarCheck(g.q, g.emitted.String()+candidate, g.evidence) {
-			g.aborted = true
-			return nil
-		}
-		g.pending.Reset()
-		g.pending.WriteString(p[idx+1:])
-		return g.emitSlice(candidate)
+	boundary := lastCompleteBoundary(p)
+	if boundary <= 0 {
+		return nil
 	}
-
-	if idx >= 0 {
-		complete := p[:idx+1]
-		tail := p[idx+1:]
-		if holdIncompleteLine(tail) {
+	candidate := p[:boundary]
+	rest := p[boundary:]
+	emitPart, holdPart, heldSection, abort := g.safeEmitPrefix(candidate)
+	if abort {
+		g.aborted = true
+		if emitPart != "" {
 			g.pending.Reset()
-			g.pending.WriteString(tail)
-			return g.emitSlice(complete)
+			g.pending.WriteString(holdPart + rest)
+			return g.emitSlice(emitPart)
 		}
-		g.pending.Reset()
-		return g.emitSlice(p)
+		return nil
 	}
-	if holdIncompleteLine(p) {
+	if heldSection {
+		g.holdingSection = true
+		if emitPart != "" {
+			g.pending.Reset()
+			g.pending.WriteString(holdPart + rest)
+			return g.emitSlice(emitPart)
+		}
+		return nil
+	}
+	if emitPart == "" {
 		return nil
 	}
 	g.pending.Reset()
-	return g.emitSlice(p)
+	g.pending.WriteString(holdPart + rest)
+	return g.emitSlice(emitPart)
 }
 
 // inferTools runs the chat.Agent loop against Ollama's native tool calling.
@@ -427,12 +497,11 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		lastGate = nil
 		messages := append([]message{}, base...)
 		messages = append(messages, toolMessages(tr.Results)...)
-		hasCalEvidence := hasSuccessfulCalendarTool(tr.Results)
 		mustBuffer := emit == nil ||
 			inCalendarRetry ||
 			(timeline != nil && len(timeline.schedules) > 0) ||
 			schedIntent ||
-			(calRisk && !hasCalEvidence)
+			calRisk
 		streamRound := !mustBuffer
 		payload := map[string]any{"model": s.model.model, "messages": messages, "stream": streamRound, "think": false, "options": map[string]int{"num_predict": 2048}}
 		if len(tr.Tools) > 0 {
@@ -444,17 +513,19 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		}
 		var roundEmitted bool
 		var onChunk func(string) error
+		var hasEmitted func() bool
 		if streamRound {
-			gate := newToolStreamGate(q, tr.Results, len(tr.Tools) > 0, calRisk && hasCalEvidence, func(delta string) error {
+			gate := newToolStreamGate(q, tr.Results, len(tr.Tools) > 0, func(delta string) error {
 				roundEmitted = true
 				return emit(delta)
 			})
 			lastGate = gate
 			onChunk = gate.onChunk
+			hasEmitted = gate.hasEmitted
 		}
 		var reply chat.ToolReply
 		_, err = s.modelRound(ctx, owner, "primary", reason, len(body), false, &roundEmitted, func(sub context.Context) (string, int, error) {
-			r, e := s.model.completeTools(sub, body, onChunk)
+			r, e := s.model.completeTools(sub, body, onChunk, hasEmitted)
 			reply = r
 			// Estimate output from the serialized reply when upstream sent no
 			// counters; Usage() already recorded real counters when present.
@@ -476,45 +547,21 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		answer, e = agent.Reply(ctx, chat.Request{Question: q})
 		return e
 	})
+	emittedGate := lastGate
+	alreadyEmitted := emittedGate != nil && emittedGate.emitted.Len() > 0
 	if err != nil {
-		return "", lastGate != nil && lastGate.emitted.Len() > 0, err
+		return "", alreadyEmitted, err
 	}
-	if lastGate != nil && lastGate.emitted.Len() > 0 {
-		// Safe prefix was already streamed to the client. Verify the full answer
-		// before flushing any withheld tail so unverified schedule text never leaks.
-		if unverifiedCalendarAnswer(q, answer, lastResults) {
-			suffix := "\n\n" + calendarUnverified
-			if e := emit(suffix); e != nil {
-				return "", true, e
-			}
-			answer = lastGate.emitted.String() + suffix
-		} else {
-			tail := strings.TrimRightFunc(lastGate.pending.String(), unicode.IsSpace)
-			if tail != "" {
-				if e := emit(tail); e != nil {
-					return "", true, e
-				}
-				lastGate.emitted.WriteString(tail)
-			}
-			answer = lastGate.emitted.String()
-		}
-		if ctx.Err() == nil && device && events != nil {
-			if required := checkpoint.event(); required != nil {
-				if e := events("connection_required", required); e != nil {
-					return "", true, e
-				}
-			}
-		}
-		return answer, true, nil
-	}
-	if timeline != nil && ctx.Err() == nil {
+	if !alreadyEmitted && timeline != nil && ctx.Err() == nil {
 		if receipt := scheduleReceipt(timeline.schedules, lastResults); receipt != "" {
 			return receipt, false, nil
 		}
 	}
+	calendarRetried := false
 	if unverifiedCalendarAnswer(q, answer, lastResults) {
 		// Carry forward the original results. Never repeat a write, request
 		// HealthKit approval again, or expand this turn's tool permissions.
+		calendarRetried = true
 		inCalendarRetry = true
 		priorResults := lastResults
 		base = calendarRetryMessages(base, priorResults)
@@ -536,7 +583,7 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			return e
 		})
 		if ctx.Err() != nil {
-			return "", false, ctx.Err()
+			return "", alreadyEmitted, ctx.Err()
 		}
 		if retryErr == nil && !unverifiedCalendarAnswer(q, revised, append(priorResults, lastResults...)) {
 			answer = revised
@@ -544,19 +591,48 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 			answer = calendarUnverified
 		}
 	}
+	denialFixed := ""
 	if ctx.Err() == nil {
 		if st, ok := s.store.(*store); ok {
-			if fixed := st.correctScheduleDenial(ctx, owner, answer); fixed != "" {
-				answer = fixed
+			denialFixed = st.correctScheduleDenial(ctx, owner, answer)
+			if denialFixed != "" && !alreadyEmitted {
+				answer = denialFixed
 			}
 		}
 	}
-	if device && events != nil {
+	if alreadyEmitted {
+		// Safe prefix was already streamed; append either the verified retry /
+		// denial correction or the remaining withheld safe tail so SSE == DB.
+		switch {
+		case denialFixed != "":
+			suffix := "\n\n" + denialFixed
+			if e := emit(suffix); e != nil {
+				return "", true, e
+			}
+			answer = emittedGate.emitted.String() + suffix
+		case calendarRetried:
+			suffix := "\n\n" + answer
+			if e := emit(suffix); e != nil {
+				return "", true, e
+			}
+			answer = emittedGate.emitted.String() + suffix
+		default:
+			tail := strings.TrimRightFunc(emittedGate.pending.String(), unicode.IsSpace)
+			if tail != "" {
+				if e := emit(tail); e != nil {
+					return "", true, e
+				}
+				emittedGate.emitted.WriteString(tail)
+			}
+			answer = emittedGate.emitted.String()
+		}
+	}
+	if ctx.Err() == nil && device && events != nil {
 		if required := checkpoint.event(); required != nil {
 			if e := events("connection_required", required); e != nil {
-				return "", false, e
+				return "", alreadyEmitted, e
 			}
 		}
 	}
-	return answer, false, nil
+	return answer, alreadyEmitted, nil
 }

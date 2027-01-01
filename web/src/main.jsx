@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { LoaderCircle, ShieldCheck } from 'lucide-react'
 import './style.css'
 import { request } from './api'
+import ErrorBoundary from './ErrorBoundary'
 
 const Chat = lazy(() => import('./Chat'))
 const Trace = lazy(() => import('./Trace'))
@@ -115,9 +116,11 @@ function App() {
       <div hidden={checking}>
         {logoutFailed && <div className="pa-warning" role="alert">未能确认退出登录，请检查网络后重新退出。<button onClick={() => { setLogoutFailed(false); verify() }}>检查登录状态</button></div>}
         {session?.session_id && (!tracePage || session.operator) ?
-          <Suspense fallback={<div className="pa-checking" role="status"><LoaderCircle className="pa-spin" />正在加载页面</div>}>
-            <Page key={session.session_id} session={session} onLogout={logout} onUnauthorized={onUnauthorized} />
-          </Suspense> :
+          <ErrorBoundary key={session.session_id + '-boundary'}>
+            <Suspense fallback={<div className="pa-checking" role="status"><LoaderCircle className="pa-spin" />正在加载页面</div>}>
+              <Page key={session.session_id} session={session} onLogout={logout} onUnauthorized={onUnauthorized} />
+            </Suspense>
+          </ErrorBoundary> :
           <SignIn mode={session === 'locked' ? 'locked' : session ? 'denied' : null} onRetry={verify} onLogout={logout} />}
       </div>
     </>

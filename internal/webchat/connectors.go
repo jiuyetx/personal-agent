@@ -29,16 +29,23 @@ const googleCallbackPath = "/auth/google/connectors/callback"
 
 var errGoogleLogin = errors.New("Google authorization expired")
 
+type refreshKey struct {
+	owner   int64
+	account string
+}
+
 type googlePlugin struct {
-	db       grantStore
-	config   oauth2.Config
-	client   *http.Client
-	key      []byte
-	mu       sync.Mutex
-	flows    map[string]googleFlow
-	previews map[string]mailPreview
-	active   map[int64]bool
-	watches  map[mailWatch]bool
+	db           grantStore
+	config       oauth2.Config
+	client       *http.Client
+	key          []byte
+	mu           sync.Mutex
+	flows        map[string]googleFlow
+	previews     map[string]mailPreview
+	active       map[int64]bool
+	watches      map[mailWatch]bool
+	refreshMu    sync.Mutex
+	refreshLocks map[refreshKey]*sync.Mutex
 }
 type googleFlow struct {
 	owner                                       int64
@@ -243,23 +250,66 @@ func (s *server) connectorOperation(ctx context.Context, owner int64, session, o
 	return nil, errInvalid
 }
 
+func (g *googlePlugin) accountRefreshLock(owner int64, account string) *sync.Mutex {
+	g.refreshMu.Lock()
+	defer g.refreshMu.Unlock()
+	if g.refreshLocks == nil {
+		g.refreshLocks = make(map[refreshKey]*sync.Mutex)
+	}
+	k := refreshKey{owner: owner, account: account}
+	lock := g.refreshLocks[k]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		g.refreshLocks[k] = lock
+	}
+	return lock
+}
+
 func (g *googlePlugin) refresh(ctx context.Context, owner int64, rec grantRecord) (grantRecord, error) {
 	if rec.ClientID != g.config.ClientID {
 		return rec, errGoogleLogin
 	}
-	if !rec.Token.Valid() {
-		tok, e := g.config.TokenSource(ctx, rec.Token).Token()
-		if e != nil {
-			var retrieve *oauth2.RetrieveError
-			if errors.As(e, &retrieve) && retrieve.ErrorCode == "invalid_grant" {
-				return rec, errGoogleLogin
+	if rec.Token.Valid() {
+		return rec, nil
+	}
+	lock := g.accountRefreshLock(owner, rec.Account.ID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// Re-read under the per-account lock: a concurrent read-only Google tool
+	// on the same account may have already refreshed and persisted the token.
+	if latest, err := g.db.connectionList(ctx, owner, rec.Account.ID); err == nil {
+		if len(latest) != 1 || latest[0].Epoch != rec.Epoch {
+			return rec, errMissing
+		}
+		rec = latest[0]
+		if rec.ClientID != g.config.ClientID {
+			return rec, errGoogleLogin
+		}
+		if rec.Token.Valid() {
+			return rec, nil
+		}
+	}
+
+	tok, e := g.config.TokenSource(ctx, rec.Token).Token()
+	if e != nil {
+		var retrieve *oauth2.RetrieveError
+		if errors.As(e, &retrieve) && retrieve.ErrorCode == "invalid_grant" {
+			return rec, errGoogleLogin
+		}
+		return rec, errModel
+	}
+	rec.Token = tok
+	if e = g.db.saveConnection(ctx, owner, rec); e != nil {
+		// Cross-process CAS race: if another instance already saved a valid
+		// token for the exact same grant epoch, reuse it cleanly.
+		if errors.Is(e, errConflict) {
+			if latest, listErr := g.db.connectionList(ctx, owner, rec.Account.ID); listErr == nil &&
+				len(latest) == 1 && latest[0].Epoch == rec.Epoch && latest[0].ClientID == g.config.ClientID && latest[0].Token.Valid() {
+				return latest[0], nil
 			}
-			return rec, errModel
 		}
-		rec.Token = tok
-		if e = g.db.saveConnection(ctx, owner, rec); e != nil {
-			return rec, e
-		}
+		return rec, e
 	}
 	return rec, nil
 }

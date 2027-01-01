@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { request, streamChat, explain } from './api'
 import { createFrameBatcher } from './frameBatch'
+import ErrorBoundary from './ErrorBoundary'
 import Message from './Message'
 
 const Tasks = lazy(() => import('./Tasks'))
@@ -582,13 +583,15 @@ export default function Chat({ session, onLogout, onUnauthorized }) {
           </div>
         </div>
       </main>
-      <Suspense fallback={null}>
-        {workflowsOpen && <Workflows initialID={typeof workflowsOpen === 'string' ? workflowsOpen : ''} session={session} onUnauthorized={onUnauthorized} close={() => setWorkflowsOpen(false)}/>}
-        {tasksOpen && <Tasks session={session} onUnauthorized={onUnauthorized} close={() => setTasksOpen(false)}
-          conversations={conversations} active={convId} revision={!busy && revision || undefined}/>}
-        {reviewing && <ActionReview session={session} onUnauthorized={onUnauthorized} id={reviewing}
-          close={() => setReviewing('')} onDone={syncNewer}/>}
-      </Suspense>
+      <ErrorBoundary>
+        <Suspense fallback={null}>
+          {workflowsOpen && <Workflows initialID={typeof workflowsOpen === 'string' ? workflowsOpen : ''} session={session} onUnauthorized={onUnauthorized} close={() => setWorkflowsOpen(false)}/>}
+          {tasksOpen && <Tasks session={session} onUnauthorized={onUnauthorized} close={() => setTasksOpen(false)}
+            conversations={conversations} active={convId} revision={!busy && revision || undefined}/>}
+          {reviewing && <ActionReview session={session} onUnauthorized={onUnauthorized} id={reviewing}
+            close={() => setReviewing('')} onDone={syncNewer}/>}
+        </Suspense>
+      </ErrorBoundary>
     </div>
   )
 }

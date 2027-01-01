@@ -8,10 +8,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/oauth2"
+	gmail "google.golang.org/api/gmail/v1"
+	"google.golang.org/api/option"
 
 	"personal-agent/internal/chat"
 )
@@ -228,6 +229,36 @@ const (
 	digestPreviewRun = 160
 )
 
+// openGmailMailbox resolves the owner's Gmail connection once, refreshes the
+// OAuth token if expired (serialized per account), builds one Gmail service
+// client, and loads owner mail rules for reuse across batch operations.
+func (s *server) openGmailMailbox(ctx context.Context, owner int64, account string) (mailbox, context.Context, error) {
+	rec, err := s.googleConn(ctx, owner, "gmail", account)
+	if err != nil {
+		return mailbox{}, ctx, err
+	}
+	g := s.googleApps
+	gctx := context.WithValue(ctx, oauth2.HTTPClient, g.client)
+	rec, err = g.refresh(gctx, owner, rec)
+	if errors.Is(err, errGoogleLogin) {
+		return mailbox{}, gctx, &connectionRequired{Kind: "gmail", Mode: "read", Account: rec.Account.ID, Reason: "expired"}
+	}
+	if err != nil {
+		return mailbox{}, gctx, err
+	}
+	service, err := gmail.NewService(gctx, option.WithHTTPClient(g.authorized(rec.Token)))
+	if err != nil {
+		return mailbox{}, gctx, err
+	}
+	box := mailbox{api: service, rec: rec, owner: owner}
+	if st, ok := s.store.(*store); ok {
+		if rules, e := st.mailRules(ctx, owner); e == nil {
+			box.rules = rules
+		}
+	}
+	return box, gctx, nil
+}
+
 // gmailDigest collects mail received inside the look-back window, groups it
 // by the shared mailtext triage labels and attaches short body excerpts for
 // the highest-priority items. The chat model turns this data into the user
@@ -249,17 +280,20 @@ func (s *server) gmailDigest(ctx context.Context, owner int64, args gmailDigestA
 	if q := strings.TrimSpace(args.Query); q != "" {
 		query += " " + q
 	}
-	out, err := s.googleRead(ctx, owner, "gmail", args.Account, "list", connectorRequest{Query: query})
+	box, gctx, err := s.openGmailMailbox(ctx, owner, args.Account)
 	if err != nil {
 		return "", err
 	}
-	page := out.(mailPage)
+	page, err := box.list(gctx, connectorRequest{Query: query})
+	if err != nil {
+		return "", err
+	}
 	if len(page.Items) == 0 {
 		return fmt.Sprintf("No mail in the inbox during the last %d hours.", hours), nil
 	}
-	// Fetch bodies for the first few high-priority mails concurrently (bounded
-	// by digestBodyFetch) while preserving original list order and isolating
-	// per-message errors.
+	// Reuse the single authorized mailbox to fetch high-priority full bodies
+	// concurrently (bounded by digestBodyFetch), preserving original list order
+	// and isolating per-message errors without repeating OAuth refresh or DB lookups.
 	bodies := map[string]string{}
 	var candidates []string
 	for _, m := range page.Items {
@@ -267,27 +301,17 @@ func (s *server) gmailDigest(ctx context.Context, owner int64, args gmailDigestA
 			candidates = append(candidates, m.ID)
 		}
 	}
-	for pos := 0; pos < len(candidates) && len(bodies) < digestBodyFetch && ctx.Err() == nil; {
+	for pos := 0; pos < len(candidates) && len(bodies) < digestBodyFetch && gctx.Err() == nil; {
 		need := digestBodyFetch - len(bodies)
 		end := min(len(candidates), pos+need)
 		batch := candidates[pos:end]
 		pos = end
-		fetched := make([]string, len(batch))
-		var wg sync.WaitGroup
+		rows, errs := box.mailFullRows(gctx, batch)
 		for i, id := range batch {
-			idx, msgID := i, id
-			wg.Go(func() {
-				row, e := s.googleRead(ctx, owner, "gmail", args.Account, "get", connectorRequest{ID: msgID})
-				if e != nil {
-					return
+			if errs[i] == nil {
+				if body := clipRunes(strings.TrimSpace(rows[i].Body), digestBodyRunes); body != "" {
+					bodies[id] = body
 				}
-				fetched[idx] = clipRunes(strings.TrimSpace(row.(mailRow).Body), digestBodyRunes)
-			})
-		}
-		wg.Wait()
-		for i, id := range batch {
-			if fetched[i] != "" {
-				bodies[id] = fetched[i]
 			}
 		}
 	}

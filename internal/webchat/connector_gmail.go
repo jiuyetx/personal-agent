@@ -133,9 +133,15 @@ func (b mailbox) mailRows(ctx context.Context, messages []*gmail.Message) ([]mai
 			problems[i] = ctx.Err()
 			continue
 		}
+		idx, msgID := i, m.Id
 		wg.Go(func() {
-			defer func() { <-slots }()
-			rows[i], problems[i] = b.get(ctx, m.Id, false)
+			defer func() {
+				if recover() != nil {
+					problems[idx] = errModel
+				}
+				<-slots
+			}()
+			rows[idx], problems[idx] = b.get(ctx, msgID, false)
 		})
 	}
 	wg.Wait()
@@ -155,7 +161,7 @@ func (b mailbox) mailRows(ctx context.Context, messages []*gmail.Message) ([]mai
 
 // mailFullRows fetches full message bodies for the given IDs using bounded
 // concurrency (at most digestBodyFetch concurrent Gmail requests), preserving
-// original order and isolating per-message errors.
+// original order and isolating per-message errors and panics.
 func (b mailbox) mailFullRows(ctx context.Context, ids []string) ([]mailRow, []error) {
 	rows := make([]mailRow, len(ids))
 	problems := make([]error, len(ids))
@@ -173,7 +179,12 @@ func (b mailbox) mailFullRows(ctx context.Context, ids []string) ([]mailRow, []e
 		}
 		idx, msgID := i, id
 		wg.Go(func() {
-			defer func() { <-slots }()
+			defer func() {
+				if recover() != nil {
+					problems[idx] = errModel
+				}
+				<-slots
+			}()
 			rows[idx], problems[idx] = b.get(ctx, msgID, true)
 		})
 	}

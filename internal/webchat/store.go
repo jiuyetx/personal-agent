@@ -43,6 +43,13 @@ func isInterestTurn(t turn) bool {
 	return t.InterestBrief || t.Automatic && strings.HasPrefix(t.Question, "个人兴趣简报 · ")
 }
 
+// isGreetingTurn identifies the synthetic first-run greeting seeded by
+// ensureGreetingTx. It stays visible on the timeline UI, but is not real user
+// history and must not force the first simple question onto the primary model.
+func isGreetingTurn(t turn) bool {
+	return t.Automatic && t.Question == greetingQuestion
+}
+
 type storage interface {
 	digestSetting(context.Context, int64, grantRecord, string) (digestStatus, error)
 	listTasks(context.Context, int64) (taskList, error)
@@ -243,6 +250,22 @@ func (s *store) historyTx(ctx context.Context, tx pgx.Tx, owner int64, id string
 	if err == nil && len(result) == 0 {
 		return nil, errMissing
 	}
+	if err == nil && before == 0 && len(result) > 0 {
+		last := &result[len(result)-1]
+		if len(last.Suggestions) == 0 {
+			var latest int64
+			var dismissed bool
+			qerr := tx.QueryRow(ctx, `SELECT c.revision, t.suggestions_dismissed
+				FROM webchat.conversations c
+				JOIN webchat.turns t ON t.owner_id=c.owner_id AND t.conversation_id=c.id AND t.revision=c.revision
+				WHERE c.owner_id=$1 AND c.id=$2`, owner, id).Scan(&latest, &dismissed)
+			if qerr == nil && latest == last.Revision && !dismissed {
+				if pending := s.pendingSuggestionsTx(ctx, tx, owner, id, latest); len(pending) >= 2 {
+					last.Suggestions = pending
+				}
+			}
+		}
+	}
 	return result, err
 }
 
@@ -286,6 +309,17 @@ func (s *store) appendTurnTx(ctx context.Context, tx pgx.Tx, owner int64, id str
 		if _, err := tx.Exec(ctx, `INSERT INTO webchat.conversations(owner_id,id,revision) VALUES($1,$2,1)`, owner, id); err != nil {
 			return err
 		}
+		// Reset any pre-existing context_notes row for this deterministic ID
+		// (e.g. recreated timeline conversation) using pa_webchat's existing
+		// UPDATE privilege so stale summaries or SuggestionsRevision never leak.
+		emptyNote, err := s.sealJSON(contextBinding(owner, id), contextNote{InterestFiltered: true})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE webchat.context_notes SET through_revision=0, payload=$3, updated_at=now()
+			WHERE owner_id=$1 AND conversation_id=$2`, owner, id, emptyNote); err != nil {
+			return err
+		}
 	} else {
 		tag, err := tx.Exec(ctx, `UPDATE webchat.conversations SET revision=$3, updated_at=now()
                 WHERE owner_id=$1 AND id=$2 AND revision=$3::bigint-1`, owner, id, t.Revision)
@@ -313,5 +347,20 @@ func (s *store) deleteOwned(ctx context.Context, owner int64, id, query string) 
 }
 
 func (s *store) remove(ctx context.Context, owner int64, id string) error {
-	return s.deleteOwned(ctx, owner, id, "DELETE FROM webchat.conversations WHERE owner_id=$1 AND id=$2")
+	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, "DELETE FROM webchat.conversations WHERE owner_id=$1 AND id=$2", owner, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errMissing
+		}
+		emptyNote, err := s.sealJSON(contextBinding(owner, id), contextNote{InterestFiltered: true})
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE webchat.context_notes SET through_revision=0, payload=$3, updated_at=now()
+			WHERE owner_id=$1 AND conversation_id=$2`, owner, id, emptyNote)
+		return err
+	})
 }

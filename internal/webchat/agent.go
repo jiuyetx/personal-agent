@@ -37,7 +37,9 @@ func (c convStore) Commit(ctx context.Context, _ string, rev int64, ct *chat.Tur
 	}
 	value := turn{Revision: rev + 1, Question: ct.Question, Answer: ct.Answer}
 	if w, ok := ctx.Value(timelineWriteKey{}).(*timelineWrite); ok {
-		return c.s.(*store).appendTimelineTurn(ctx, c.id, w, value)
+		if appender, ok := c.s.(timelineTurnAppender); ok {
+			return appender.appendTimelineTurn(ctx, c.id, w, value)
+		}
 	}
 	return c.s.appendTurn(ctx, c.owner, c.id, value)
 }
@@ -47,7 +49,7 @@ func (c convStore) Commit(ctx context.Context, _ string, rev int64, ct *chat.Tur
 func snapshotOf(h []turn) chat.Snapshot {
 	snap := chat.Snapshot{History: make([]chat.Turn, 0, len(h))}
 	for _, t := range h {
-		if !isInterestTurn(t) {
+		if !isInterestTurn(t) && !isGreetingTurn(t) {
 			snap.History = append(snap.History, chat.Turn{Question: t.Question, Answer: t.Answer})
 		}
 		snap.Revision = t.Revision

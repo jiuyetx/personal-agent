@@ -822,6 +822,7 @@ type tokenSummary struct {
 	CostCNY                *float64 `json:"cost_cny"`
 	CostComplete           bool     `json:"cost_complete"`
 	EffectiveOutputTokPerS *float64 `json:"effective_output_tok_per_s"`
+	DecodeTokPerS          *float64 `json:"decode_tok_per_s"`
 }
 
 type traceMetricsOverview struct {
@@ -881,17 +882,21 @@ type stageBreakdown struct {
 }
 
 type tierBreakdown struct {
-	Tier          string   `json:"tier"`
-	Calls         int      `json:"calls"`
-	ErrorCount    int      `json:"error_count"`
-	ErrorRate     float64  `json:"error_rate"`
-	P50DurationUS *int64   `json:"p50_duration_us"`
-	P95DurationUS *int64   `json:"p95_duration_us"`
-	P50TTFTUS     *int64   `json:"p50_ttft_us"`
-	P95TTFTUS     *int64   `json:"p95_ttft_us"`
-	FallbackCount int      `json:"fallback_count"`
-	OutputTokens  int      `json:"output_tokens"`
-	CostCNY       *float64 `json:"cost_cny"`
+	Tier            string   `json:"tier"`
+	Calls           int      `json:"calls"`
+	ErrorCount      int      `json:"error_count"`
+	ErrorRate       float64  `json:"error_rate"`
+	P50DurationUS   *int64   `json:"p50_duration_us"`
+	P95DurationUS   *int64   `json:"p95_duration_us"`
+	P50TTFTUS       *int64   `json:"p50_ttft_us"`
+	P95TTFTUS       *int64   `json:"p95_ttft_us"`
+	P95LoadUS       *int64   `json:"p95_load_us,omitempty"`
+	P95PromptEvalUS *int64   `json:"p95_prompt_eval_us,omitempty"`
+	P95EvalUS       *int64   `json:"p95_eval_us,omitempty"`
+	DecodeTokPerS   *float64 `json:"decode_tok_per_s,omitempty"`
+	FallbackCount   int      `json:"fallback_count"`
+	OutputTokens    int      `json:"output_tokens"`
+	CostCNY         *float64 `json:"cost_cny"`
 }
 
 type hopCodeCount struct {
@@ -1096,14 +1101,19 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 	stageMap := make(map[string]*stageAccum)
 
 	type tierAccum struct {
-		calls     int
-		errors    int
-		durations []int64
-		ttfts     []int64
-		fallbacks int
-		outTokens int
-		costSum   float64
-		priced    int
+		calls           int
+		errors          int
+		durations       []int64
+		ttfts           []int64
+		loads           []int64
+		promptEvals     []int64
+		evals           []int64
+		decodeOutTokens int64
+		decodeEvalUS    int64
+		fallbacks       int
+		outTokens       int
+		costSum         float64
+		priced          int
 	}
 	tierMap := make(map[string]*tierAccum)
 
@@ -1147,6 +1157,8 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 		pricedCalls        int
 		actualOutTokens    int64
 		actualOutDurUS     int64
+		decodeOutTokens    int64
+		decodeEvalUS       int64
 	)
 
 	completedRows := make([]trace, 0, len(rows))
@@ -1285,6 +1297,15 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 					ba.ttfts = append(ba.ttfts, c.TTFT)
 				}
 			}
+			if c.LoadUS > 0 {
+				ta.loads = append(ta.loads, c.LoadUS)
+			}
+			if c.PromptEvalUS > 0 {
+				ta.promptEvals = append(ta.promptEvals, c.PromptEvalUS)
+			}
+			if c.EvalUS > 0 {
+				ta.evals = append(ta.evals, c.EvalUS)
+			}
 			if c.Fallback {
 				ta.fallbacks++
 			}
@@ -1300,6 +1321,12 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 					if c.Output > 0 && c.Duration > 0 {
 						actualOutTokens += int64(c.Output)
 						actualOutDurUS += c.Duration
+					}
+					if c.Output > 0 && c.EvalUS > 0 {
+						decodeOutTokens += int64(c.Output)
+						decodeEvalUS += c.EvalUS
+						ta.decodeOutTokens += int64(c.Output)
+						ta.decodeEvalUS += c.EvalUS
 					}
 				}
 				if c.Cost != nil && !math.IsNaN(*c.Cost) && !math.IsInf(*c.Cost, 0) {
@@ -1359,6 +1386,11 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 	if actualOutDurUS > 0 && actualOutTokens > 0 {
 		v := float64(actualOutTokens) / (float64(actualOutDurUS) / 1e6)
 		tokPerS = &v
+	}
+	var decodeTokPerS *float64
+	if decodeEvalUS > 0 && decodeOutTokens > 0 {
+		v := float64(decodeOutTokens) / (float64(decodeEvalUS) / 1e6)
+		decodeTokPerS = &v
 	}
 
 	buckets := make([]traceMetricsBucket, bucketCount)
@@ -1444,6 +1476,9 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 	for name, ta := range tierMap {
 		sort.Slice(ta.durations, func(i, j int) bool { return ta.durations[i] < ta.durations[j] })
 		sort.Slice(ta.ttfts, func(i, j int) bool { return ta.ttfts[i] < ta.ttfts[j] })
+		sort.Slice(ta.loads, func(i, j int) bool { return ta.loads[i] < ta.loads[j] })
+		sort.Slice(ta.promptEvals, func(i, j int) bool { return ta.promptEvals[i] < ta.promptEvals[j] })
+		sort.Slice(ta.evals, func(i, j int) bool { return ta.evals[i] < ta.evals[j] })
 		var rate float64
 		if ta.calls > 0 {
 			rate = float64(ta.errors) / float64(ta.calls)
@@ -1453,18 +1488,27 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 			v := ta.costSum
 			costPtr = &v
 		}
+		var tierDecodeTokPerS *float64
+		if ta.decodeEvalUS > 0 && ta.decodeOutTokens > 0 {
+			v := float64(ta.decodeOutTokens) / (float64(ta.decodeEvalUS) / 1e6)
+			tierDecodeTokPerS = &v
+		}
 		tierList = append(tierList, tierBreakdown{
-			Tier:          name,
-			Calls:         ta.calls,
-			ErrorCount:    ta.errors,
-			ErrorRate:     rate,
-			P50DurationUS: nearestRank(ta.durations, 0.50),
-			P95DurationUS: nearestRank(ta.durations, 0.95),
-			P50TTFTUS:     nearestRank(ta.ttfts, 0.50),
-			P95TTFTUS:     nearestRank(ta.ttfts, 0.95),
-			FallbackCount: ta.fallbacks,
-			OutputTokens:  ta.outTokens,
-			CostCNY:       costPtr,
+			Tier:            name,
+			Calls:           ta.calls,
+			ErrorCount:      ta.errors,
+			ErrorRate:       rate,
+			P50DurationUS:   nearestRank(ta.durations, 0.50),
+			P95DurationUS:   nearestRank(ta.durations, 0.95),
+			P50TTFTUS:       nearestRank(ta.ttfts, 0.50),
+			P95TTFTUS:       nearestRank(ta.ttfts, 0.95),
+			P95LoadUS:       nearestRank(ta.loads, 0.95),
+			P95PromptEvalUS: nearestRank(ta.promptEvals, 0.95),
+			P95EvalUS:       nearestRank(ta.evals, 0.95),
+			DecodeTokPerS:   tierDecodeTokPerS,
+			FallbackCount:   ta.fallbacks,
+			OutputTokens:    ta.outTokens,
+			CostCNY:         costPtr,
 		})
 	}
 	sort.Slice(tierList, func(i, j int) bool {
@@ -1612,6 +1656,7 @@ func computeTraceMetrics(rows []trace, malformed int, q traceQuery, now time.Tim
 				CostCNY:                totalCostPtr,
 				CostComplete:           nonBudgetCalls > 0 && pricedCalls == nonBudgetCalls,
 				EffectiveOutputTokPerS: tokPerS,
+				DecodeTokPerS:          decodeTokPerS,
 			},
 		},
 		Buckets: buckets,

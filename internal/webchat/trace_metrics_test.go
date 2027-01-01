@@ -949,3 +949,60 @@ func TestExpertBlindReviewHardening(t *testing.T) {
 		t.Fatalf("expected 429 busy trace after admission, got %+v err=%v", rows, err)
 	}
 }
+
+func TestTraceMetricsDecodeTokPerSAndLegacyMissing(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	q := traceQuery{Window: "1h", From: now.Add(-time.Hour), To: now.Add(time.Second)}
+
+	// 1) Pure legacy traces without eval_us must return decode_tok_per_s == nil (JSON null), never 0.
+	legacyRows := []trace{{
+		ID: randomID(), Start: now.Add(-5 * time.Minute), Status: 200, Duration: 2_000_000,
+		Calls: []observe.Call{{
+			Tier: "primary", Reason: "context", Duration: 1_800_000, Input: 100, Output: 60, Estimated: false, OK: true,
+		}},
+	}}
+	legacyMetrics := computeTraceMetrics(legacyRows, 0, q, now)
+	if legacyMetrics.Overview.Tokens.DecodeTokPerS != nil {
+		t.Fatalf("expected nil decode_tok_per_s for legacy traces, got %v", *legacyMetrics.Overview.Tokens.DecodeTokPerS)
+	}
+	if len(legacyMetrics.Breakdowns.Tiers) != 1 || legacyMetrics.Breakdowns.Tiers[0].P95LoadUS != nil ||
+		legacyMetrics.Breakdowns.Tiers[0].P95PromptEvalUS != nil || legacyMetrics.Breakdowns.Tiers[0].P95EvalUS != nil ||
+		legacyMetrics.Breakdowns.Tiers[0].DecodeTokPerS != nil {
+		t.Fatalf("legacy traces polluted tier breakdown: %+v", legacyMetrics.Breakdowns.Tiers)
+	}
+
+	// 2) Mixed window: legacy call without eval_us + two new calls with distinct eval_us/output_tokens:
+	//    call A: 25 tok / 0.5s (50.0 tok/s)
+	//    call B: 125 tok / 2.0s (62.5 tok/s)
+	//    Weighted aggregate = (25 + 125) / (0.5 + 2.0) = 60.0 tok/s (NOT arithmetic mean 56.25).
+	//    Legacy call must NOT dilute decode_tok_per_s or fill 0 into P95.
+	mixedRows := append(legacyRows,
+		trace{
+			ID: randomID(), Start: now.Add(-3 * time.Minute), Status: 200, Duration: 1_500_000,
+			Calls: []observe.Call{{
+				Tier: "primary", Reason: "context", Duration: 1_400_000,
+				LoadUS: 100_000, PromptEvalUS: 300_000, EvalUS: 500_000,
+				Input: 200, Output: 25, Estimated: false, OK: true,
+			}},
+		},
+		trace{
+			ID: randomID(), Start: now.Add(-2 * time.Minute), Status: 200, Duration: 3_000_000,
+			Calls: []observe.Call{{
+				Tier: "primary", Reason: "context", Duration: 2_800_000,
+				LoadUS: 250_000, PromptEvalUS: 450_000, EvalUS: 2_000_000,
+				Input: 300, Output: 125, Estimated: false, OK: true,
+			}},
+		},
+	)
+	mixedMetrics := computeTraceMetrics(mixedRows, 0, q, now)
+	if mixedMetrics.Overview.Tokens.DecodeTokPerS == nil || *mixedMetrics.Overview.Tokens.DecodeTokPerS != 60.0 {
+		t.Fatalf("expected weighted decode_tok_per_s=60.0, got %+v", mixedMetrics.Overview.Tokens.DecodeTokPerS)
+	}
+	tier := mixedMetrics.Breakdowns.Tiers[0]
+	if tier.P95LoadUS == nil || *tier.P95LoadUS != 250_000 ||
+		tier.P95PromptEvalUS == nil || *tier.P95PromptEvalUS != 450_000 ||
+		tier.P95EvalUS == nil || *tier.P95EvalUS != 2_000_000 ||
+		tier.DecodeTokPerS == nil || *tier.DecodeTokPerS != 60.0 {
+		t.Fatalf("unexpected mixed tier breakdown: %+v", tier)
+	}
+}

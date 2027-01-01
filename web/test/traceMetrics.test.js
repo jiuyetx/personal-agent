@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildTraceListURL, buildTraceMetricsURL, computeTrendGeometry,
+  buildTraceListURL, buildTraceMetricsURL, callDecodeTokPerS, computeTrendGeometry,
   deriveErrorKind, entryLabel, errorKindLabel, formatPercent,
   formatTokPerS, reasonLabel, sortTraceRows, streamErrorLabel,
   streamLabel, traceTTFT,
@@ -68,6 +68,11 @@ test('allowlisted labels degrade safely and never echo arbitrary text', () => {
   assert.equal(formatPercent(null), '—')
   assert.equal(formatTokPerS(42.34), '42.3 tok/s')
   assert.equal(formatTokPerS(null), '—')
+  assert.equal(callDecodeTokPerS({ output_tokens: 40, eval_us: 500000, estimated: false }), 80)
+  assert.equal(callDecodeTokPerS({ output_tokens: 40, eval_us: 0, estimated: false }), null)
+  assert.equal(callDecodeTokPerS({ output_tokens: 40, estimated: false }), null)
+  assert.equal(callDecodeTokPerS({ output_tokens: 40, eval_us: 500000, estimated: true }), null)
+  assert.equal(callDecodeTokPerS({ output_tokens: 0, eval_us: 500000, estimated: false }), null)
 })
 
 test('deriveErrorKind, traceTTFT and sortTraceRows match backend semantics', () => {

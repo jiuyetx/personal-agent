@@ -100,6 +100,27 @@ func Usage(ctx context.Context, in, out int) {
 	}
 }
 
+const maxOllamaTimingUS = int64(3 * time.Minute / time.Microsecond)
+
+// OllamaTimings records optional Ollama terminal-frame breakdown durations
+// (cold load, prompt prefill, token decode) in microseconds. Non-positive or
+// out-of-range values are ignored so missing legacy data never pollutes stats.
+func OllamaTimings(ctx context.Context, loadUS, promptEvalUS, evalUS int64) {
+	a, _ := ctx.Value(attemptKey{}).(*attempt)
+	if a == nil {
+		return
+	}
+	if loadUS > 0 && loadUS <= maxOllamaTimingUS {
+		a.LoadUS = loadUS
+	}
+	if promptEvalUS > 0 && promptEvalUS <= maxOllamaTimingUS {
+		a.PromptEvalUS = promptEvalUS
+	}
+	if evalUS > 0 && evalUS <= maxOllamaTimingUS {
+		a.EvalUS = evalUS
+	}
+}
+
 func Delta(ctx context.Context, n int) {
 	if a, _ := ctx.Value(attemptKey{}).(*attempt); a != nil && n > 0 {
 		if a.TTFT == 0 {

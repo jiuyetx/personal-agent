@@ -59,8 +59,10 @@ func testServer(t *testing.T, db storage, endpoint string) *server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &server{auth: authn, store: db,
+	s := &server{auth: authn, store: db,
 		model: ollama{client(3 * time.Second), "synthetic", endpoint}, journal: j, active: map[int64]bool{}}
+	t.Cleanup(s.shutdownBG)
+	return s
 }
 
 func signIn(s *server, owner int64) string {

@@ -7,9 +7,6 @@ import (
 	"mime"
 	"net/http"
 	"strings"
-	"time"
-
-	"golang.org/x/net/html"
 )
 
 // These operator-owned routes are the pilot's complete navigation allowlist.
@@ -21,6 +18,9 @@ var workflowPages = map[string]string{
 func readWorkflowPage(ctx context.Context, key string) (workflowArtifact, error) {
 	target, ok := workflowPages[key]
 	if !ok {
+		return workflowArtifact{}, errInvalid
+	}
+	if _, err := validateSafeFetchURL(target); err != nil {
 		return workflowArtifact{}, errInvalid
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -38,68 +38,25 @@ func readWorkflowPage(ctx context.Context, key string) (workflowArtifact, error)
 		return workflowArtifact{}, errors.New("page unavailable")
 	}
 	title, content, err := extractWorkflowPage(response.Body)
-	return workflowArtifact{Title: title, Source: target, Text: content}, err
+	if err != nil {
+		return workflowArtifact{}, err
+	}
+	markTurnTainted(ctx)
+	return workflowArtifact{Title: title, Source: target, Text: content}, nil
 }
 
-var workflowBrowser = client(8 * time.Second)
+var workflowBrowser = &http.Client{
+	Timeout:   webFetchTimeout,
+	Transport: newSafeWebFetchTransport(),
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 func extractWorkflowPage(body io.Reader) (string, string, error) {
-	const limit = 2 << 20
-	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
-	if err != nil || len(raw) > limit {
+	raw, err := io.ReadAll(io.LimitReader(body, webFetchMaxBytes+1))
+	if err != nil || len(raw) > webFetchMaxBytes {
 		return "", "", errors.New("invalid page")
 	}
-	page, err := html.Parse(strings.NewReader(string(raw)))
-	if err != nil {
-		return "", "", err
-	}
-	var title, content string
-	for n := range page.Descendants() {
-		if n.Type != html.ElementNode {
-			continue
-		}
-		switch n.Data {
-		case "title":
-			title = clipRunes(pageText(n, 300), 160)
-		case "main", "article":
-			if content == "" {
-				content = clipRunes(pageText(n, 12000), 3500)
-			}
-		}
-		if title != "" && content != "" {
-			break
-		}
-	}
-	if content == "" {
-		return "", "", errors.New("page has no readable main content")
-	}
-	if title == "" {
-		title = "公开网页"
-	}
-	return title, content, nil
-}
-
-func pageText(root *html.Node, limit int) string {
-	var b strings.Builder
-	var extract func(*html.Node)
-	extract = func(n *html.Node) {
-		if b.Len() >= limit {
-			return
-		}
-		switch n.Data {
-		case "script", "style", "noscript", "nav", "form", "iframe", "template", "svg":
-			if n.Type == html.ElementNode {
-				return
-			}
-		}
-		if n.Type == html.TextNode {
-			b.WriteString(strings.Join(strings.Fields(n.Data), " "))
-			b.WriteByte(' ')
-		}
-		for c := n.FirstChild; c != nil && b.Len() < limit; c = c.NextSibling {
-			extract(c)
-		}
-	}
-	extract(root)
-	return strings.TrimSpace(b.String())
+	return extractSafeHTMLPage(strings.NewReader(string(raw)), 3500, false)
 }

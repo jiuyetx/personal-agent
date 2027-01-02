@@ -27,7 +27,9 @@ const labels = new Map([
   ['received', ['已收到，正在准备处理…']],
   ['thinking', ['正在思考']],
   ['tool', ['正在搜索邮件', '正在读取邮件内容', '正在汇总邮件', '正在查看定时任务',
-    '正在创建定时任务', '正在回忆相关信息', '正在查找历史对话', '正在读取本机信息', '正在处理相关数据']],
+    '正在创建定时任务', '正在回忆相关信息', '正在查找历史对话', '正在读取本机信息', '正在处理相关数据',
+    '正在搜索公开网页', '正在阅读网页正文', '正在查询天气预报', '正在查询节假日信息',
+    '正在查看日历空闲', '正在检索可用工具', '正在执行精算']],
   ['answering', ['正在生成回答']],
 ])
 
@@ -36,10 +38,15 @@ function decodeStatus(raw) {
   if (raw.length > 512 || new TextEncoder().encode(raw).length > 512) return
   let data
   try { data = JSON.parse(raw) } catch { return }
-  const {stage, label, step} = data ?? {}
+  const {stage, label, step, plan_step, plan_total} = data ?? {}
   if (typeof stage !== 'string' || typeof label !== 'string' || label.length > 96 ||
       !labels.get(stage)?.includes(label) || !Number.isSafeInteger(step) ||
       step < 1 || step > 64 || (stage === 'received') !== (step === 1)) return
+  if (plan_step !== undefined || plan_total !== undefined) {
+    if (!Number.isSafeInteger(plan_step) || !Number.isSafeInteger(plan_total) ||
+        plan_step < 1 || plan_total < 1 || plan_total > 6 || plan_step > plan_total) return
+    return {stage, label, step, plan_step, plan_total}
+  }
   return {stage, label, step}
 }
 

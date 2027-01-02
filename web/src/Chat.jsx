@@ -93,9 +93,12 @@ function Waiting({ progress }) {
     return () => clearInterval(timer)
   }, [])
   const seconds = Math.max(0, Math.floor((now - progress.started) / 1000))
+  const planStep = progress.current?.plan_step
+  const planTotal = progress.current?.plan_total
   return <div className="pa-progress">
     <div className="pa-thinking">
       <LoaderCircle aria-hidden="true" className="pa-spin" size={15}/>
+      {planStep && planTotal ? <span className="pa-plan-step">步骤 {planStep}/{planTotal}</span> : null}
       <span role="status">{progress.current?.label ?? '等待回复'}</span>
       <span className="pa-elapsed">{seconds} 秒</span>
       {seconds > 15 && <span>仍在处理中</span>}

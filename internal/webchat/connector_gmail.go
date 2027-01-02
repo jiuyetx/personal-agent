@@ -30,19 +30,27 @@ type mailbox struct {
 	session string
 	rules   []mailRuleRow
 }
+type mailAttachmentMeta struct {
+	ID        string `json:"id"`
+	Filename  string `json:"filename"`
+	MediaType string `json:"media_type"`
+	Size      int64  `json:"size"`
+}
+
 type mailRow struct {
-	ID                     string `json:"id"`
-	From                   string `json:"from"`
-	Subject                string `json:"subject"`
-	Preview                string `json:"preview"`
-	Body                   string `json:"body,omitempty"`
-	ReplyTo                string `json:"reply_to,omitempty"`
-	Received               int64  `json:"received"`
-	Unread                 bool   `json:"unread"`
-	Starred                bool   `json:"starred"`
-	Inbox                  bool   `json:"inbox"`
-	Category               string `json:"category"`
-	Priority               string `json:"priority"`
+	ID                     string               `json:"id"`
+	From                   string               `json:"from"`
+	Subject                string               `json:"subject"`
+	Preview                string               `json:"preview"`
+	Body                   string               `json:"body,omitempty"`
+	ReplyTo                string               `json:"reply_to,omitempty"`
+	Received               int64                `json:"received"`
+	Unread                 bool                 `json:"unread"`
+	Starred                bool                 `json:"starred"`
+	Inbox                  bool                 `json:"inbox"`
+	Category               string               `json:"category"`
+	Priority               string               `json:"priority"`
+	Attachments            []mailAttachmentMeta `json:"attachments,omitempty"`
 	thread, reference      string
 	history                uint64
 	important, promotional bool
@@ -95,8 +103,92 @@ func (b mailbox) get(ctx context.Context, id string, full bool) (mailRow, error)
 		if row.Body == "" {
 			row.Body = "这封邮件没有可显示的正文。"
 		}
+		row.Attachments = collectGmailAttachments(m.Payload)
 	}
 	return row, nil
+}
+
+const maxMailAttachmentsListed = 16
+
+func collectGmailAttachments(part *gmail.MessagePart) []mailAttachmentMeta {
+	var out []mailAttachmentMeta
+	var walk func(*gmail.MessagePart, int)
+	walk = func(p *gmail.MessagePart, depth int) {
+		if p == nil || depth > 16 || len(out) >= maxMailAttachmentsListed {
+			return
+		}
+		if p.Body != nil && p.Body.AttachmentId != "" && validGmailAttachmentID.MatchString(p.Body.AttachmentId) {
+			filename := sanitizeIngestFilename(p.Filename)
+			mediaType := sanitizeIngestMediaType(p.MimeType)
+			if filename != "" || mediaType != "" {
+				out = append(out, mailAttachmentMeta{
+					ID:        p.Body.AttachmentId,
+					Filename:  filename,
+					MediaType: mediaType,
+					Size:      p.Body.Size,
+				})
+			}
+		}
+		for _, child := range p.Parts {
+			walk(child, depth+1)
+		}
+	}
+	walk(part, 0)
+	return out
+}
+
+func (b mailbox) readAttachment(ctx context.Context, messageID, attachmentID string) (extractedAttachment, error) {
+	if !googleMessageID.MatchString(messageID) || !validGmailAttachmentID.MatchString(attachmentID) {
+		return extractedAttachment{}, errInvalid
+	}
+	msg, err := b.api.Users.Messages.Get("me", messageID).Format("full").Context(ctx).Do()
+	if err != nil {
+		return extractedAttachment{}, err
+	}
+	if msg.Id != messageID {
+		return extractedAttachment{}, errModel
+	}
+	var matched *mailAttachmentMeta
+	for _, meta := range collectGmailAttachments(msg.Payload) {
+		if meta.ID == attachmentID {
+			m := meta
+			matched = &m
+			break
+		}
+	}
+	if matched == nil {
+		return extractedAttachment{}, errMissing
+	}
+	if matched.Size < 0 {
+		return extractedAttachment{}, errInvalid
+	}
+	if matched.Size > attachmentMaxRawBytes {
+		return extractedAttachment{}, errAttachmentTooLarge
+	}
+	body, err := b.api.Users.Messages.Attachments.Get("me", messageID, attachmentID).Context(ctx).Do()
+	if err != nil {
+		return extractedAttachment{}, err
+	}
+	if body == nil || body.Data == "" {
+		return extractedAttachment{}, errInvalid
+	}
+	maxEncoded := base64.RawURLEncoding.EncodedLen(attachmentMaxRawBytes) + 64
+	if len(body.Data) > maxEncoded {
+		return extractedAttachment{}, errAttachmentTooLarge
+	}
+	raw, err := decodeGmailBase64(body.Data)
+	if err != nil {
+		return extractedAttachment{}, errInvalid
+	}
+	return extractSafeAttachment(matched.Filename, matched.MediaType, raw)
+}
+
+func decodeGmailBase64(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if raw, err := base64.URLEncoding.DecodeString(s); err == nil {
+		return raw, nil
+	}
+	return base64.RawURLEncoding.DecodeString(s)
 }
 
 func (b mailbox) list(ctx context.Context, in connectorRequest) (mailPage, error) {

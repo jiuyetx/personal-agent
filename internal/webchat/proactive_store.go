@@ -100,11 +100,14 @@ func (s *store) enqueueProactive(ctx context.Context, owner int64, accountID, ep
 	return inserted && err == nil, err
 }
 
-func (s *store) claimProactive(ctx context.Context, limit int) ([]proactiveClaim, error) {
-	if limit < 1 || limit > 16 {
+func (s *store) claimProactive(ctx context.Context, limit int, owners []int64) ([]proactiveClaim, error) {
+	if limit < 1 || limit > 16 || len(owners) > 32 {
 		return nil, errInvalid
 	}
-	rows, err := s.db.Query(ctx, "SELECT owner_id,id,claimed_until FROM webchat.claim_proactive_events($1)", limit)
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(ctx, "SELECT owner_id,id,claimed_until FROM webchat.claim_proactive_events($1,$2)", limit, owners)
 	if err != nil {
 		return nil, err
 	}

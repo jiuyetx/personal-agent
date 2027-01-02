@@ -116,7 +116,7 @@ func TestProactiveStorePostgres(t *testing.T) {
 		grant := newGrant(t, owner, randomID())
 		enqueue(t, owner, grant, "fixture-mail-1", true)
 		enqueue(t, owner, grant, "fixture-mail-1", false)
-		first, err := db.claimProactive(t.Context(), 1)
+		first, err := db.claimProactive(t.Context(), 1, []int64{owner})
 		if err != nil || len(first) != 1 || first[0].OwnerID != owner {
 			t.Fatalf("claim: %v %v", first, err)
 		}
@@ -145,7 +145,7 @@ func TestProactiveStorePostgres(t *testing.T) {
 		enqueue(t, owner, grant, "fixture-mail-2", true)
 		denyUpdate(t, owner, `UPDATE webchat.proactive_events SET status='completed'
 			WHERE owner_id=$1 AND status='pending'`, owner)
-		second, err := db.claimProactive(t.Context(), 1)
+		second, err := db.claimProactive(t.Context(), 1, []int64{owner})
 		if err != nil || len(second) != 1 {
 			t.Fatalf("second claim: %v %v", second, err)
 		}
@@ -211,7 +211,7 @@ func TestProactiveStorePostgres(t *testing.T) {
 		const owner = 9175
 		grant := newGrant(t, owner, randomID())
 		enqueue(t, owner, grant, "recoverable", true)
-		first, err := db.claimProactive(t.Context(), 1)
+		first, err := db.claimProactive(t.Context(), 1, []int64{owner})
 		if err != nil || len(first) != 1 || first[0].OwnerID != owner {
 			t.Fatalf("first: %v %v", first, err)
 		}
@@ -219,7 +219,7 @@ func TestProactiveStorePostgres(t *testing.T) {
 			WHERE owner_id=$1 AND id=$2`, owner, first[0].ID); err != nil {
 			t.Fatal(err)
 		}
-		second, err := db.claimProactive(t.Context(), 1)
+		second, err := db.claimProactive(t.Context(), 1, []int64{owner})
 		if err != nil || len(second) != 1 || second[0].ID != first[0].ID ||
 			!second[0].ClaimedUntil.After(first[0].ClaimedUntil) {
 			t.Fatalf("recovered: %v %v (first %v)", second, err, first)
@@ -240,7 +240,7 @@ func TestProactiveStorePostgres(t *testing.T) {
 			owner := int64(9181 + i)
 			grant := newGrant(t, owner, randomID())
 			enqueue(t, owner, grant, "claimed", true)
-			claims, err := db.claimProactive(t.Context(), 1)
+			claims, err := db.claimProactive(t.Context(), 1, []int64{owner})
 			if err != nil || len(claims) != 1 || claims[0].OwnerID != owner {
 				t.Fatalf("claim: %v %v", claims, err)
 			}
@@ -331,7 +331,7 @@ func TestProactiveStorePostgres(t *testing.T) {
 		for i := 0; i < workers; i++ {
 			wg.Go(func() {
 				<-start
-				claims, err := db.claimProactive(t.Context(), 2)
+				claims, err := db.claimProactive(t.Context(), 2, []int64{owner, other})
 				if err != nil {
 					t.Errorf("claim: %v", err)
 				}
@@ -375,9 +375,92 @@ func TestProactiveStorePostgres(t *testing.T) {
 		if _, err := adminDB.Exec(t.Context(), "UPDATE webchat.proactive_daily_budget SET budget_day=budget_day-1 WHERE owner_id=$1", owner); err != nil {
 			t.Fatal(err)
 		}
-		next, err := db.claimProactive(t.Context(), 1)
+		next, err := db.claimProactive(t.Context(), 1, []int64{owner})
 		if err != nil || len(next) != 1 || next[0].OwnerID != owner {
 			t.Fatalf("prior-day budget blocked a new lease: %v %v", next, err)
+		}
+	})
+	t.Run("OptedOutRowsAreSkippedBeforeBudget", func(t *testing.T) {
+		const disabled, enabled = 9187, 9188
+		disabledGrant := newGrant(t, disabled, randomID())
+		enabledGrant := newGrant(t, enabled, randomID())
+		enqueue(t, disabled, disabledGrant, "expired", true)
+		old, err := db.claimProactive(t.Context(), 1, []int64{disabled})
+		if err != nil || len(old) != 1 {
+			t.Fatalf("create expired lease fixture: %v %v", old, err)
+		}
+		var expired time.Time
+		err = adminDB.QueryRow(t.Context(), `UPDATE webchat.proactive_events SET claimed_until=statement_timestamp()-interval '1 second'
+			WHERE owner_id=$1 AND id=$2 RETURNING claimed_until`, disabled, old[0].ID).Scan(&expired)
+		if err != nil {
+			t.Fatal(err)
+		}
+		enqueue(t, disabled, disabledGrant, "pending", true)
+		enqueue(t, enabled, enabledGrant, "later", true)
+		claims, err := db.claimProactive(t.Context(), 1, []int64{enabled})
+		if err != nil || len(claims) != 1 || claims[0].OwnerID != enabled {
+			t.Fatalf("filter did not find later enabled event: %v %v", claims, err)
+		}
+		var pending, attempts int
+		var lease time.Time
+		err = adminDB.QueryRow(t.Context(), `SELECT
+			(SELECT count(*) FROM webchat.proactive_events WHERE owner_id=$1 AND status='pending'),
+			(SELECT attempts FROM webchat.proactive_daily_budget WHERE owner_id=$1),
+			(SELECT claimed_until FROM webchat.proactive_events WHERE owner_id=$1 AND id=$2 AND status='claimed')`,
+			disabled, old[0].ID).Scan(&pending, &attempts, &lease)
+		if err != nil || pending != 1 || attempts != 1 || !lease.Equal(expired) {
+			t.Fatalf("disabled owner changed: pending %d attempts %d lease %v, err %v", pending, attempts, lease, err)
+		}
+	})
+
+	t.Run("PendingActionAdmissionIsShared", func(t *testing.T) {
+		const owner = 9189
+		insert := func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, `INSERT INTO webchat.actions
+				(owner_id,id,kind,status,summary,payload) VALUES($1,$2,'gmail_reply','pending','fixture',$3)`,
+				owner, randomID(), []byte("fixture"))
+			return err
+		}
+		for i := 1; i < actionPendingLimit; i++ {
+			if err := db.scoped(t.Context(), owner, func(tx pgx.Tx) error { return insert(t.Context(), tx) }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start := make(chan struct{})
+		ready := make(chan struct{}, 2)
+		results := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				results <- db.scoped(t.Context(), owner, func(tx pgx.Tx) error {
+					var count int
+					err := tx.QueryRow(t.Context(), "SELECT count(*) FROM webchat.actions WHERE owner_id=$1 AND status='pending'", owner).Scan(&count)
+					ready <- struct{}{}
+					<-start
+					if err != nil || count != actionPendingLimit-1 {
+						return fmt.Errorf("pre-admission count %d: %v", count, err)
+					}
+					return insert(t.Context(), tx)
+				})
+			}()
+		}
+		<-ready
+		<-ready
+		close(start)
+		var admitted, denied int
+		for i := 0; i < 2; i++ {
+			err := <-results
+			var limit *pgconn.PgError
+			switch {
+			case err == nil:
+				admitted++
+			case errors.As(err, &limit) && limit.Code == "23514" && limit.Message == "pending action limit reached":
+				denied++
+			default:
+				t.Fatalf("unexpected admission error: %v", err)
+			}
+		}
+		if admitted != 1 || denied != 1 {
+			t.Fatalf("concurrent admissions: %d allowed, %d rejected", admitted, denied)
 		}
 	})
 }

@@ -148,6 +148,10 @@ BEGIN
     IF NEW.status <> 'pending' THEN
         RETURN NEW;
     END IF;
+    -- BEFORE triggers run before the action table checks the row's RLS policy.
+    IF NEW.owner_id::text IS DISTINCT FROM nullif(current_setting('webchat.owner_id', true), '') THEN
+        RAISE EXCEPTION 'action owner scope mismatch' USING ERRCODE = '42501';
+    END IF;
     IF TG_OP = 'UPDATE' AND OLD.status = 'pending' AND OLD.owner_id = NEW.owner_id THEN
         RETURN NEW;
     END IF;

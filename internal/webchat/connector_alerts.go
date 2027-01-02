@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +41,7 @@ type mailAlerts struct {
 	Cursor string   `json:"cursor"`
 	IDs    []string `json:"ids"`
 	Reset  bool     `json:"reset"`
+	epoch  string
 }
 
 func (s *server) watchMail(ctx context.Context, r *http.Request, owner int64, in connectorRequest) (any, error) {
@@ -66,6 +68,7 @@ func (s *server) watchMail(ctx context.Context, r *http.Request, owner int64, in
 		}
 		batch := out.(mailAlerts)
 		if in.Action != "watch" || attempt == 3 || batch.Cursor != in.Cursor || batch.Reset || len(batch.IDs) != 0 {
+			s.queueProactiveMail(owner, in.Account, batch)
 			return batch, nil
 		}
 	}
@@ -102,6 +105,9 @@ func (b mailbox) alerts(ctx context.Context, cursor string) (mailAlerts, error) 
 		return mailAlerts{}, errModel
 	}
 	batch := mailAlerts{IDs: []string{}}
+	if b.rec.Account.Mode == "manage" {
+		batch.epoch = b.rec.Epoch
+	}
 	seen := map[string]bool{}
 	last := start
 	for _, row := range h.History {
@@ -139,4 +145,28 @@ func (b mailbox) alerts(ctx context.Context, cursor string) (mailAlerts, error) 
 	}
 	batch.Cursor = strconv.FormatUint(last, 10)
 	return batch, nil
+}
+
+func (s *server) queueProactiveMail(owner int64, accountID string, batch mailAlerts) {
+	st, ok := s.store.(*store)
+	if !ok || s.googleApps == nil || batch.epoch == "" || len(batch.IDs) == 0 ||
+		!slices.Contains(proactiveOwners(), owner) {
+		return
+	}
+	s.startBG(func(ctx context.Context) {
+		enqueueCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		queued := false
+		for _, id := range batch.IDs {
+			created, err := st.enqueueProactive(enqueueCtx, owner, accountID, batch.epoch,
+				proactivePriorityMail, id, proactivePayload{MailID: id})
+			if err != nil {
+				break
+			}
+			queued = queued || created
+		}
+		if queued {
+			s.runProactive(ctx)
+		}
+	})
 }

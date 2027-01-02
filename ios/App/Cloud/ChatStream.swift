@@ -15,6 +15,8 @@ struct ChatStream {
         let stage: Stage
         let label: String
         let step: Int
+        var planStep: Int? = nil
+        var planTotal: Int? = nil
 
         var summary: String {
             if stage == .received { return "接收请求" }
@@ -27,6 +29,10 @@ struct ChatStream {
         var isValid: Bool {
             guard (1...64).contains(step), (stage == .received) == (step == 1),
                   label.utf8.count <= 96 else { return false }
+            if planStep != nil || planTotal != nil {
+                guard let ps = planStep, let pt = planTotal,
+                      (1...6).contains(pt), (1...pt).contains(ps) else { return false }
+            }
             switch stage {
             case .received: return label == "已收到，正在准备处理…"
             case .thinking: return label == "正在思考"
@@ -34,7 +40,10 @@ struct ChatStream {
             case .tool:
                 return ["正在搜索邮件", "正在读取邮件内容", "正在汇总邮件", "正在查看定时任务",
                         "正在创建定时任务", "正在回忆相关信息", "正在查找历史对话",
-                        "正在读取本机信息", "正在处理相关数据"].contains(label)
+                        "正在读取本机信息", "正在处理相关数据",
+                        "正在搜索公开网页", "正在阅读网页正文", "正在查询天气预报",
+                        "正在查询节假日信息", "正在查看日历空闲", "正在检索可用工具",
+                        "正在执行精算"].contains(label)
             }
         }
     }

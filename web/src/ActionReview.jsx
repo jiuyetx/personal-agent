@@ -25,14 +25,19 @@ function approveLabel(kind) {
 export default function ActionReview({ session, onUnauthorized, id, close, onDone }) {
   const dialog = useRef(null)
   const controller = useRef(null)
-  const [action, setAction] = useState(null)
+  const [selected, setSelected] = useState(null)
+  const [loaded, setAction] = useState(null)
+  const [related, setRelated] = useState([])
   const [error, setError] = useState('')
   const [conflicts, setConflicts] = useState(null)
   const [busy, setBusy] = useState(false)
+  const actionId = selected?.root === id ? selected.actionId : id
+  const action = loaded?.id === actionId ? loaded : null
+  const groupSource = /^proactive:[0-9a-f]{32}$/.test(action?.source || '') ? action.source : ''
 
   const load = useCallback(async signal => {
     try {
-      const response = await request('/v1/actions/' + id, session, {signal})
+      const response = await request('/v1/actions/' + actionId, session, {signal})
       const data = await response.json()
       if (!signal.aborted) { setAction(data); setError('') }
     } catch (e) {
@@ -40,25 +45,45 @@ export default function ActionReview({ session, onUnauthorized, id, close, onDon
       if (e.status === 401) onUnauthorized()
       else setError(explain(e))
     }
-  }, [session, id, onUnauthorized])
+  }, [session, actionId, onUnauthorized])
 
   useEffect(() => {
     const node = dialog.current
     node.showModal()
+    return () => { controller.current?.abort(); node.close() }
+  }, [])
+
+  useEffect(() => {
     const ctrl = new AbortController()
+    setAction(null)
+    setError('')
+    setConflicts(null)
     load(ctrl.signal)
-    return () => { ctrl.abort(); controller.current?.abort(); node.close() }
+    return () => ctrl.abort()
   }, [load])
 
+  useEffect(() => {
+    setRelated([])
+    if (!groupSource) return
+    const ctrl = new AbortController()
+    request('/v1/actions', session, {signal:ctrl.signal})
+      .then(response => response.json())
+      .then(items => {
+        if (!ctrl.signal.aborted) setRelated(items.filter(item => item.source === groupSource))
+      })
+      .catch(e => { if (!ctrl.signal.aborted && e.status === 401) onUnauthorized() })
+    return () => ctrl.abort()
+  }, [session, groupSource, onUnauthorized])
+
   async function decide(decision, force = false) {
-    if (controller.current) return
+    if (!action || controller.current) return
     const ctrl = new AbortController()
     controller.current = ctrl
     setBusy(true)
     setError('')
     setConflicts(null)
     try {
-      const response = await request('/v1/actions/' + id, session, {
+      const response = await request('/v1/actions/' + actionId, session, {
         method:'POST', signal:ctrl.signal,
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({action:decision, force}),
@@ -89,6 +114,16 @@ export default function ActionReview({ session, onUnauthorized, id, close, onDon
       <h2 id="pa-action-title">{action?.summary || '操作详情'}</h2>
       <button aria-label="关闭操作详情" onClick={close} autoFocus><X size={18}/></button>
     </div>
+    {related.length > 1 && <nav aria-label="同一事件的草案" className="pa-action-buttons">
+      {related.map(item => <button key={item.id} type="button" disabled={busy}
+        aria-pressed={item.id === actionId}
+        onClick={() => {
+          if (item.id !== actionId) {
+            setAction(null)
+            setSelected({root:id, actionId:item.id})
+          }
+        }}>{item.summary}</button>)}
+    </nav>}
     {!action && !error && <p role="status">正在读取操作…</p>}
     {error && <p className="pa-error" role="alert">{error}</p>}
     {conflicts?.length > 0 && <ul className="pa-conflicts">

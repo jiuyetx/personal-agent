@@ -4,12 +4,192 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"google.golang.org/api/gmail/v1"
+	"google.golang.org/api/option"
 
 	"personal-agent/internal/workflow"
 )
+
+type proactiveMailCursor struct {
+	epoch  string
+	cursor string
+}
+
+func (s *server) wakeProactive() {
+	select {
+	case s.proactiveWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *server) runProactiveDelivery(ctx context.Context, st *store) {
+	// The source scan catches changes while clients are away. The lighter
+	// ticker drains queued drafts and publishes durable timeline updates.
+	scan := time.NewTicker(5 * time.Minute)
+	deliver := time.NewTicker(30 * time.Second)
+	defer scan.Stop()
+	defer deliver.Stop()
+	cursors := make(map[mailWatch]proactiveMailCursor)
+	scanOffset := 0
+	s.wakeProactive()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-scan.C:
+			owners := proactiveOwners()
+			for key := range cursors {
+				if !slices.Contains(owners, key.owner) {
+					delete(cursors, key)
+				}
+			}
+			if len(owners) == 0 {
+				continue
+			}
+			// Rotate the first owner so a busy source cannot consume every scan.
+			scanOffset %= len(owners)
+			owners = append(slices.Clone(owners[scanOffset:]), owners[:scanOffset]...)
+			scanOffset++
+			s.withProactiveSlot(ctx, func(ctx context.Context) {
+				s.scanProactiveSources(ctx, st, owners, cursors)
+			})
+			s.wakeProactive()
+		case <-deliver.C:
+			s.wakeProactive()
+		case <-s.proactiveWake:
+			s.runProactive(ctx)
+			publish, cancel := context.WithTimeout(ctx, 5*time.Second)
+			for _, owner := range proactiveOwners() {
+				_ = st.publishProactiveDrafts(publish, owner)
+			}
+			cancel()
+		}
+	}
+}
+
+func (s *server) scanProactiveSources(ctx context.Context, st *store, owners []int64, cursors map[mailWatch]proactiveMailCursor) {
+	for _, owner := range owners {
+		if ctx.Err() != nil {
+			return
+		}
+		grants, err := st.connectionList(ctx, owner, "")
+		if err != nil {
+			continue
+		}
+		// Drop cursors for removed connections. A replaced grant starts with
+		// its own cursor even when the account ID remains the same.
+		current := make(map[string]bool, len(grants))
+		for _, grant := range grants {
+			if grant.Account.Kind == "gmail" && grant.Account.Mode == "manage" {
+				current[grant.Account.ID] = true
+			}
+		}
+		for key := range cursors {
+			if key.owner == owner && !current[key.account] {
+				delete(cursors, key)
+			}
+		}
+		for _, grant := range grants {
+			if ctx.Err() != nil {
+				return
+			}
+			if grant.Account.Mode != "manage" {
+				continue
+			}
+			sourceCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			switch grant.Account.Kind {
+			case "gmail":
+				key := mailWatch{owner: owner, account: grant.Account.ID}
+				if next, err := s.scanProactiveMail(sourceCtx, st, owner, grant, cursors[key]); err == nil {
+					cursors[key] = next
+				}
+			case "calendar":
+				_ = s.enqueueCalendarConflicts(sourceCtx, owner, grant)
+			}
+			cancel()
+		}
+	}
+}
+
+func (s *server) scanProactiveMail(ctx context.Context, st *store, owner int64, grant grantRecord, cursor proactiveMailCursor) (proactiveMailCursor, error) {
+	grant, err := s.googleApps.refresh(ctx, owner, grant)
+	if err != nil {
+		return cursor, err
+	}
+	api, err := gmail.NewService(ctx, option.WithHTTPClient(s.googleApps.authorized(grant.Token)))
+	if err != nil {
+		return cursor, err
+	}
+	rules, err := st.mailRules(ctx, owner)
+	if err != nil {
+		return cursor, err
+	}
+	box := mailbox{api: api, rec: grant, owner: owner, rules: rules}
+	if cursor.epoch != grant.Epoch {
+		cursor = proactiveMailCursor{epoch: grant.Epoch}
+	}
+	batch, err := box.alerts(ctx, cursor.cursor)
+	if err != nil {
+		return cursor, err
+	}
+	if cursor.cursor == "" || batch.Reset {
+		page, err := box.list(ctx, connectorRequest{Query: "in:inbox is:unread newer_than:2d"})
+		if err != nil {
+			return cursor, err
+		}
+		for _, row := range page.Items {
+			if row.Inbox && row.Unread && row.Priority == "高" {
+				batch.IDs = append(batch.IDs, row.ID)
+			}
+		}
+	}
+	for _, id := range batch.IDs {
+		if _, err := st.enqueueProactive(ctx, owner, grant.Account.ID, grant.Epoch,
+			proactivePriorityMail, id, proactivePayload{MailID: id}); err != nil {
+			return cursor, err
+		}
+	}
+	cursor.cursor = batch.Cursor
+	return cursor, nil
+}
+
+func (s *store) publishProactiveDrafts(ctx context.Context, owner int64) error {
+	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id,source FROM webchat.actions
+			WHERE owner_id=$1 AND status='pending' AND tainted AND source LIKE $2
+			ORDER BY created_at,id LIMIT $3 FOR SHARE`, owner, proactiveActionPrefix+"%", actionPendingLimit)
+		if err != nil {
+			return err
+		}
+		type draft struct{ id, source string }
+		drafts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (draft, error) {
+			var item draft
+			err := row.Scan(&item.id, &item.source)
+			return item, err
+		})
+		if err != nil {
+			return err
+		}
+		seen := make(map[string]bool)
+		for _, item := range drafts {
+			if !validID.MatchString(strings.TrimPrefix(item.source, proactiveActionPrefix)) || seen[item.source] {
+				continue
+			}
+			seen[item.source] = true
+			event := agentEvent{Outcome: "pending", Title: "有待审草案", Detail: "请核对内容后再决定是否批准。",
+				Target: item.id, TargetKind: "action"}
+			if err := s.recordAgentEvent(ctx, tx, owner, eventID("proactive_draft", item.source), true, true, event); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
 // A receipt has its own stable timeline ID. The work card stays at creation
 // time, while each finished attempt can be opened from its notification.

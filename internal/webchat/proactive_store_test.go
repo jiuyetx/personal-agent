@@ -235,6 +235,86 @@ func TestProactiveStorePostgres(t *testing.T) {
 		}
 	})
 
+	for i, change := range []string{"Reauthorize", "Disconnect"} {
+		t.Run(change, func(t *testing.T) {
+			owner := int64(9181 + i)
+			grant := newGrant(t, owner, randomID())
+			enqueue(t, owner, grant, "claimed", true)
+			claims, err := db.claimProactive(t.Context(), 1)
+			if err != nil || len(claims) != 1 || claims[0].OwnerID != owner {
+				t.Fatalf("claim: %v %v", claims, err)
+			}
+			enqueue(t, owner, grant, "pending", true)
+			actionID := randomID()
+			sealed, err := db.actionSeal(owner, actionID, actionPayload{Account: grant.Account.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.actionCreateTainted(t.Context(), owner, actionID, "gmail_reply", "fixture",
+				proactiveActionPrefix+claims[0].ID, sealed, true); err != nil {
+				t.Fatal(err)
+			}
+			currentGrant := func() grantRecord {
+				t.Helper()
+				rows, err := db.connectionList(t.Context(), owner, grant.Account.ID)
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("load grant: %d rows, %v", len(rows), err)
+				}
+				return rows[0]
+			}
+			stale := currentGrant()
+			refresh := stale
+			refresh.Token = &oauth2.Token{AccessToken: "refreshed fixture"}
+			if err := db.saveConnection(t.Context(), owner, refresh); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.deleteConnection(t.Context(), owner, stale); !errors.Is(err, errConflict) {
+				t.Fatalf("stale disconnect: %v", err)
+			}
+			if _, err := db.loadProactiveClaim(t.Context(), claims[0]); err != nil {
+				t.Fatalf("refresh or stale disconnect revoked a live claim: %v", err)
+			}
+			before, _, _, err := db.actionGet(t.Context(), owner, actionID)
+			if err != nil || before.Status != "pending" {
+				t.Fatalf("refresh or stale disconnect changed the draft: %q %v", before.Status, err)
+			}
+			var pending int
+			err = adminDB.QueryRow(t.Context(), `SELECT count(*) FROM webchat.proactive_events
+				WHERE owner_id=$1 AND account_id=$2 AND status='pending'`, owner, grant.Account.ID).Scan(&pending)
+			if err != nil || pending != 1 {
+				t.Fatalf("refresh or stale disconnect left %d pending events: %v", pending, err)
+			}
+			switch change {
+			case "Reauthorize":
+				replacement := newGrant(t, owner, grant.Account.ID)
+				if currentGrant().Epoch != replacement.Epoch {
+					t.Fatal("replacement grant did not commit")
+				}
+			case "Disconnect":
+				if err := db.deleteConnection(t.Context(), owner, currentGrant()); err != nil {
+					t.Fatal(err)
+				}
+				rows, err := db.connectionList(t.Context(), owner, grant.Account.ID)
+				if err != nil || len(rows) != 0 {
+					t.Fatalf("disconnect left %d rows: %v", len(rows), err)
+				}
+			}
+			if _, err := db.loadProactiveClaim(t.Context(), claims[0]); !errors.Is(err, errConflict) {
+				t.Fatalf("retired grant still has a live claim: %v", err)
+			}
+			got, _, _, err := db.actionGet(t.Context(), owner, actionID)
+			if err != nil || got.Status != "cancelled" {
+				t.Fatalf("associated action status=%q err=%v", got.Status, err)
+			}
+			var revoked int
+			err = adminDB.QueryRow(t.Context(), `SELECT count(*) FROM webchat.proactive_events
+				WHERE owner_id=$1 AND account_id=$2 AND status='revoked'`, owner, grant.Account.ID).Scan(&revoked)
+			if err != nil || revoked != 2 {
+				t.Fatalf("revoked events = %d, %v", revoked, err)
+			}
+		})
+	}
+
 	t.Run("ConcurrentDailyBudgetAndRLS", func(t *testing.T) {
 		const owner, other = 9172, 9173
 		grant := newGrant(t, owner, randomID())

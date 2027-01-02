@@ -161,12 +161,23 @@ func TestPlanStorePostgresRoundTripAndRLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close(ctx)
-	_, _ = admin.Exec(ctx, "CREATE ROLE pa_webchat LOGIN")
+	var roleExists bool
+	_ = admin.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='pa_webchat')").Scan(&roleExists)
+	if !roleExists {
+		if _, err := admin.Exec(ctx, "CREATE ROLE pa_webchat LOGIN"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_, _ = admin.Exec(ctx, "DROP DATABASE IF EXISTS pa_webchat_plan")
 	if _, err := admin.Exec(ctx, "CREATE DATABASE pa_webchat_plan"); err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Exec(context.Background(), "DROP DATABASE IF EXISTS pa_webchat_plan")
+	defer func() {
+		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS pa_webchat_plan")
+		if !roleExists {
+			_, _ = admin.Exec(context.Background(), "DROP ROLE IF EXISTS pa_webchat")
+		}
+	}()
 
 	adminDB, err := pgx.Connect(ctx, dsn+"user=postgres dbname=pa_webchat_plan")
 	if err != nil {

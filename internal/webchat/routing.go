@@ -192,11 +192,14 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 	connectorQuery := s.tools && s.store != nil && device && (mailQuery || (events != nil && mayNeedDevice(q)))
 	knowledgeQuery := s.tools && mayNeedKnowledge(q) && len(s.knowledgeTools(owner)) > 0
 	_, scheduled := ctx.Value(scheduledExecutionKey{}).(scheduledExecution)
-	delegation := s.tools && s.store != nil && (scheduled || workQuestion(q) || mayDelegate(q) || memoryChangeRequested(q) || memoryRecallRequested(q))
+	planCandidate := classifyDelegation(q)
+	delegation := s.tools && s.store != nil && (scheduled || workQuestion(q) || mayDelegate(q) || memoryChangeRequested(q) || memoryRecallRequested(q) || planCandidate.ShouldPlan)
 	current, _ := ctx.Value(timelineWriteKey{}).(*timelineWrite)
 	upcoming := current != nil && current.autonomy && upcomingPersonal.MatchString(strings.ToLower(q))
 	fast := !verifyCalendar && !upcoming && !connectorQuery && !knowledgeQuery && !delegation && s.fast != "" && s.fast != s.model.model && observe.Fast(reason)
-	if fast {
+	// Fast-path 0 DB query guard: when fast == true && (w == nil || w.choice == nil),
+	// never query chat_plans so fast-tier latency has zero regression.
+	if fast && (current == nil || current.choice == nil) {
 		answer, e := attempt("fast", s.fast, false)
 		if e == nil || emitted || ctx.Err() != nil || !errors.Is(e, errModel) {
 			return answer, e
@@ -207,7 +210,11 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 	// endpoint rejects the tool protocol (old relay, unsupported model), fall
 	// back to the one-shot path.
 	w, inTimeline := ctx.Value(timelineWriteKey{}).(*timelineWrite)
-	if s.tools && s.store != nil && (!inTimeline || w.choice == nil && w.followupEvent == "") {
+	resumedPlan := s.tryResumeClarificationPlan(ctx, owner, conv, q, w)
+	if resumedPlan != nil {
+		ctx = context.WithValue(ctx, activePlanKey{}, resumedPlan)
+	}
+	if s.tools && s.store != nil && (!inTimeline || (w.choice == nil && w.followupEvent == "") || resumedPlan != nil) {
 		answer, alreadyEmitted, e := s.inferTools(ctx, t, owner, h, memories, q, conv, reason, emit, events, device)
 		if e == nil {
 			if emit != nil && !alreadyEmitted {
@@ -218,11 +225,62 @@ func (s *server) infer(ctx context.Context, t *trace, owner int64, h []chat.Turn
 			return answer, nil
 		}
 		// Never fall back after partial output has already reached the client.
-		if emitted || connectorQuery || knowledgeQuery || delegation || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
+		if emitted || connectorQuery || knowledgeQuery || delegation || resumedPlan != nil || ctx.Err() != nil || (!errors.Is(e, errModel) && !errors.Is(e, chat.ErrToolLoop)) {
 			return "", e
 		}
 	}
 	return attempt("primary", s.model.model, fast)
+}
+
+type activePlanKey struct{}
+
+// tryResumeClarificationPlan loads an awaiting_clarification plan ONLY when
+// the user clicked a suggestion choice (w.choice != nil, not Refresh, no
+// followupEvent) and the stored plan matches w.choice.Revision and is unexpired.
+func (s *server) tryResumeClarificationPlan(ctx context.Context, owner int64, conv, q string, w *timelineWrite) *chatPlan {
+	if plannerDisabled() || w == nil || w.choice == nil || w.choice.Refresh || w.followupEvent != "" {
+		return nil
+	}
+	ps, ok := s.store.(planStore)
+	if !ok {
+		return nil
+	}
+	plan, err := ps.planLoad(ctx, owner, conv)
+	if err != nil || !plan.canResumeClarification(w.choice.Revision, time.Now().UTC()) {
+		return nil
+	}
+	if plan.Payload.ResolvedParams == nil {
+		plan.Payload.ResolvedParams = make(map[string]string)
+	}
+	choiceText := strings.TrimSpace(q)
+	if choiceText != "" {
+		plan.Payload.ResolvedParams["clarification"] = clipRunes(choiceText, 120)
+	}
+	for _, idx := range w.choice.Options {
+		pos := idx - 1
+		if pos >= 0 && pos < len(plan.Payload.ClarifyOptions) {
+			opt := plan.Payload.ClarifyOptions[pos]
+			for k, v := range opt.Params {
+				plan.Payload.ResolvedParams[k] = v
+			}
+			if choiceText == "" && opt.Label != "" {
+				plan.Payload.ResolvedParams["clarification"] = opt.Label
+			}
+		}
+	}
+	if choiceText != "" {
+		for _, opt := range plan.Payload.ClarifyOptions {
+			if opt.Label == choiceText || opt.ChoiceID == choiceText {
+				for k, v := range opt.Params {
+					plan.Payload.ResolvedParams[k] = v
+				}
+				break
+			}
+		}
+	}
+	plan.Status = planStatusActive
+	advancePlanProgress(&plan, false)
+	return &plan
 }
 
 const toolDraftHoldRunes = 32
@@ -426,7 +484,25 @@ func (g *toolStreamGate) onChunk(chunk string) error {
 // Every round is a separate bounded upstream call; the agent feeds tool
 // results back until the model produces a final answer.
 func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat.Turn, memories []string, q, conv, reason string, emit func(string) error, events func(string, any) error, device bool) (string, bool, error) {
-	base := withExtras(promptMessages(h, q, memories, false), chatExtras(ctx))
+	extras := slices.Clone(chatExtras(ctx))
+	activePlan, _ := ctx.Value(activePlanKey{}).(*chatPlan)
+	if activePlan == nil {
+		if dp := classifyDelegation(q); dp.ShouldPlan {
+			activePlan = &chatPlan{
+				OwnerID:        owner,
+				ConversationID: conv,
+				Status:         planStatusActive,
+				SourceRevision: int64(len(h) + 1),
+				Payload:        dp.Payload,
+			}
+		}
+	}
+	if activePlan != nil {
+		if block := plannerContextBlock(*activePlan); block != "" {
+			extras = append(extras, block)
+		}
+	}
+	base := withExtras(promptMessages(h, q, memories, false), extras)
 	_, background := ctx.Value(scheduledExecutionKey{}).(scheduledExecution)
 	base[0].Content = chat.WebchatAgentPrompt(time.Now(), background)
 	var tools []chat.Tool
@@ -538,8 +614,22 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 		return reply, err
 	}
 	agent := &chat.Agent{Chat: chat.ToolChatFunc(round), Tools: tools}
-	if progress := progressFor(ctx); progress != nil {
+	progress := progressFor(ctx)
+	if progress != nil {
+		if activePlan != nil {
+			step, total := planProgressNumbers(activePlan)
+			progress.setPlan(step, total)
+		}
 		agent.OnToolStart = func(name string) { progress.report("tool", name) }
+	}
+	if activePlan != nil {
+		agent.OnRoundComplete = func(_ int, _ []chat.ToolResult, stalled bool) {
+			advancePlanProgress(activePlan, stalled)
+			if progress != nil {
+				step, total := planProgressNumbers(activePlan)
+				progress.setPlan(step, total)
+			}
+		}
 	}
 	var answer string
 	err := t.step("tools.loop", func() error {
@@ -625,6 +715,16 @@ func (s *server) inferTools(ctx context.Context, t *trace, owner int64, h []chat
 				emittedGate.emitted.WriteString(tail)
 			}
 			answer = emittedGate.emitted.String()
+		}
+	}
+	if ctx.Err() == nil && activePlan != nil && len(h) > 0 {
+		if ps, ok := s.store.(planStore); ok {
+			activePlan.Status = planStatusDone
+			if activePlan.Payload.StallCount >= chat.DefaultMaxStallRounds {
+				activePlan.Status = planStatusHalted
+				activePlan.Payload.HaltReason = "stalled"
+			}
+			_ = ps.planSave(ctx, *activePlan)
 		}
 	}
 	if ctx.Err() == nil && device && events != nil {

@@ -2,8 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -560,5 +566,121 @@ func TestRelayToolCallingStreamAndLegacyCompat(t *testing.T) {
 				t.Fatalf("X-Pa-Ollama-Trace trailer missing or bad: %q (%+v)", resp.Trailer.Get(modeltrace.OllamaTrailer), ollamaTrace)
 			}
 		})
+	}
+}
+
+func makeTestPNG(t *testing.T, w, h int) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	img.Set(0, 0, color.RGBA{R: 120, G: 180, B: 220, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func makeTestJPEG(t *testing.T, w, h int) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	img.Set(0, 0, color.RGBA{R: 200, G: 100, B: 50, A: 255})
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestRelayVisionGatingLimitsAndReadDeadline(t *testing.T) {
+	const visionModel = "qwen2.5vl:7b"
+	pngB64 := makeTestPNG(t, 16, 16)
+	jpgB64 := makeTestJPEG(t, 16, 16)
+
+	buildVisionBody := func(model string, imgs []string) string {
+		imgsJSON, _ := json.Marshal(imgs)
+		return fmt.Sprintf(`{"model":%q,"messages":[{"role":"system","content":%s},{"role":"user","content":"Describe this chart.","images":%s}],"stream":false,"think":false,"options":{"num_predict":2048}}`,
+			model, mustJSON(systemPrompt), string(imgsJSON))
+	}
+
+	// 1. Default-off (WEBCHAT_VISION_MODEL unset): images are rejected.
+	t.Setenv("WEBCHAT_VISION_MODEL", "")
+	pOff := newRelay(sampleModel)
+	pOff.client.Transport = roundTrip(func(*http.Request) (*http.Response, error) {
+		t.Fatal("upstream must not be called when vision is disabled")
+		return nil, nil
+	})
+	if w := invoke(pOff, "POST", "/api/chat", buildVisionBody(sampleModel, []string{pngB64})); w.Code != 400 {
+		t.Fatalf("expected 400 when vision disabled, got %d", w.Code)
+	}
+
+	// 2. Enabled vision model accepts 1 or 2 valid PNG/JPEG images on last user message.
+	t.Setenv("WEBCHAT_VISION_MODEL", visionModel)
+	pOn := newRelay(sampleModel)
+	var gotUpstream input
+	pOn.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if err := json.NewDecoder(r.Body).Decode(&gotUpstream); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(strings.NewReader(`{"message":{"role":"assistant","content":"A bar chart."},"done":true}`)),
+		}, nil
+	})
+	if w := invoke(pOn, "POST", "/api/chat", buildVisionBody(visionModel, []string{pngB64, jpgB64})); w.Code != 200 {
+		t.Fatalf("expected 200 for 2 valid images, got %d (%s)", w.Code, w.Header().Get(modeltrace.RelayHeader))
+	}
+	if len(gotUpstream.Messages) != 2 || len(gotUpstream.Messages[1].Images) != 2 {
+		t.Fatalf("vision images not forwarded: %+v", gotUpstream.Messages)
+	}
+
+	// 3. Enforce all negative vision boundaries.
+	oversizePNG := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, make([]byte, visionMaxImageSize)...)
+	oversizeB64 := base64.StdEncoding.EncodeToString(oversizePNG)
+	notImageB64 := base64.StdEncoding.EncodeToString([]byte("<svg>alert(1)</svg>"))
+
+	badCases := map[string]string{
+		"wrong-model":     buildVisionBody(sampleModel, []string{pngB64}),
+		"empty-images":    buildVisionBody(visionModel, []string{}),
+		"three-images":    buildVisionBody(visionModel, []string{pngB64, jpgB64, pngB64}),
+		"non-png-jpeg":    buildVisionBody(visionModel, []string{notImageB64}),
+		"over-1mb-image":  buildVisionBody(visionModel, []string{oversizeB64}),
+		"non-last-user":   fmt.Sprintf(`{"model":%q,"messages":[{"role":"system","content":%s},{"role":"user","content":"first","images":[%q]},{"role":"assistant","content":"ok"},{"role":"user","content":"second"}],"stream":false,"think":false,"options":{"num_predict":2048}}`, visionModel, mustJSON(systemPrompt), pngB64),
+		"text-over-384kb": strings.Repeat(" ", defaultBodyLimit+10) + sample(false),
+	}
+	for name, body := range badCases {
+		t.Run(name, func(t *testing.T) {
+			if w := invoke(pOn, "POST", "/api/chat", body); w.Code != 400 {
+				t.Fatalf("%s: status = %d, want 400", name, w.Code)
+			}
+		})
+	}
+
+	// 4. Local SetReadDeadline extends tight http.Server.ReadTimeout for vision uploads.
+	srv := httptest.NewUnstartedServer(pOn)
+	srv.Config.ReadTimeout = 120 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	payload := buildVisionBody(visionModel, []string{pngB64})
+	pr, pw := io.Pipe()
+	go func() {
+		defer pw.Close()
+		mid := len(payload) / 2
+		_, _ = pw.Write([]byte(payload[:mid]))
+		time.Sleep(240 * time.Millisecond)
+		_, _ = pw.Write([]byte(payload[mid:]))
+	}()
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/chat", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("slow vision upload failed despite SetReadDeadline: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("slow vision upload status = %d, want 200", resp.StatusCode)
 	}
 }

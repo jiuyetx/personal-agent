@@ -4,8 +4,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"log"
 	"mime"
@@ -20,10 +24,16 @@ import (
 )
 
 const (
-	address      = "127.0.0.1:11439"
-	upstream     = "http://127.0.0.1:11434/api/chat"
-	systemPrompt = chat.WebchatPlainPrompt
-	maxTools     = 32
+	address            = "127.0.0.1:11439"
+	upstream           = "http://127.0.0.1:11434/api/chat"
+	systemPrompt       = chat.WebchatPlainPrompt
+	maxTools           = 32
+	defaultBodyLimit   = 384 << 10
+	visionBodyLimit    = 4 << 20
+	visionReadDeadline = 30 * time.Second
+	visionMaxImages    = 2
+	visionMaxImageSize = 1 << 20 // 1 MiB decoded per image
+	visionMaxImageDim  = 4096
 )
 
 func main() {
@@ -43,6 +53,7 @@ func main() {
 
 type relay struct {
 	fast   string
+	vision string
 	model  string
 	client *http.Client
 	slots  chan struct{}
@@ -50,7 +61,10 @@ type relay struct {
 
 func newRelay(model string) *relay {
 	return &relay{
-		model: model, fast: strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")), slots: make(chan struct{}, 2),
+		model:  model,
+		fast:   strings.TrimSpace(os.Getenv("WEBCHAT_FAST_MODEL")),
+		vision: strings.TrimSpace(os.Getenv("WEBCHAT_VISION_MODEL")),
+		slots:  make(chan struct{}, 2),
 		client: &http.Client{
 			Timeout:       88 * time.Second,
 			Transport:     &http.Transport{DisableCompression: true, IdleConnTimeout: time.Minute},
@@ -82,6 +96,7 @@ type toolSpec struct {
 type message struct {
 	Role      string     `json:"role"`
 	Content   string     `json:"content"`
+	Images    []string   `json:"images,omitempty"`
 	ToolCalls []toolCall `json:"tool_calls,omitempty"`
 	ToolName  string     `json:"tool_name,omitempty"`
 }
@@ -239,7 +254,45 @@ func toolMessage(raw json.RawMessage, m *message, size *int) bool {
 	return false
 }
 
+func validVisionImages(images []string) bool {
+	if len(images) == 0 || len(images) > visionMaxImages {
+		return false
+	}
+	maxEncoded := base64.StdEncoding.EncodedLen(visionMaxImageSize) + 16
+	for _, img := range images {
+		if img == "" || len(img) > maxEncoded {
+			return false
+		}
+		raw, err := base64.StdEncoding.DecodeString(img)
+		if err != nil || len(raw) == 0 || len(raw) > visionMaxImageSize {
+			return false
+		}
+		isPNG := len(raw) >= 8 && bytes.Equal(raw[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+		isJPEG := len(raw) >= 3 && raw[0] == 0xff && raw[1] == 0xd8 && raw[2] == 0xff
+		if !isPNG && !isJPEG {
+			return false
+		}
+		cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+		if err != nil || (format != "png" && format != "jpeg") ||
+			cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > visionMaxImageDim || cfg.Height > visionMaxImageDim {
+			return false
+		}
+	}
+	return true
+}
+
 func (in *input) rejection(raw []byte, model string, fast ...string) string {
+	return in.rejectionWithVision(raw, model, firstString(fast), "")
+}
+
+func firstString(s []string) string {
+	if len(s) == 1 {
+		return s[0]
+	}
+	return ""
+}
+
+func (in *input) rejectionWithVision(raw []byte, model, fast, vision string) string {
 	var options json.RawMessage
 	var messages []json.RawMessage
 	var toolsRaw []json.RawMessage
@@ -247,7 +300,8 @@ func (in *input) rejection(raw []byte, model string, fast ...string) string {
 	if !objectOpt(raw, map[string]any{"model": &in.Model, "messages": &messages, "stream": &in.Stream, "think": &in.Think, "options": &options}, optional) {
 		return "schema"
 	}
-	if in.Model != model && (len(fast) != 1 || fast[0] == "" || in.Model != fast[0]) {
+	isVisionModel := vision != "" && in.Model == vision
+	if in.Model != model && (fast == "" || in.Model != fast) && !isVisionModel {
 		return "model_denied"
 	}
 	if in.Think || !object(options, map[string]any{"num_predict": &in.Options.NumPredict}) || in.Options.NumPredict != 2048 {
@@ -298,6 +352,7 @@ func (in *input) rejection(raw []byte, model string, fast ...string) string {
 	history := 0
 	exchange := false
 	pendingTool := ""
+	hasImages := false
 	for i, rawMessage := range messages[start:] {
 		var m message
 		if toolMode {
@@ -320,8 +375,23 @@ func (in *input) rejection(raw []byte, model string, fast ...string) string {
 				pendingTool = m.ToolCalls[0].Function.Name
 			}
 		} else {
-			if !object(rawMessage, map[string]any{"role": &m.Role, "content": &m.Content}) || strings.TrimSpace(m.Content) == "" {
-				return "messages"
+			if i == n-1 && isVisionModel {
+				var images []string
+				msgOpt := map[string]any{"images": &images}
+				if !objectOpt(rawMessage, map[string]any{"role": &m.Role, "content": &m.Content}, msgOpt) || strings.TrimSpace(m.Content) == "" {
+					return "messages"
+				}
+				if _, missingImages := msgOpt["images"]; !missingImages {
+					if m.Role != "user" || !validVisionImages(images) {
+						return "images"
+					}
+					m.Images = images
+					hasImages = true
+				}
+			} else {
+				if !object(rawMessage, map[string]any{"role": &m.Role, "content": &m.Content}) || strings.TrimSpace(m.Content) == "" {
+					return "messages"
+				}
 			}
 			if i%2 == 0 && (m.Role != "user" || len(m.Content) > 8192) || i%2 != 0 && m.Role != "assistant" {
 				return "messages"
@@ -334,6 +404,9 @@ func (in *input) rejection(raw []byte, model string, fast ...string) string {
 	}
 	if pendingTool != "" || toolMode && !offered && !exchange {
 		return "messages"
+	}
+	if len(raw) > defaultBodyLimit && !hasImages {
+		return "body_limit"
 	}
 	budget := 32 << 10
 	if toolMode {
@@ -368,7 +441,12 @@ func (p *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusTooManyRequests, "busy")
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 384<<10))
+	bodyLimit := int64(defaultBodyLimit)
+	if p.vision != "" {
+		bodyLimit = visionBodyLimit
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(visionReadDeadline))
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, bodyLimit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		reason := "body_read"
@@ -379,7 +457,7 @@ func (p *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in input
-	if reason := in.rejection(raw, p.model, p.fast); reason != "" {
+	if reason := in.rejectionWithVision(raw, p.model, p.fast, p.vision); reason != "" {
 		reject(http.StatusBadRequest, reason)
 		return
 	}

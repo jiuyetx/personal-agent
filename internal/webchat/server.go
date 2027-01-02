@@ -69,7 +69,8 @@ type server struct {
 
 	// workflowWake receives non-blocking nudges whenever a workflow is created,
 	// resumed, retried, or yields after hitting the per-cycle step cap.
-	workflowWake chan struct{}
+	workflowWake  chan struct{}
+	proactiveWake chan struct{}
 
 	// Bounded background workers for async follow-up suggestions and rolling
 	// context summaries. Share one slot so background work never saturates
@@ -220,6 +221,10 @@ func Open(ctx context.Context, c Config) (http.Handler, func(), error) {
 		// Open's context only covers startup. Stop the workers before closing
 		// the pool, including when a page or a model call is in flight.
 		stopDigest = s.startDigestWorker(db)
+	}
+	if s.googleApps != nil && len(proactiveOwners()) != 0 {
+		s.proactiveWake = make(chan struct{}, 1)
+		s.startBG(func(ctx context.Context) { s.runProactiveDelivery(ctx, db) })
 	}
 	// Each queue has its own cadence and cannot overlap itself. Cancel
 	// all queues before waiting so a slow worker never prolongs other jobs.

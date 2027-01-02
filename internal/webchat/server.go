@@ -316,6 +316,8 @@ func (s *server) routes() http.Handler {
 		"GET /v1/workflows", "POST /v1/workflows", "GET /v1/workflows/{id}", "POST /v1/workflows/{id}", "GET /v1/workflow-metrics")
 	register(5*time.Second, 32<<10, s.knowledgeAPI,
 		"GET /v1/knowledge", "POST /v1/knowledge", "GET /v1/knowledge/{id}", "DELETE /v1/knowledge/{id}")
+	register(60*time.Second, 4<<20, s.ingestAPI, "POST /v1/ingest")
+	register(8*time.Second, 0, s.ingestAPI, "GET /v1/ingest", "GET /v1/ingest/{id}", "DELETE /v1/ingest/{id}")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		privateHeaders(w)
 		mux.ServeHTTP(w, r)
@@ -401,7 +403,11 @@ func (s *server) withStore(timeout time.Duration, limit int64, handle storeHandl
 			reply(w, 503, nil)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		baseCtx := r.Context()
+		if limit > 32<<10 {
+			baseCtx = withIngestResponseWriter(baseCtx, w)
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, timeout)
 		defer cancel()
 		if limit > 0 {
 			r.Body = http.MaxBytesReader(w, r.Body, limit)

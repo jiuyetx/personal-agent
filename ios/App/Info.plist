@@ -22,6 +22,9 @@
     </dict><dict>
         <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).agent</string>
         <key>CFBundleURLSchemes</key><array><string>personalagent</string></array>
+    </dict><dict>
+        <key>CFBundleURLName</key><string>$(PRODUCT_BUNDLE_IDENTIFIER).ingest</string>
+        <key>CFBundleURLSchemes</key><array><string>personalagent-ingest</string></array>
     </dict></array>
     <key>UIBackgroundModes</key>
     <array><string>fetch</string></array>

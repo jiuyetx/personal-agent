@@ -40,6 +40,7 @@ var concurrentReadOnlyTools = map[string]bool{
 	"personal_task_list":  true,
 	"work_search":         true,
 	"work_result":         true,
+	"tool_discover":       true,
 }
 
 func markConcurrentReadOnly(tools []chat.Tool) {
@@ -243,7 +244,7 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 	}
 	if s.googleApps != nil {
 		tools = append(tools, s.googleTools(owner, ios)...)
-		tools = append(tools, s.actionTools(owner, conversation)...)
 	}
+	tools = append(tools, s.actionTools(owner, conversation)...)
 	return tools
 }

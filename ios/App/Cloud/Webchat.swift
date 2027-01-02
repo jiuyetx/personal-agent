@@ -168,6 +168,7 @@ struct ActionReceipt: Decodable, Sendable {
     let detail: String?
     let error: String?
     let conflicts: [String]?
+    let clientClaimToken: String?
 }
 
 struct PendingAction: Decodable, Identifiable, Sendable {
@@ -176,6 +177,7 @@ struct PendingAction: Decodable, Identifiable, Sendable {
     let status: String
     let summary: String
     let source: String
+    let tainted: Bool?
     let createdAt: Int64
     let decidedAt: Int64?
     let receipt: ActionReceipt?
@@ -185,8 +187,8 @@ struct PendingAction: Decodable, Identifiable, Sendable {
 }
 
 struct ActionPreview: Decodable, Sendable {
-    let account: String
-    let to, subject, body, title, start, end, messageId, mailAction: String?
+    let account: String?
+    let to, subject, body, eventId, title, start, end, reminderList, dueAt, notes, messageId, mailAction: String?
 }
 
 struct FeedItem: Decodable, Identifiable, Sendable {
@@ -800,7 +802,9 @@ struct Webchat: Sendable {
     // event can be refused with 409 + the overlap list; that surfaces as
     // ActionConflict so the UI can offer a forced retry.
     func decideAction(_ session: CloudSession, id: String, action: String, force: Bool = false) async throws -> PendingAction {
-        guard Self.isID(id), action == "approve" || action == "cancel" else { throw AgentError.invalidResponse }
+        guard Self.isID(id), action == "approve" || action == "cancel" || action == "claim_client" else {
+            throw AgentError.invalidResponse
+        }
         let req = try jsonRequest("v1/actions/" + id, session, ["action": action, "force": force])
         let (data, response) = try await network.data(for: req)
         if let http = response as? HTTPURLResponse, http.statusCode == 409,
@@ -811,6 +815,30 @@ struct Webchat: Sendable {
                 throw ActionConflict(conflicts: conflicts)
             }
         }
+        try check(response)
+        let out: PendingAction = try decode(data)
+        guard Self.isID(out.id) else { throw AgentError.invalidResponse }
+        return out
+    }
+
+    func completeClientAction(
+        _ session: CloudSession,
+        id: String,
+        claimToken: String,
+        ok: Bool,
+        detail: String? = nil,
+        error: String? = nil
+    ) async throws -> PendingAction {
+        guard Self.isID(id), !claimToken.isEmpty else { throw AgentError.invalidResponse }
+        var payload: [String: Any] = [
+            "action": "complete_client",
+            "claim_token": claimToken,
+            "ok": ok,
+        ]
+        if let detail, !detail.isEmpty { payload["detail"] = detail }
+        if let error, !error.isEmpty { payload["error"] = error }
+        let req = try jsonRequest("v1/actions/" + id, session, payload)
+        let (data, response) = try await network.data(for: req)
         try check(response)
         let out: PendingAction = try decode(data)
         guard Self.isID(out.id) else { throw AgentError.invalidResponse }

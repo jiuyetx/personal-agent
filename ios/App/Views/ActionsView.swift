@@ -1,3 +1,4 @@
+import EventKit
 import SwiftUI
 
 struct ActionReviewView: View {
@@ -34,17 +35,28 @@ private struct ActionReviewContent: View {
                 Section {
                     Text(action.summary).font(.headline)
                     LabeledContent("状态", value: action.statusTitle)
+                    if action.tainted == true {
+                        Label("风险提示：此操作提案来自包含外部网页或邮件的上下文，请仔细核对参数后再批准。", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
                     if let error = action.receipt?.error { Text(error).foregroundStyle(.secondary) }
                 }
                 if let preview = action.preview {
                     Section("操作详情") {
-                        LabeledContent("账号", value: preview.account)
+                        if let acct = preview.account, !acct.isEmpty { LabeledContent("账号", value: acct) }
                         if let to = preview.to { LabeledContent("收件人", value: to) }
                         if let subject = preview.subject { LabeledContent("主题", value: subject) }
                         if let body = preview.body { Text(body).textSelection(.enabled) }
-                        if let title = preview.title { LabeledContent("日程", value: title) }
+                        if let eventId = preview.eventId { LabeledContent("日程编号", value: eventId) }
+                        if let title = preview.title {
+                            LabeledContent(action.kind == "ios_reminder_create" ? "提醒" : "日程", value: title)
+                        }
                         if let start = preview.start { dateRow("开始", start) }
                         if let end = preview.end { dateRow("结束", end) }
+                        if let list = preview.reminderList { LabeledContent("提醒列表", value: list) }
+                        if let dueAt = preview.dueAt { dateRow("截止时间", dueAt) }
+                        if let notes = preview.notes { LabeledContent("备注", value: notes) }
                         if let change = preview.mailAction { LabeledContent("邮件操作", value: mailActionTitle(change)) }
                         if let message = preview.messageId { LabeledContent("邮件编号", value: message) }
                     }
@@ -55,9 +67,15 @@ private struct ActionReviewContent: View {
                             Text("暂时无法预览。请检查连接的账号是否仍有管理权限。")
                                 .foregroundStyle(.secondary)
                         }
-                        Button(approveTitle(action.kind)) { decide("approve") }
-                            .disabled(action.preview == nil || problem != nil)
-                            .accessibilityIdentifier("approveAction")
+                        Button(approveTitle(action.kind)) {
+                            if action.kind == "ios_reminder_create" {
+                                approveLocalReminder(action)
+                            } else {
+                                decide("approve")
+                            }
+                        }
+                        .disabled(action.preview == nil || problem != nil)
+                        .accessibilityIdentifier("approveAction")
                         Button("拒绝", role: .destructive) { decide("cancel") }
                     }.disabled(busy)
                 }
@@ -90,7 +108,75 @@ private struct ActionReviewContent: View {
         switch kind {
         case "gmail_send", "gmail_reply": "确认发送"
         case "calendar_event": "确认创建"
+        case "calendar_update": "确认改期"
+        case "calendar_cancel": "确认取消日程"
+        case "ios_reminder_create": "确认写入提醒事项"
         default: "确认修改"
+        }
+    }
+
+    private func approveLocalReminder(_ item: PendingAction) {
+        guard !busy, item.isPending, let preview = item.preview, let title = preview.title, !title.isEmpty else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            let store = EKEventStore()
+            do {
+                // 1) Pre-check EventKit permission before claiming on server.
+                let granted = try await store.requestFullAccessToReminders()
+                guard granted else {
+                    problem = "未授予「提醒事项」权限，请在系统设置中开启后重试。"
+                    return
+                }
+                // 2) Claim on server first; 409 aborts before touching EventKit.
+                let claimed = try await api.decideAction(session, id: id, action: "claim_client", force: false)
+                guard let claimToken = claimed.receipt?.clientClaimToken, !claimToken.isEmpty else {
+                    throw AgentError.invalidResponse
+                }
+                // 3) Idempotent EventKit write tagged with [pa-action:<id>].
+                let marker = "[pa-action:\(item.id)]"
+                let predicate = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: nil)
+                let existingID: String? = await withCheckedContinuation { cont in
+                    store.fetchReminders(matching: predicate) { items in
+                        let match = (items ?? []).first { ($0.notes ?? "").contains(marker) }
+                        cont.resume(returning: match?.calendarItemIdentifier)
+                    }
+                }
+                let reminderID: String
+                do {
+                    if let existingID {
+                        reminderID = existingID
+                    } else {
+                        let reminder = EKReminder(eventStore: store)
+                        reminder.title = title
+                        if let listName = preview.reminderList, !listName.isEmpty,
+                           let targetCal = store.calendars(for: .reminder).first(where: { $0.title == listName }) {
+                            reminder.calendar = targetCal
+                        } else {
+                            reminder.calendar = store.defaultCalendarForNewReminders()
+                        }
+                        if let dueAt = preview.dueAt, let dueDate = try? Date(dueAt, strategy: .iso8601) {
+                            reminder.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: dueDate)
+                        }
+                        if let userNotes = preview.notes, !userNotes.isEmpty {
+                            reminder.notes = "\(userNotes)\n\(marker)"
+                        } else {
+                            reminder.notes = marker
+                        }
+                        try store.save(reminder, commit: true)
+                        reminderID = reminder.calendarItemIdentifier
+                    }
+                } catch {
+                    action = try await api.completeClientAction(session, id: id, claimToken: claimToken, ok: false, error: "写入系统提醒失败")
+                    problem = nil
+                    return
+                }
+                // 4) Converge server state to executed with claim_token.
+                action = try await api.completeClientAction(session, id: id, claimToken: claimToken, ok: true, detail: reminderID)
+                problem = nil
+            } catch {
+                handle(error)
+            }
         }
     }
 

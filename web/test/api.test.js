@@ -78,3 +78,27 @@ test('a fragmented oversized status or late progress cannot break a legacy answe
   assert.deepEqual(result, done)
   assert.deepEqual(seen, [{trace:meta.trace_id}, {text:'回答'}])
 })
+
+test('plan_step and plan_total are validated and new tool labels are whitelisted', async () => {
+  const received = []
+  const validPlan = [
+    {stage:'received', label:'已收到，正在准备处理…', step:1, plan_step:1, plan_total:3},
+    {stage:'tool', label:'正在查询天气预报', step:2, plan_step:2, plan_total:3},
+    {stage:'tool', label:'正在查看日历空闲', step:3, plan_step:3, plan_total:3},
+    {stage:'answering', label:'正在生成回答', step:4, plan_step:3, plan_total:3},
+  ]
+  const badPlan = [
+    {stage:'tool', label:'正在查询天气预报', step:2, plan_step:0, plan_total:3},
+    {stage:'tool', label:'正在查询天气预报', step:2, plan_step:4, plan_total:3},
+    {stage:'tool', label:'正在查询天气预报', step:2, plan_step:1, plan_total:7},
+    {stage:'tool', label:'正在查询天气预报', step:2, plan_step:1},
+    {stage:'tool', label:'正在查询天气预报', step:2, plan_step:'1', plan_total:3},
+  ]
+  const input = frame('meta', meta) +
+    frame('status', validPlan[0]) +
+    badPlan.map(s => frame('status', s)).join('') +
+    validPlan.slice(1).map(s => frame('status', s)).join('') +
+    frame('delta', {text:'周末建议'}) + frame('done', done)
+  assert.deepEqual(await streamChat(response(input), item => received.push(item)), done)
+  assert.deepEqual(received, [{trace:meta.trace_id}, ...validPlan.map(status => ({status})), {text:'周末建议'}])
+})

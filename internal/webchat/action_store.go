@@ -19,6 +19,7 @@ type actionRow struct {
 	Status  string     `json:"status"`
 	Summary string     `json:"summary"`
 	Source  string     `json:"source"`
+	Tainted bool       `json:"tainted,omitempty"`
 	Created time.Time  `json:"created_at"`
 	Decided *time.Time `json:"decided_at,omitempty"`
 }
@@ -26,28 +27,33 @@ type actionRow struct {
 // actionPayload is the sealed proposal. Account is a google_connections id;
 // gmail fields mirror connectorRequest, calendar fields are RFC 3339.
 type actionPayload struct {
-	Account    string `json:"account"`
-	To         string `json:"to,omitempty"`
-	Subject    string `json:"subject,omitempty"`
-	Body       string `json:"body,omitempty"`
-	ReplyToID  string `json:"reply_to_id,omitempty"`
-	Thread     string `json:"thread,omitempty"`
-	Reference  string `json:"reference,omitempty"`
-	Title      string `json:"title,omitempty"`
-	Start      string `json:"start,omitempty"`
-	End        string `json:"end,omitempty"`
-	MessageID  string `json:"message_id,omitempty"`
-	MailAction string `json:"mail_action,omitempty"`
-	Force      bool   `json:"force,omitempty"`
+	Account      string `json:"account"`
+	To           string `json:"to,omitempty"`
+	Subject      string `json:"subject,omitempty"`
+	Body         string `json:"body,omitempty"`
+	ReplyToID    string `json:"reply_to_id,omitempty"`
+	Thread       string `json:"thread,omitempty"`
+	Reference    string `json:"reference,omitempty"`
+	EventID      string `json:"event_id,omitempty"`
+	Title        string `json:"title,omitempty"`
+	Start        string `json:"start,omitempty"`
+	End          string `json:"end,omitempty"`
+	ReminderList string `json:"reminder_list,omitempty"`
+	DueAt        string `json:"due_at,omitempty"`
+	Notes        string `json:"notes,omitempty"`
+	MessageID    string `json:"message_id,omitempty"`
+	MailAction   string `json:"mail_action,omitempty"`
+	Force        bool   `json:"force,omitempty"`
 }
 
 // actionReceipt records the execution outcome. Conflicts lists overlapping
 // calendar events when an approval was refused for a double booking.
 type actionReceipt struct {
-	OK        bool     `json:"ok"`
-	Detail    string   `json:"detail,omitempty"`
-	Error     string   `json:"error,omitempty"`
-	Conflicts []string `json:"conflicts,omitempty"`
+	OK               bool     `json:"ok"`
+	Detail           string   `json:"detail,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	Conflicts        []string `json:"conflicts,omitempty"`
+	ClientClaimToken string   `json:"client_claim_token,omitempty"`
 }
 
 func actionBinding(owner int64, id string) []byte {
@@ -58,13 +64,17 @@ func (s *store) actionSeal(owner int64, id string, p actionPayload) ([]byte, err
 	return s.sealJSON(actionBinding(owner, id), p)
 }
 
-const actionFields = "id,kind,status,summary,source,created_at,decided_at"
+const actionFields = "id,kind,status,summary,source,tainted,created_at,decided_at"
 
 func scanAction(row pgx.Row, x *actionRow) error {
-	return row.Scan(&x.ID, &x.Kind, &x.Status, &x.Summary, &x.Source, &x.Created, &x.Decided)
+	return row.Scan(&x.ID, &x.Kind, &x.Status, &x.Summary, &x.Source, &x.Tainted, &x.Created, &x.Decided)
 }
 
 func (s *store) actionCreate(ctx context.Context, owner int64, id, kind, summary, source string, payload []byte) (actionRow, error) {
+	return s.actionCreateTainted(ctx, owner, id, kind, summary, source, payload, false)
+}
+
+func (s *store) actionCreateTainted(ctx context.Context, owner int64, id, kind, summary, source string, payload []byte, tainted bool) (actionRow, error) {
 	var x actionRow
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		var pending int
@@ -74,9 +84,9 @@ func (s *store) actionCreate(ctx context.Context, owner int64, id, kind, summary
 		if pending >= actionPendingLimit {
 			return errors.New("pending action limit reached")
 		}
-		return scanAction(tx.QueryRow(ctx, `INSERT INTO webchat.actions(owner_id,id,kind,status,summary,source,payload)
-			VALUES($1,$2,$3,'pending',$4,$5,$6) RETURNING `+actionFields,
-			owner, id, kind, summary, source, payload), &x)
+		return scanAction(tx.QueryRow(ctx, `INSERT INTO webchat.actions(owner_id,id,kind,status,summary,source,tainted,payload)
+			VALUES($1,$2,$3,'pending',$4,$5,$6,$7) RETURNING `+actionFields,
+			owner, id, kind, summary, source, tainted, payload), &x)
 	})
 	return x, err
 }
@@ -87,7 +97,7 @@ func (s *store) actionList(ctx context.Context, owner int64) ([]apiAction, error
 		WHERE owner_id=$1 ORDER BY (status='pending') DESC, created_at DESC, id LIMIT 100`, func(row pgx.CollectableRow) (apiAction, error) {
 		var x actionRow
 		var sealed []byte
-		if err := row.Scan(&x.ID, &x.Kind, &x.Status, &x.Summary, &x.Source, &x.Created, &x.Decided, &sealed); err != nil {
+		if err := row.Scan(&x.ID, &x.Kind, &x.Status, &x.Summary, &x.Source, &x.Tainted, &x.Created, &x.Decided, &sealed); err != nil {
 			return apiAction{}, err
 		}
 		receipt := s.actionReceipt(owner, x.ID, sealed)
@@ -112,7 +122,7 @@ func (s *store) actionGet(ctx context.Context, owner int64, id string) (actionRo
 	var psealed, rsealed []byte
 	err := s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		return tx.QueryRow(ctx, "SELECT "+actionFields+",payload,receipt FROM webchat.actions WHERE owner_id=$1 AND id=$2", owner, id).
-			Scan(&x.ID, &x.Kind, &x.Status, &x.Summary, &x.Source, &x.Created, &x.Decided, &psealed, &rsealed)
+			Scan(&x.ID, &x.Kind, &x.Status, &x.Summary, &x.Source, &x.Tainted, &x.Created, &x.Decided, &psealed, &rsealed)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return x, actionPayload{}, nil, errMissing

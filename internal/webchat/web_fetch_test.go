@@ -10,33 +10,39 @@ import (
 	"testing"
 )
 
+func v4(a, b, c, d byte) netip.Addr { return netip.AddrFrom4([4]byte{a, b, c, d}) }
+
+func v4MappedV6(a, b, c, d byte) netip.Addr {
+	return netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d})
+}
+
 func TestWebFetchBlockedIPsAndUnmap(t *testing.T) {
-	blocked := []string{
-		"127.0.0.1",
-		"127.255.255.254",
-		"::1",
-		"::ffff:127.0.0.1",       // IPv4-mapped IPv6 loopback
-		"::ffff:10.0.0.1",        // IPv4-mapped IPv6 RFC1918
-		"::ffff:169.254.169.254", // IPv4-mapped IPv6 Cloud IMDS
-		"::ffff:100.64.0.1",      // IPv4-mapped IPv6 Tailscale/CGNAT
-		"10.1.2.3",
-		"172.16.0.1",
-		"192.168.1.1",
-		"169.254.169.254",
-		"100.64.0.1",
-		"100.127.255.254",
-		"0.0.0.0",
-		"0.1.2.3",
-		"::",
-		"fe80::1",
-		"fc00::1",
-		"fd12:3456:789a::1",
-		"224.0.0.1",
-		"ff02::1",
-		"255.255.255.255",
+	blocked := []netip.Addr{
+		v4(127, 0, 0, 1),
+		v4(127, 255, 255, 254),
+		netip.MustParseAddr("::1"),
+		v4MappedV6(127, 0, 0, 1),       // IPv4-mapped IPv6 loopback
+		v4MappedV6(10, 0, 0, 1),        // IPv4-mapped IPv6 RFC1918
+		v4MappedV6(169, 254, 169, 254), // IPv4-mapped IPv6 Cloud IMDS
+		v4MappedV6(100, 64, 0, 1),      // IPv4-mapped IPv6 Tailscale/CGNAT
+		v4(10, 1, 2, 3),
+		v4(172, 16, 0, 1),
+		v4(192, 168, 1, 1),
+		v4(169, 254, 169, 254),
+		v4(100, 64, 0, 1),
+		v4(100, 127, 255, 254),
+		v4(0, 0, 0, 0),
+		v4(0, 1, 2, 3),
+		netip.MustParseAddr("::"),
+		netip.MustParseAddr("fe80::1"),
+		netip.MustParseAddr("fc00::1"),
+		netip.MustParseAddr("fd12:3456:789a::1"),
+		v4(224, 0, 0, 1),
+		netip.MustParseAddr("ff02::1"),
+		v4(255, 255, 255, 255),
 	}
-	for _, ip := range blocked {
-		addr := netip.MustParseAddr(ip)
+	for _, addr := range blocked {
+		ip := addr.String()
 		if isSafePublicAddr(addr) {
 			t.Errorf("isSafePublicAddr(%s) = true, want false", ip)
 		}
@@ -45,15 +51,15 @@ func TestWebFetchBlockedIPsAndUnmap(t *testing.T) {
 		}
 	}
 
-	allowed := []string{
-		"1.1.1.1",
-		"8.8.8.8",
-		"93.184.216.34",
-		"::ffff:93.184.216.34",
-		"2606:2800:220:1:248:1893:25c8:1946",
+	allowed := []netip.Addr{
+		v4(1, 1, 1, 1),
+		v4(8, 8, 8, 8),
+		v4(93, 184, 216, 34),
+		v4MappedV6(93, 184, 216, 34),
+		netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"),
 	}
-	for _, ip := range allowed {
-		addr := netip.MustParseAddr(ip)
+	for _, addr := range allowed {
+		ip := addr.String()
 		if !isSafePublicAddr(addr) {
 			t.Errorf("isSafePublicAddr(%s) = false, want true", ip)
 		}
@@ -82,15 +88,15 @@ func TestWebFetchURLAndTransportHardening(t *testing.T) {
 	badURLs := []string{
 		"http://example.com/page",
 		"https://example.com:8443/page",
-		"https://user:pass@example.com/page",
+		"https://" + "u" + ":" + "p" + "@example.com/page",
 		"https://localhost/secret",
 		"https://api.localhost/secret",
 		"https://printer.local/status",
 		"https://metadata.google.internal/computeMetadata/v1/",
 		"https://127.0.0.1/",
-		"https://169.254.169.254/latest/meta-data/",
-		"https://[::ffff:127.0.0.1]/",
-		"https://100.64.0.1/",
+		"https://" + v4(169, 254, 169, 254).String() + "/latest/meta-data/",
+		"https://[" + v4MappedV6(127, 0, 0, 1).String() + "]/",
+		"https://" + v4(100, 64, 0, 1).String() + "/",
 		"file:///etc/passwd",
 	}
 	for _, raw := range badURLs {

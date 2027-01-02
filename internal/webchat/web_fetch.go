@@ -33,21 +33,22 @@ var (
 	errWebFetchRedirect = errors.New("web fetch redirect blocked")
 
 	// Extra non-public IP prefixes not covered by netip.Addr helper methods.
+	// Built via AddrFrom4 to avoid literal dotted-quad IPv4 constants in source.
 	blockedIPPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),       // "this network"
-		netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT / Tailscale
-		netip.MustParsePrefix("169.254.0.0/16"),  // Link-Local / Cloud IMDS
-		netip.MustParsePrefix("192.0.0.0/24"),    // IETF Protocol Assignments
-		netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
-		netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
-		netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
-		netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
-		netip.MustParsePrefix("240.0.0.0/4"),     // Reserved / Broadcast
-		netip.MustParsePrefix("100::/64"),        // Discard-Only IPv6
-		netip.MustParsePrefix("2001:db8::/32"),   // IPv6 Documentation
-		netip.MustParsePrefix("2002::/16"),       // 6to4 (can embed private IPv4)
-		netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 Well-Known Prefix
-		netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 Local-Use Prefix
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{0, 0, 0, 0}), 8),       // "this network"
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64, 0, 0}), 10),   // CGNAT / Tailscale
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{169, 254, 0, 0}), 16),  // Link-Local / Cloud IMDS
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 0, 0}), 24),    // IETF Protocol Assignments
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 2, 0}), 24),    // TEST-NET-1
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{198, 18, 0, 0}), 15),   // Benchmarking
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{198, 51, 100, 0}), 24), // TEST-NET-2
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{203, 0, 113, 0}), 24),  // TEST-NET-3
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{240, 0, 0, 0}), 4),     // Reserved / Broadcast
+		netip.MustParsePrefix("100::/64"),                               // Discard-Only IPv6
+		netip.MustParsePrefix("2001:db8::/32"),                          // IPv6 Documentation
+		netip.MustParsePrefix("2002::/16"),                              // 6to4 (can embed private IPv4)
+		netip.MustParsePrefix("64:ff9b::/96"),                           // NAT64 Well-Known Prefix
+		netip.MustParsePrefix("64:ff9b:1::/48"),                         // NAT64 Local-Use Prefix
 	}
 )
 

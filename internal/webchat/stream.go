@@ -37,9 +37,12 @@ func wantsStream(accept string) bool {
 type progressKey struct{}
 
 type streamProgress struct {
+	mu        sync.Mutex
 	send      func(string, any) error
 	cancel    context.CancelFunc
 	step      int
+	planStep  int
+	planTotal int
 	answering bool
 }
 
@@ -49,13 +52,39 @@ type chatStatus struct {
 	Step  int    `json:"step"`
 }
 
+type chatPlanStatus struct {
+	chatStatus
+	PlanStep  int `json:"plan_step,omitempty"`
+	PlanTotal int `json:"plan_total,omitempty"`
+}
+
 func progressFor(ctx context.Context) *streamProgress {
 	p, _ := ctx.Value(progressKey{}).(*streamProgress)
 	return p
 }
 
+func (p *streamProgress) setPlan(step, total int) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if step >= 1 && total >= planMinSteps && step <= total && total <= planMaxSteps {
+		p.planStep = step
+		p.planTotal = total
+		return
+	}
+	p.planStep = 0
+	p.planTotal = 0
+}
+
 func (p *streamProgress) report(stage, tool string) {
-	if p == nil || p.answering {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.answering {
+		p.mu.Unlock()
 		return
 	}
 	var label string
@@ -70,13 +99,26 @@ func (p *streamProgress) report(stage, tool string) {
 		p.answering = true
 		label = "正在生成回答"
 	default:
+		p.mu.Unlock()
 		return
 	}
 	p.step++
+	base := chatStatus{Stage: stage, Label: label, Step: p.step}
+	var payload any = base
+	if p.planStep >= 1 && p.planTotal >= planMinSteps && p.planStep <= p.planTotal && p.planTotal <= planMaxSteps {
+		payload = chatPlanStatus{
+			chatStatus: base,
+			PlanStep:   p.planStep,
+			PlanTotal:  p.planTotal,
+		}
+	}
+	send := p.send
+	cancel := p.cancel
+	p.mu.Unlock()
 	// Optional notifications cannot fail a turn. A broken SSE transport
 	// still cancels upstream work, just like a failed heartbeat.
-	if err := p.send("status", chatStatus{stage, label, p.step}); errors.Is(err, context.Canceled) {
-		p.cancel()
+	if err := send("status", payload); errors.Is(err, context.Canceled) {
+		cancel()
 	}
 }
 

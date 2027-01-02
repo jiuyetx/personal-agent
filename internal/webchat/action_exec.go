@@ -40,27 +40,37 @@ func permanentActionErr(err error) bool {
 }
 
 func actionKindConnector(kind string) string {
-	if kind == "calendar_event" {
+	switch kind {
+	case "calendar_event", "calendar_update", "calendar_cancel":
 		return "calendar"
+	case "ios_reminder_create":
+		return "ios"
+	case "gmail_send", "gmail_reply", "gmail_modify":
+		return "gmail"
+	default:
+		return ""
 	}
-	return "gmail"
 }
 
 // calendarConflicts lists events overlapping [start,end) on the primary
-// calendar. The query window reaches back one month so multi-day events are
-// seen; results are filtered by real overlap and capped for display.
-func calendarConflicts(ctx context.Context, api *calendar.Service, start, end time.Time) ([]string, error) {
+// calendar, excluding excludeEventID when rescheduling an existing event.
+// The query window reaches back one month so multi-day events are seen;
+// results are filtered by real overlap and capped for display.
+func calendarConflicts(ctx context.Context, api *calendar.Service, start, end time.Time, excludeEventID string) ([]string, error) {
 	list, err := api.Events.List("primary").
 		TimeMin(start.Add(-31 * 24 * time.Hour).Format(time.RFC3339)).
 		TimeMax(end.Format(time.RFC3339)).
 		SingleEvents(true).OrderBy("startTime").MaxResults(250).
-		Fields("items(summary,start,end,status)").Context(ctx).Do()
+		Fields("items(id,summary,start,end,status)").Context(ctx).Do()
 	if err != nil {
 		return nil, err
 	}
 	var out []string
 	for _, ev := range list.Items {
 		if ev.Status == "cancelled" || ev.Start == nil || ev.End == nil {
+			continue
+		}
+		if excludeEventID != "" && ev.Id == excludeEventID {
 			continue
 		}
 		es, ee := eventSpan(ev)
@@ -189,7 +199,7 @@ func (s *server) executeAction(ctx context.Context, owner int64, id string, forc
 		if e1 != nil || e2 != nil || !end.After(start) {
 			return row, nil, errInvalid
 		}
-		conflicts, e := calendarConflicts(ctx, api, start, end)
+		conflicts, e := calendarConflicts(ctx, api, start, end, "")
 		if e != nil {
 			return row, nil, e
 		}
@@ -200,6 +210,51 @@ func (s *server) executeAction(ctx context.Context, owner int64, id string, forc
 			return row, nil, err
 		}
 		out, e := calendarOperation(ctx, api, "createEvent", connectorRequest{ID: id, Subject: p.Title, Start: p.Start, End: p.End})
+		if e != nil {
+			return s.failAction(ctx, owner, id, row, actionReceipt{OK: false, Error: actionErrorText(e)}, e)
+		}
+		if m, ok := out.(map[string]string); ok {
+			detail = m["id"]
+		}
+	case "calendar_update":
+		api, e := calendar.NewService(ctx, option.WithHTTPClient(httpClient))
+		if e != nil {
+			return row, nil, e
+		}
+		start, e1 := time.Parse(time.RFC3339, p.Start)
+		end, e2 := time.Parse(time.RFC3339, p.End)
+		if e1 != nil || e2 != nil || !end.After(start) || !validCalendarEventID(p.EventID) {
+			return row, nil, errInvalid
+		}
+		conflicts, e := calendarConflicts(ctx, api, start, end, p.EventID)
+		if e != nil {
+			return row, nil, e
+		}
+		if len(conflicts) > 0 && !force {
+			return row, nil, conflictError{Conflicts: conflicts}
+		}
+		if err := st.actionTransition(ctx, owner, id, "pending", "executing", nil); err != nil {
+			return row, nil, err
+		}
+		out, e := calendarOperation(ctx, api, "updateEvent", connectorRequest{ID: p.EventID, Subject: p.Title, Start: p.Start, End: p.End})
+		if e != nil {
+			return s.failAction(ctx, owner, id, row, actionReceipt{OK: false, Error: actionErrorText(e)}, e)
+		}
+		if m, ok := out.(map[string]string); ok {
+			detail = m["id"]
+		}
+	case "calendar_cancel":
+		api, e := calendar.NewService(ctx, option.WithHTTPClient(httpClient))
+		if e != nil {
+			return row, nil, e
+		}
+		if !validCalendarEventID(p.EventID) {
+			return row, nil, errInvalid
+		}
+		if err := st.actionTransition(ctx, owner, id, "pending", "executing", nil); err != nil {
+			return row, nil, err
+		}
+		out, e := calendarOperation(ctx, api, "cancelEvent", connectorRequest{ID: p.EventID})
 		if e != nil {
 			return s.failAction(ctx, owner, id, row, actionReceipt{OK: false, Error: actionErrorText(e)}, e)
 		}
@@ -294,6 +349,31 @@ func validateActionPayload(kind string, p actionPayload) error {
 			!validConnectorLine(p.Title, 480) {
 			return errInvalid
 		}
+	case "calendar_update":
+		start, e1 := time.Parse(time.RFC3339, p.Start)
+		end, e2 := time.Parse(time.RFC3339, p.End)
+		if !validCalendarEventID(p.EventID) || e1 != nil || e2 != nil || !end.After(start) || end.Sub(start) > 31*24*time.Hour {
+			return errInvalid
+		}
+		if strings.TrimSpace(p.Title) != "" && !validConnectorLine(p.Title, 480) {
+			return errInvalid
+		}
+	case "calendar_cancel":
+		if !validCalendarEventID(p.EventID) {
+			return errInvalid
+		}
+	case "ios_reminder_create":
+		if !validConnectorLine(p.Title, 240) {
+			return errInvalid
+		}
+		if strings.TrimSpace(p.DueAt) != "" {
+			if _, err := time.Parse(time.RFC3339, p.DueAt); err != nil {
+				return errInvalid
+			}
+		}
+		if utf8.RuneCountInString(p.Notes) > 1000 || utf8.RuneCountInString(p.ReminderList) > 120 {
+			return errInvalid
+		}
 	default:
 		return errInvalid
 	}
@@ -312,6 +392,23 @@ func actionSummary(kind string, p actionPayload) string {
 		return fmt.Sprintf("邮件 %s… 执行 %s", p.MessageID[:min(8, len(p.MessageID))], p.MailAction)
 	case "calendar_event":
 		return fmt.Sprintf("新建日程「%s」%s → %s", clipRunes(p.Title, 80), p.Start, p.End)
+	case "calendar_update":
+		title := strings.TrimSpace(p.Title)
+		if title == "" {
+			title = p.EventID[:min(8, len(p.EventID))]
+		}
+		return fmt.Sprintf("改期日程「%s」%s → %s", clipRunes(title, 80), p.Start, p.End)
+	case "calendar_cancel":
+		title := strings.TrimSpace(p.Title)
+		if title == "" {
+			title = p.EventID[:min(8, len(p.EventID))]
+		}
+		return fmt.Sprintf("取消日程「%s」", clipRunes(title, 80))
+	case "ios_reminder_create":
+		if p.DueAt != "" {
+			return fmt.Sprintf("新建 iOS 提醒「%s」（%s）", clipRunes(p.Title, 80), p.DueAt)
+		}
+		return fmt.Sprintf("新建 iOS 提醒「%s」", clipRunes(p.Title, 80))
 	}
 	return kind
 }

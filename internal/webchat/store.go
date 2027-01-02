@@ -330,8 +330,21 @@ func (s *store) appendTurnTx(ctx context.Context, tx pgx.Tx, owner int64, id str
 			return errConflict
 		}
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO webchat.turns(owner_id,conversation_id,revision,payload) VALUES ($1,$2,$3,$4)`, owner, id, t.Revision, data)
-	return err
+	if _, err := tx.Exec(ctx, `INSERT INTO webchat.turns(owner_id,conversation_id,revision,payload) VALUES ($1,$2,$3,$4)`, owner, id, t.Revision, data); err != nil {
+		return err
+	}
+	// Save the plan after creating its parent conversation in the same transaction.
+	write, _ := ctx.Value(turnPlanWriteKey{}).(*turnPlanWrite)
+	if write == nil || write.owner != owner || write.conv != id || write.revision != t.Revision {
+		return nil
+	}
+	if write.plan != nil {
+		return s.planSaveTx(ctx, tx, *write.plan)
+	}
+	if write.freshTaint {
+		return s.planMarkTaintedTx(ctx, tx, owner, id, t.Revision, time.Time{})
+	}
+	return nil
 }
 
 // deleteOwned requires a single row to match both owner and ID. A

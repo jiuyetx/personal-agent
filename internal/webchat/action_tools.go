@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"personal-agent/internal/chat"
 )
@@ -15,10 +16,42 @@ import (
 // owner approves or cancels it in the app. That keeps every external write
 // behind an explicit human confirmation.
 var (
-	gmailSendSchema     = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Gmail connection ID from google_accounts; optional when only one Gmail account exists"},"to":{"type":"string","description":"Recipient email address"},"subject":{"type":"string","description":"Subject line"},"body":{"type":"string","description":"Plain-text body"},"reply_to":{"type":"string","description":"Optional Gmail message ID to reply to; resolves recipient, subject and thread automatically"}},"required":["to","subject","body"],"additionalProperties":false}`)
-	calendarEventSchema = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Calendar connection ID from google_accounts; optional when only one exists"},"title":{"type":"string","description":"Event title"},"start":{"type":"string","description":"Start time, RFC 3339 with timezone"},"end":{"type":"string","description":"End time, RFC 3339 with timezone"}},"required":["title","start","end"],"additionalProperties":false}`)
-	gmailModifySchema   = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Gmail connection ID from google_accounts; optional when only one Gmail account exists"},"message_id":{"type":"string","description":"Gmail message ID from gmail_search or gmail_read"},"action":{"type":"string","enum":["star","unstar","read","unread","archive","unarchive"],"description":"Label change to apply after approval"}},"required":["message_id","action"],"additionalProperties":false}`)
+	gmailSendSchema          = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Gmail connection ID from google_accounts; optional when only one Gmail account exists"},"to":{"type":"string","description":"Recipient email address"},"subject":{"type":"string","description":"Subject line"},"body":{"type":"string","description":"Plain-text body"},"reply_to":{"type":"string","description":"Optional Gmail message ID to reply to; resolves recipient, subject and thread automatically"}},"required":["to","subject","body"],"additionalProperties":false}`)
+	calendarEventSchema      = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Calendar connection ID from google_accounts; optional when only one exists"},"title":{"type":"string","description":"Event title"},"start":{"type":"string","description":"Start time, RFC 3339 with timezone"},"end":{"type":"string","description":"End time, RFC 3339 with timezone"}},"required":["title","start","end"],"additionalProperties":false}`)
+	gmailModifySchema        = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Gmail connection ID from google_accounts; optional when only one Gmail account exists"},"message_id":{"type":"string","description":"Gmail message ID from gmail_search or gmail_read"},"action":{"type":"string","enum":["star","unstar","read","unread","archive","unarchive"],"description":"Label change to apply after approval"}},"required":["message_id","action"],"additionalProperties":false}`)
+	calendarUpdateSchema     = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Calendar connection ID from google_accounts; optional when only one exists"},"event_id":{"type":"string","description":"Google Calendar event ID to reschedule"},"title":{"type":"string","description":"Optional updated title"},"start":{"type":"string","description":"New start time, RFC 3339 with timezone"},"end":{"type":"string","description":"New end time, RFC 3339 with timezone"}},"required":["event_id","start","end"],"additionalProperties":false}`)
+	calendarCancelSchema     = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Calendar connection ID from google_accounts; optional when only one exists"},"event_id":{"type":"string","description":"Google Calendar event ID to cancel"},"title":{"type":"string","description":"Optional event title for user summary"}},"required":["event_id"],"additionalProperties":false}`)
+	calendarFreeSlotsSchema  = json.RawMessage(`{"type":"object","properties":{"account":{"type":"string","description":"Calendar connection ID from google_accounts; optional when only one exists"},"start":{"type":"string","description":"Window start, RFC 3339 with timezone"},"end":{"type":"string","description":"Window end, RFC 3339 with timezone"},"min_minutes":{"type":"integer","minimum":15,"maximum":480,"description":"Minimum free slot length in minutes (default 30)"}},"required":["start","end"],"additionalProperties":false}`)
+	iosReminderProposeSchema = json.RawMessage(`{"type":"object","properties":{"title":{"type":"string","description":"Reminder title"},"due_at":{"type":"string","description":"Optional due time in RFC 3339 with timezone"},"list":{"type":"string","description":"Optional iOS Reminders list name"},"notes":{"type":"string","description":"Optional reminder notes"}},"required":["title"],"additionalProperties":false}`)
 )
+
+type calendarUpdateArgs struct {
+	Account string `json:"account"`
+	EventID string `json:"event_id"`
+	Title   string `json:"title"`
+	Start   string `json:"start"`
+	End     string `json:"end"`
+}
+
+type calendarCancelArgs struct {
+	Account string `json:"account"`
+	EventID string `json:"event_id"`
+	Title   string `json:"title"`
+}
+
+type calendarFreeSlotsArgs struct {
+	Account    string `json:"account"`
+	Start      string `json:"start"`
+	End        string `json:"end"`
+	MinMinutes int    `json:"min_minutes"`
+}
+
+type iosReminderProposeArgs struct {
+	Title string `json:"title"`
+	DueAt string `json:"due_at"`
+	List  string `json:"list"`
+	Notes string `json:"notes"`
+}
 
 type gmailSendArgs struct {
 	Account string `json:"account"`
@@ -56,7 +89,7 @@ func (s *server) proposeAction(ctx context.Context, owner int64, source, kind st
 	if err != nil {
 		return "", err
 	}
-	row, err := st.actionCreate(ctx, owner, id, kind, actionSummary(kind, p), source, sealed)
+	row, err := st.actionCreateTainted(ctx, owner, id, kind, actionSummary(kind, p), source, sealed, isTurnTainted(ctx))
 	if err != nil {
 		return "", err
 	}
@@ -81,18 +114,93 @@ func (s *server) manageConn(ctx context.Context, owner int64, kind, account stri
 	return rec, nil
 }
 
-// actionTools returns the proposal tools. They are only offered when Google
-// connectors are configured and the store supports actions.
+// actionTools returns the proposal tools. Pure iOS reminder proposals are
+// exposed even when Google connectors are not configured; Google proposal tools
+// join when s.googleApps != nil.
 func (s *server) actionTools(owner int64, conversation string) []chat.Tool {
-	if s.googleApps == nil {
-		return nil
-	}
 	if _, ok := s.store.(*store); !ok {
 		return nil
 	}
 	pendingNote := "The action is queued for user approval in the app; it does NOT execute until the user approves it there. Tell the user to check 待确认."
-	return []chat.Tool{
+	tools := []chat.Tool{
 		{
+			Name:        "ios_reminder_propose",
+			Description: "Propose creating a native iOS Reminder on the user's iPhone for user approval. " + pendingNote,
+			Parameters:  iosReminderProposeSchema,
+			Run: toolArgs(func(ctx context.Context, args iosReminderProposeArgs) (string, error) {
+				p := actionPayload{
+					Title:        strings.TrimSpace(args.Title),
+					DueAt:        strings.TrimSpace(args.DueAt),
+					ReminderList: strings.TrimSpace(args.List),
+					Notes:        strings.TrimSpace(args.Notes),
+				}
+				return s.proposeAction(ctx, owner, conversation, "ios_reminder_create", p)
+			}),
+		},
+	}
+	if s.googleApps == nil {
+		return tools
+	}
+	tools = append(tools,
+		chat.Tool{
+			Name:        "google_calendar_free_slots",
+			Description: "Compute exact minute-level free time slots on the user's primary Google Calendar within a time window.",
+			Parameters:  calendarFreeSlotsSchema,
+			ReadOnly:    true,
+			Concurrent:  true,
+			Run: toolArgs(func(ctx context.Context, args calendarFreeSlotsArgs) (string, error) {
+				ws, e1 := time.Parse(time.RFC3339, args.Start)
+				we, e2 := time.Parse(time.RFC3339, args.End)
+				if e1 != nil || e2 != nil || !we.After(ws) || we.Sub(ws) > 14*24*time.Hour {
+					return "", errInvalid
+				}
+				out, err := s.googleRead(ctx, owner, "calendar", args.Account, "list", connectorRequest{Start: args.Start, End: args.End})
+				if err != nil {
+					return "", err
+				}
+				page := out.(agendaPage)
+				minMin := args.MinMinutes
+				if minMin <= 0 {
+					minMin = 30
+				}
+				slots := calendarFreeSlots(ws, we, page.Items, time.Duration(minMin)*time.Minute)
+				if len(slots) == 0 {
+					return "No free slots found in the requested window.", nil
+				}
+				var b strings.Builder
+				for _, sl := range slots {
+					fmt.Fprintf(&b, "- %s → %s (%d 分钟)\n", sl.Start, sl.End, sl.DurationMin)
+				}
+				return strings.TrimSuffix(b.String(), "\n"), nil
+			}),
+		},
+		chat.Tool{
+			Name:        "calendar_update_propose",
+			Description: "Propose rescheduling an existing Google Calendar event for user approval. Self-conflicts are excluded automatically. " + pendingNote,
+			Parameters:  calendarUpdateSchema,
+			Run: toolArgs(func(ctx context.Context, args calendarUpdateArgs) (string, error) {
+				rec, err := s.manageConn(ctx, owner, "calendar", args.Account)
+				if err != nil {
+					return "", err
+				}
+				p := actionPayload{Account: rec.Account.ID, EventID: strings.TrimSpace(args.EventID), Title: strings.TrimSpace(args.Title), Start: args.Start, End: args.End}
+				return s.proposeAction(ctx, owner, conversation, "calendar_update", p)
+			}),
+		},
+		chat.Tool{
+			Name:        "calendar_cancel_propose",
+			Description: "Propose cancelling an existing Google Calendar event for user approval. " + pendingNote,
+			Parameters:  calendarCancelSchema,
+			Run: toolArgs(func(ctx context.Context, args calendarCancelArgs) (string, error) {
+				rec, err := s.manageConn(ctx, owner, "calendar", args.Account)
+				if err != nil {
+					return "", err
+				}
+				p := actionPayload{Account: rec.Account.ID, EventID: strings.TrimSpace(args.EventID), Title: strings.TrimSpace(args.Title)}
+				return s.proposeAction(ctx, owner, conversation, "calendar_cancel", p)
+			}),
+		},
+		chat.Tool{
 			Name:        "gmail_send",
 			Description: "Propose sending a Gmail message (or reply, when reply_to is set) for user approval. Nothing is sent until the user approves in the app. " + pendingNote,
 			Parameters:  gmailSendSchema,
@@ -128,7 +236,7 @@ func (s *server) actionTools(owner int64, conversation string) []chat.Tool {
 				return s.proposeAction(ctx, owner, conversation, kind, p)
 			}),
 		},
-		{
+		chat.Tool{
 			Name:        "calendar_event",
 			Description: "Propose creating an event on the user's primary Google Calendar for user approval. Conflicting slots are rejected at approval time unless the user forces them. " + pendingNote,
 			Parameters:  calendarEventSchema,
@@ -141,7 +249,7 @@ func (s *server) actionTools(owner int64, conversation string) []chat.Tool {
 				return s.proposeAction(ctx, owner, conversation, "calendar_event", p)
 			}),
 		},
-		{
+		chat.Tool{
 			Name:        "gmail_modify",
 			Description: "Propose a Gmail label change (star/read/archive etc.) for user approval. " + pendingNote,
 			Parameters:  gmailModifySchema,
@@ -154,5 +262,6 @@ func (s *server) actionTools(owner int64, conversation string) []chat.Tool {
 				return s.proposeAction(ctx, owner, conversation, "gmail_modify", p)
 			}),
 		},
-	}
+	)
+	return tools
 }

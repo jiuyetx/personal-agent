@@ -95,6 +95,12 @@ const (
 	// DefaultToolRounds bounds tool-call rounds; one extra round with no
 	// tools offered forces a final answer.
 	DefaultToolRounds = 4
+	// DefaultMaxStallRounds trips the circuit breaker after this many
+	// consecutive rounds produce no new non-error tool result.
+	DefaultMaxStallRounds = 2
+	// maxSameCallFailures allows an initial failure plus at most one retry
+	// for the same normalized (tool, args) signature before local blocking.
+	maxSameCallFailures = 2
 	// DefaultToolResultBytes caps each tool result fed back to the model.
 	DefaultToolResultBytes = 8 << 10
 	// DefaultToolTotalBytes caps the sum of all results in one loop.
@@ -121,6 +127,13 @@ type Agent struct {
 	// MaxRounds bounds rounds that may request tools. Zero uses
 	// DefaultToolRounds. The loop always ends with one tool-less round.
 	MaxRounds int
+	// MaxStallRounds bounds consecutive rounds without any new non-error
+	// ToolResult before forcing a final tool-less round. Zero uses
+	// DefaultMaxStallRounds; negative disables stall halting.
+	MaxStallRounds int
+	// OnRoundComplete is an optional hook called after each tool execution
+	// round with that round's results and whether the round made no progress.
+	OnRoundComplete func(round int, results []ToolResult, stalled bool)
 	// MaxResultBytes caps each tool result. Zero uses the default.
 	MaxResultBytes int
 	// MaxTotalResultBytes caps all results combined. Zero uses the default.
@@ -132,6 +145,16 @@ func (a *Agent) rounds() int {
 		return a.MaxRounds
 	}
 	return DefaultToolRounds
+}
+
+func (a *Agent) stallRoundsLimit() int {
+	if a.MaxStallRounds < 0 {
+		return 0
+	}
+	if a.MaxStallRounds > 0 {
+		return a.MaxStallRounds
+	}
+	return DefaultMaxStallRounds
 }
 
 func (a *Agent) resultBytes() int {
@@ -185,13 +208,18 @@ func (a *Agent) Reply(ctx context.Context, req Request) (string, error) {
 	}
 	var results []ToolResult
 	remaining := a.totalBytes()
+	tracker := newCallTracker()
+	stalledRounds := 0
+	stallLimit := a.stallRoundsLimit()
 	for round := 0; ; round++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
+		forceFinal := round >= a.rounds() || (stallLimit > 0 && stalledRounds >= stallLimit)
 		offer := specs
-		if round >= a.rounds() {
-			// Budget spent: offer no tools so the model must answer.
+		if forceFinal {
+			// Budget spent or consecutive no-progress circuit breaker tripped:
+			// offer no tools so the model must summarize and answer.
 			offer = nil
 		}
 		start := time.Now()
@@ -207,11 +235,76 @@ func (a *Agent) Reply(ctx context.Context, req Request) (string, error) {
 			}
 			return answer, nil
 		}
-		if round >= a.rounds() {
+		if forceFinal {
 			return "", ErrToolLoop
 		}
-		results = append(results, a.execute(ctx, index, reply.Calls, &remaining)...)
+		roundResults := a.execute(ctx, index, reply.Calls, &remaining, tracker)
+		results = append(results, roundResults...)
+		progress := tracker.recordRound(roundResults)
+		if progress {
+			stalledRounds = 0
+		} else {
+			stalledRounds++
+		}
+		if a.OnRoundComplete != nil {
+			a.OnRoundComplete(round, roundResults, !progress)
+		}
 	}
+}
+
+type callTracker struct {
+	succeeded map[string]bool
+	failures  map[string]int
+}
+
+func newCallTracker() *callTracker {
+	return &callTracker{
+		succeeded: make(map[string]bool),
+		failures:  make(map[string]int),
+	}
+}
+
+func canonicalToolSignature(name string, raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return name + ":{}"
+	}
+	var obj any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return name + ":" + string(trimmed)
+	}
+	canon, err := json.Marshal(obj)
+	if err != nil {
+		return name + ":" + string(trimmed)
+	}
+	return name + ":" + string(canon)
+}
+
+func (t *callTracker) blockReason(sig string) string {
+	if t == nil {
+		return ""
+	}
+	if t.succeeded[sig] {
+		return "error: duplicate tool call already succeeded; reuse prior result or try a different query"
+	}
+	if t.failures[sig] >= maxSameCallFailures {
+		return "error: tool call retry limit reached; switch source or summarize"
+	}
+	return ""
+}
+
+func (t *callTracker) recordRound(roundResults []ToolResult) bool {
+	progress := false
+	for _, res := range roundResults {
+		sig := canonicalToolSignature(res.Call.Name, res.Call.Arguments)
+		if !res.Failed && strings.TrimSpace(res.Output) != "" {
+			t.succeeded[sig] = true
+			progress = true
+		} else if res.Failed {
+			t.failures[sig]++
+		}
+	}
+	return progress
 }
 
 // execute runs one round of calls. Every call produces a ToolResult, including
@@ -220,7 +313,7 @@ func (a *Agent) Reply(ctx context.Context, req Request) (string, error) {
 // maxToolCallsPerReply) run in parallel while preserving exact call order and
 // deterministic budget clipping. Write, policy-sensitive, and interactive tools
 // always run serially.
-func (a *Agent) execute(ctx context.Context, index map[string]Tool, calls []ToolCall, remaining *int) []ToolResult {
+func (a *Agent) execute(ctx context.Context, index map[string]Tool, calls []ToolCall, remaining *int, tracker *callTracker) []ToolResult {
 	type preparedCall struct {
 		call       ToolCall
 		tool       Tool
@@ -244,6 +337,8 @@ func (a *Agent) execute(ctx context.Context, index map[string]Tool, calls []Tool
 			}
 			if len(args) > maxToolArgsBytes || !isJSONObject(args) {
 				p.reject = "error: arguments must be a JSON object"
+			} else if reason := tracker.blockReason(canonicalToolSignature(call.Name, args)); reason != "" {
+				p.reject = reason
 			} else {
 				p.tool = tool
 				p.args = args

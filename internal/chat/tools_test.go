@@ -333,3 +333,121 @@ func TestAgentConcurrentReadOnlyToolsAndSerialSafety(t *testing.T) {
 		t.Fatalf("non-concurrent or write tools overlapped: max=%d order=%v", serialMax.Load(), order)
 	}
 }
+
+func TestAgentDuplicateCallBlockedWithValidToolResult(t *testing.T) {
+	var runs atomic.Int32
+	tools := []Tool{
+		{
+			Name:        "read_thing",
+			Description: "read",
+			ReadOnly:    true,
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"additionalProperties":false}`),
+			Run: func(_ context.Context, _ json.RawMessage) (string, error) {
+				runs.Add(1)
+				return "ok-value", nil
+			},
+		},
+	}
+	// Round 1 uses differently ordered JSON keys for the same logical arguments.
+	model := &scriptedChat{rounds: []ToolReply{
+		{Calls: []ToolCall{{Name: "read_thing", Arguments: json.RawMessage(`{"b":"2","a":"1"}`)}}},
+		{Calls: []ToolCall{{Name: "read_thing", Arguments: json.RawMessage(`{"a":"1","b":"2"}`)}}},
+		{Answer: "reused prior result"},
+	}}
+	got, err := (&Agent{Chat: model, Tools: tools}).Reply(t.Context(), Request{Question: "q"})
+	if err != nil || got != "reused prior result" {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("duplicate call should not re-execute Run: runs=%d", runs.Load())
+	}
+	// Must still preserve 1:1 ToolResult pairing for cmd/webchat-model contract.
+	results := model.seen[2].Results
+	if len(results) != 2 {
+		t.Fatalf("expected 2 results for 2 calls, got %d", len(results))
+	}
+	if results[0].Failed || results[0].Output != "ok-value" {
+		t.Fatalf("unexpected first result: %+v", results[0])
+	}
+	if !results[1].Failed || results[1].Call.Name != "read_thing" || !strings.Contains(results[1].Output, "duplicate") {
+		t.Fatalf("blocked duplicate must return Failed ToolResult with matching call name: %+v", results[1])
+	}
+}
+
+func TestAgentRetryCapAndTwoRoundStallCircuitBreaker(t *testing.T) {
+	t.Run("TwoStalledRoundsForceFinalOfferNil", func(t *testing.T) {
+		var failRuns atomic.Int32
+		tools := []Tool{
+			{
+				Name:        "flaky_source",
+				Description: "flaky",
+				ReadOnly:    true,
+				Run: func(_ context.Context, _ json.RawMessage) (string, error) {
+					failRuns.Add(1)
+					return "", errors.New("upstream timeout")
+				},
+			},
+		}
+		model := &scriptedChat{rounds: []ToolReply{
+			{Calls: []ToolCall{{Name: "flaky_source", Arguments: json.RawMessage(`{}`)}}},
+			{Calls: []ToolCall{{Name: "flaky_source", Arguments: json.RawMessage(`{}`)}}},
+			{Answer: "数据源暂时不可用，以下是已知信息"},
+		}}
+		got, err := (&Agent{Chat: model, Tools: tools, MaxRounds: 6}).Reply(t.Context(), Request{Question: "q"})
+		if err != nil || got != "数据源暂时不可用，以下是已知信息" {
+			t.Fatalf("got=%q err=%v", got, err)
+		}
+		// Initial attempt + 1 retry = 2 runs, then stall breaker forces round 2 to offer=nil.
+		if failRuns.Load() != 2 {
+			t.Fatalf("failRuns = %d, want 2", failRuns.Load())
+		}
+		if len(model.seen) != 3 {
+			t.Fatalf("expected 3 rounds total, got %d", len(model.seen))
+		}
+		if len(model.seen[2].Tools) != 0 {
+			t.Fatalf("round 2 must have offer=nil after 2 stalled rounds, got %d tools", len(model.seen[2].Tools))
+		}
+	})
+
+	t.Run("ThirdAttemptForSameFailedSignatureBlockedLocally", func(t *testing.T) {
+		var failRuns atomic.Int32
+		tools := []Tool{
+			{
+				Name:        "flaky_source",
+				Description: "flaky",
+				ReadOnly:    true,
+				Run: func(_ context.Context, _ json.RawMessage) (string, error) {
+					failRuns.Add(1)
+					return "", errors.New("timeout")
+				},
+			},
+			{
+				Name:        "alt_source",
+				Description: "alt",
+				ReadOnly:    true,
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"additionalProperties":false}`),
+				Run: func(_ context.Context, args json.RawMessage) (string, error) {
+					return "alt:" + string(args), nil
+				},
+			},
+		}
+		model := &scriptedChat{rounds: []ToolReply{
+			{Calls: []ToolCall{{Name: "flaky_source", Arguments: json.RawMessage(`{}`)}}},
+			{Calls: []ToolCall{{Name: "alt_source", Arguments: json.RawMessage(`{"q":"1"}`)}}},
+			{Calls: []ToolCall{{Name: "flaky_source", Arguments: json.RawMessage(`{}`)}}},
+			{Calls: []ToolCall{{Name: "flaky_source", Arguments: json.RawMessage(`{}`)}}},
+			{Answer: "done"},
+		}}
+		got, err := (&Agent{Chat: model, Tools: tools, MaxRounds: 6}).Reply(t.Context(), Request{Question: "q"})
+		if err != nil || got != "done" {
+			t.Fatalf("got=%q err=%v", got, err)
+		}
+		if failRuns.Load() != 2 {
+			t.Fatalf("flaky_source should run at most twice (initial + 1 retry), got %d", failRuns.Load())
+		}
+		res := model.seen[4].Results
+		if len(res) != 4 || !res[3].Failed || !strings.Contains(res[3].Output, "retry limit") {
+			t.Fatalf("expected 3rd attempt locally blocked with retry limit error: %+v", res)
+		}
+	})
+}

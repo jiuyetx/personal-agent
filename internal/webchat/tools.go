@@ -245,11 +245,11 @@ func (s *server) agentTools(owner int64, conversation string, ios bool) []chat.T
 	if st, ok := s.store.(*store); ok {
 		tools = append(tools, s.delegationTools(st, owner)...)
 		tools = append(tools, memoryControls(st, owner)...)
+		tools = append(tools, s.openWorldTools()...)
 	}
 	if s.googleApps != nil {
 		tools = append(tools, s.googleTools(owner, ios)...)
 	}
 	tools = append(tools, s.actionTools(owner, conversation)...)
-	tools = append(tools, s.openWorldTools()...)
 	return tools
 }

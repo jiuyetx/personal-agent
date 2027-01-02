@@ -47,6 +47,8 @@
 		E587E9FDB2015DB64B506526 /* AgentIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBB1D6B63B599F564A9B8B3D /* AgentIntents.swift */; };
 		E5C865DD8C93D6F00175DBF4 /* AuthBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 244B2D6DDE6A9C3378BB8E95 /* AuthBrowser.swift */; };
 		F280807A5D6303D9B9C773BF /* GoogleMailViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0F972B1B041B9691F2F4E2 /* GoogleMailViews.swift */; };
+		F9A100011122334455667701 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9A100011122334455667702 /* ShareViewController.swift */; };
+		F9A100011122334455667703 /* PersonalAgentShareExtension.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = F9A100011122334455667704 /* PersonalAgentShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -71,6 +73,13 @@
 			remoteGlobalIDString = AC1E00C185C71123E9E9033E;
 			remoteInfo = PersonalAgent;
 		};
+		F9A100011122334455667705 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 25DDFFFFA8BB37F81E670EFF /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F9A100011122334455667706;
+			remoteInfo = PersonalAgentShareExtension;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -81,6 +90,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				BCAA13FE4DE243036525DA2C /* PersonalAgentTodayWidget.appex in Embed App Extensions */,
+				F9A100011122334455667703 /* PersonalAgentShareExtension.appex in Embed App Extensions */,
 			);
 			name = "Embed App Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -136,6 +146,9 @@
 		FB0F972B1B041B9691F2F4E2 /* GoogleMailViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GoogleMailViews.swift; sourceTree = "<group>"; };
 		FB7EA288BD426971EB5347D3 /* Keychain.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = Keychain.swift; sourceTree = "<group>"; };
 		FC35B12E2B5F6020EC9DE158 /* PersonalAgentUITests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PersonalAgentUITests.swift; sourceTree = "<group>"; };
+		F9A100011122334455667702 /* ShareViewController.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		F9A100011122334455667704 /* PersonalAgentShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PersonalAgentShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F9A100011122334455667707 /* Info.plist */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -162,6 +175,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		F4E82DF94237546F1883F7EE /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F9A100011122334455667708 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -225,6 +245,7 @@
 				EB2B139CAED8D8F4705DD7B0 /* Tests */,
 				3D474B42A6B07685DCA2BA94 /* UITests */,
 				6F643A0C834CC2A8FFDC0A62 /* Widget */,
+				F9A100011122334455667709 /* ShareExtension */,
 			);
 			sourceTree = "<group>";
 		};
@@ -240,6 +261,16 @@
 			path = Widget;
 			sourceTree = "<group>";
 		};
+		F9A100011122334455667709 /* ShareExtension */ = {
+			isa = PBXGroup;
+			children = (
+				F9A100011122334455667702 /* ShareViewController.swift */,
+				F9A100011122334455667707 /* Info.plist */,
+			);
+			name = ShareExtension;
+			path = ShareExtension;
+			sourceTree = "<group>";
+		};
 		8698D03878DF18F849054815 /* Products */ = {
 			isa = PBXGroup;
 			children = (
@@ -247,6 +278,7 @@
 				045915D03FFC483D5521AF2D /* PersonalAgentTests.xctest */,
 				B4EA10B9D85CAC5DBB61713F /* PersonalAgentUITests.xctest */,
 				87B4FC552DF5C93FF3D52B18 /* PersonalAgentTodayWidget.appex */,
+				F9A100011122334455667704 /* PersonalAgentShareExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -399,11 +431,29 @@
 			);
 			dependencies = (
 				7041C8EDB56D5412A955BD8B /* PBXTargetDependency */,
+				F9A100011122334455667710 /* PBXTargetDependency */,
 			);
 			name = PersonalAgent;
 			productName = PersonalAgent;
 			productReference = 65B53B1082159D7754DD3BFF /* PersonalAgent.app */;
 			productType = "com.apple.product-type.application";
+		};
+		F9A100011122334455667706 /* PersonalAgentShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F9A100011122334455667711 /* Build configuration list for PBXNativeTarget "PersonalAgentShareExtension" */;
+			buildPhases = (
+				F9A100011122334455667712 /* Sources */,
+				F9A100011122334455667708 /* Frameworks */,
+				F9A100011122334455667713 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = PersonalAgentShareExtension;
+			productName = PersonalAgentShareExtension;
+			productReference = F9A100011122334455667704 /* PersonalAgentShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -433,6 +483,7 @@
 				9143D1698427E2A337BEDC65 /* PersonalAgentTests */,
 				124466F92271D2E3F1944358 /* PersonalAgentUITests */,
 				8607DA0D7D3F846943A8F4E5 /* PersonalAgentTodayWidget */,
+				F9A100011122334455667706 /* PersonalAgentShareExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -461,6 +512,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		C0B0E18E8F215D756B2880FA /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F9A100011122334455667713 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -535,6 +593,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F9A100011122334455667712 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F9A100011122334455667701 /* ShareViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -555,6 +621,12 @@
 			name = PersonalAgent;
 			target = AC1E00C185C71123E9E9033E /* PersonalAgent */;
 			targetProxy = B819E0BBF33E52C79C65D22C /* PBXContainerItemProxy */;
+		};
+		F9A100011122334455667710 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			name = PersonalAgentShareExtension;
+			target = F9A100011122334455667706 /* PersonalAgentShareExtension */;
+			targetProxy = F9A100011122334455667705 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -900,6 +972,53 @@
 			};
 			name = Debug;
 		};
+		F9A100011122334455667714 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 4EDE6639A5354B8B5C7DA715 /* App.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = "$(SHARE_ENTITLEMENTS)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = CNYV4345YX;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.jiuyetx.PersonalAgent.ShareExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		F9A100011122334455667715 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 4EDE6639A5354B8B5C7DA715 /* App.xcconfig */;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_ENTITLEMENTS = "$(SHARE_ENTITLEMENTS)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = CNYV4345YX;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = ShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.jiuyetx.PersonalAgent.ShareExtension;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -935,6 +1054,15 @@
 			buildConfigurations = (
 				BDA62398FA5B03E453F22C39 /* Release */,
 				5478D3768E3CD942835A3B9A /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F9A100011122334455667711 /* Build configuration list for PBXNativeTarget "PersonalAgentShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F9A100011122334455667714 /* Release */,
+				F9A100011122334455667715 /* Debug */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

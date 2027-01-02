@@ -87,6 +87,64 @@ test('task management only forwards supported routes, preserving the session bin
   assert.equal(forwarded.length, 46)
 })
 
+test('POST /v1/ingest allows up to 4 MiB with strict Content-Length validation while keeping other routes at 32 KiB', async t => {
+  const id = 'b'.repeat(32)
+  const forwarded = []
+  t.mock.method(globalThis, 'fetch', async (req, opts) => {
+    assert.equal(opts.cache, 'no-store')
+    assert.equal(opts.redirect, 'manual')
+    forwarded.push(req.method + ' ' + new URL(req.url).pathname + ' ' + (req.headers.get('content-length') ?? '-'))
+    return new Response(null, { status: 204 })
+  })
+
+  // Exact 4 MiB POST /v1/ingest succeeds.
+  assert.equal((await worker.fetch(new Request(origin + '/v1/ingest', {
+    method: 'POST',
+    headers: { 'content-length': '4194304', 'content-type': 'multipart/form-data; boundary=abc' },
+  }), env)).status, 204)
+  assert.equal(forwarded.at(-1), 'POST /v1/ingest 4194304')
+
+  // GET /v1/ingest, GET /v1/ingest/{id}, DELETE /v1/ingest/{id} are forwarded.
+  for (const [method, path] of [['GET', '/v1/ingest'], ['GET', '/v1/ingest/' + id], ['DELETE', '/v1/ingest/' + id]]) {
+    assert.equal((await worker.fetch(new Request(origin + path, { method }), env)).status, 204)
+    assert.equal(forwarded.at(-1), method + ' ' + path + ' -')
+  }
+
+  // Missing, zero, malformed, chunked, or >4 MiB Content-Length on POST /v1/ingest are rejected.
+  for (const [headers, expected] of [
+    [{}, 411],
+    [{ 'content-length': '' }, 400],
+    [{ 'content-length': '0' }, 400],
+    [{ 'content-length': '-1' }, 400],
+    [{ 'content-length': '1e3' }, 400],
+    [{ 'content-length': '100, 100' }, 400],
+    [{ 'content-length': '1024', 'transfer-encoding': 'chunked' }, 400],
+    [{ 'content-length': '4194305' }, 413],
+  ]) {
+    assert.equal((await worker.fetch(new Request(origin + '/v1/ingest', { method: 'POST', headers }), env)).status, expected)
+  }
+
+  // Method & path restrictions on /v1/ingest.
+  assert.equal((await worker.fetch(new Request(origin + '/v1/ingest', { method: 'DELETE' }), env)).status, 405)
+  assert.equal((await worker.fetch(new Request(origin + '/v1/ingest/' + id, { method: 'POST', headers: { 'content-length': '10' } }), env)).status, 405)
+  assert.equal((await worker.fetch(new Request(origin + '/v1/ingest/not-an-id', { method: 'GET' }), env)).status, 404)
+
+  // Other /v1/* routes still strictly enforce 32 KiB limit (4194304 must be rejected with 413).
+  assert.equal((await worker.fetch(new Request(origin + '/v1/chat', {
+    method: 'POST',
+    headers: { 'content-length': '32769' },
+  }), env)).status, 413)
+  assert.equal((await worker.fetch(new Request(origin + '/v1/knowledge', {
+    method: 'POST',
+    headers: { 'content-length': '4194304' },
+  }), env)).status, 413)
+  assert.equal((await worker.fetch(new Request(origin + '/v1/chat', {
+    method: 'POST',
+    headers: { 'content-length': 'abc' },
+  }), env)).status, 400)
+  assert.equal(forwarded.length, 4)
+})
+
 test('Google connectors use an exact route allowlist, no asset fallback or automatic redirects', async t => {
   const seen = []
   t.mock.method(globalThis, 'fetch', async (req, opts) => {

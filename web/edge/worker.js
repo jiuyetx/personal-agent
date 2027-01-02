@@ -1,7 +1,9 @@
 // The route runs on the proxied tunnel hostname. Same-host fetch goes to its
 // origin. Never forward OAuth codes, cookies or prompts to the assets binding.
 const pages = new Set(['/', '/chat', '/chat/', '/trace', '/trace/'])
-const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|interest-preview|timeline|followups|push|session|traces(?:\/owners)?|conversations(?:\/(?:search|[0-9a-f]{32}))?|memories(?:\/[0-9a-f]{32})?|tasks(?:\/[0-9a-f]{32})?|scheduled(?:\/[0-9a-f]{32})?|actions(?:\/[0-9a-f]{32})?|mail-rules(?:\/[0-9a-f]{32})?|goals(?:\/[0-9a-f]{32})?|knowledge(?:\/[0-9a-f]{32})?|workflows(?:\/[0-9a-f]{32})?|workflow-metrics|today|feed|grants|device\/tool-result))$/
+const api = /^\/(?:auth\/(?:github(?:\/callback)?|logout)|v1\/(?:chat|interest-preview|timeline|followups|push|session|traces(?:\/owners)?|conversations(?:\/(?:search|[0-9a-f]{32}))?|memories(?:\/[0-9a-f]{32})?|tasks(?:\/[0-9a-f]{32})?|scheduled(?:\/[0-9a-f]{32})?|actions(?:\/[0-9a-f]{32})?|mail-rules(?:\/[0-9a-f]{32})?|goals(?:\/[0-9a-f]{32})?|knowledge(?:\/[0-9a-f]{32})?|ingest(?:\/[0-9a-f]{32})?|workflows(?:\/[0-9a-f]{32})?|workflow-metrics|today|feed|grants|device\/tool-result))$/
+const defaultMaxBodyBytes = 32768
+const ingestMaxBodyBytes = 4194304
 const exactMethods = new Map([
   ['/v1/traces/metrics', 'GET'],
   ['/v1/auth/start', 'POST'], ['/v1/auth/finish', 'POST'], ['/v1/device/tool-result', 'POST'],
@@ -26,8 +28,24 @@ export default {
       if (!['GET','POST','DELETE'].includes(request.method)) return reject(405)
       if ((path === '/v1/grants' && request.method !== 'POST') ||
           (['/v1/timeline','/v1/followups','/v1/push'].includes(path) && request.method === 'DELETE') ||
-          (path === '/v1/tasks' && request.method === 'DELETE')) return reject(405)
-      if (Number(request.headers.get('content-length')) > 32768) return reject(413)
+          (path === '/v1/tasks' && request.method === 'DELETE') ||
+          (path === '/v1/ingest' && request.method === 'DELETE') ||
+          (path.startsWith('/v1/ingest/') && request.method === 'POST')) return reject(405)
+      if (path === '/v1/ingest' && request.method === 'POST') {
+        if (request.headers.has('transfer-encoding')) return reject(400)
+        const rawLen = request.headers.get('content-length')
+        if (rawLen === null) return reject(411)
+        if (!/^\d+$/.test(rawLen)) return reject(400)
+        const len = Number(rawLen)
+        if (!Number.isSafeInteger(len) || len === 0) return reject(400)
+        if (len > ingestMaxBodyBytes) return reject(413)
+      } else {
+        const rawLen = request.headers.get('content-length')
+        if (rawLen !== null) {
+          if (!/^\d+$/.test(rawLen)) return reject(400)
+          if (Number(rawLen) > defaultMaxBodyBytes) return reject(413)
+        }
+      }
       try {
         // Preserve Set-Cookie and the streaming body, including disconnects.
         return await fetch(request, { redirect: 'manual', cache: 'no-store' })

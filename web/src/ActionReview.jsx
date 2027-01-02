@@ -9,8 +9,18 @@ const statuses = {
 }
 const fields = [
   ['account','账号'], ['to','收件人'], ['subject','主题'], ['title','标题'],
-  ['start','开始'], ['end','结束'], ['mail_action','邮件操作'], ['message_id','邮件'],
+  ['event_id','日程编号'], ['start','开始'], ['end','结束'],
+  ['reminder_list','提醒列表'], ['due_at','截止时间'], ['notes','备注'],
+  ['mail_action','邮件操作'], ['message_id','邮件'],
 ]
+
+function approveLabel(kind) {
+  switch (kind) {
+    case 'calendar_update': return '批准改期'
+    case 'calendar_cancel': return '批准取消日程'
+    default: return '批准执行'
+  }
+}
 
 export default function ActionReview({ session, onUnauthorized, id, close, onDone }) {
   const dialog = useRef(null)
@@ -86,6 +96,7 @@ export default function ActionReview({ session, onUnauthorized, id, close, onDon
     </ul>}
     {action && <>
       <p className="pa-action-status" data-status={action.status}>{status}</p>
+      {action.tainted && <p className="pa-error" role="alert">风险提示：此操作提案来自包含外部网页或邮件的上下文，请仔细核对收件人、时间与内容后再批准。</p>}
       {action.preview && <dl className="pa-action-fields">
         {fields.map(([key,label]) => action.preview[key] ?
           <div key={key}><dt>{label}</dt><dd><Message text={String(action.preview[key])}/></dd></div> : null)}
@@ -98,7 +109,9 @@ export default function ActionReview({ session, onUnauthorized, id, close, onDon
       </div>}
       <div className="pa-action-buttons">
         {pending && <>
-          <button className="pa-primary" disabled={busy} onClick={() => decide('approve')}>批准执行</button>
+          {action.kind === 'ios_reminder_create'
+            ? <span className="pa-note">请在 iPhone 客户端确认写入系统提醒</span>
+            : <button className="pa-primary" disabled={busy} onClick={() => decide('approve')}>{approveLabel(action.kind)}</button>}
           {conflicts?.length > 0 && <button disabled={busy} onClick={() => decide('approve', true)}>仍然批准</button>}
           <button disabled={busy} onClick={() => decide('cancel')}>取消</button>
         </>}

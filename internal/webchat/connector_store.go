@@ -65,8 +65,10 @@ func (s *store) saveConnection(ctx context.Context, owner int64, g grantRecord) 
 			}
 			// Reauthorization replaces the grant. Consent for background reads
 			// is separate and never carries over to a new grant.
-			_, e = tx.Exec(ctx, "DELETE FROM webchat.mail_digests WHERE owner_id=$1 AND account_id=$2", owner, id)
-			return e
+			if _, e = tx.Exec(ctx, "DELETE FROM webchat.mail_digests WHERE owner_id=$1 AND account_id=$2", owner, id); e != nil {
+				return e
+			}
+			return s.revokeProactiveTx(ctx, tx, owner, id)
 		}
 		tag, e := tx.Exec(ctx, "UPDATE webchat.google_connections SET payload=$3,revision=revision+1 WHERE owner_id=$1 AND id=$2 AND revision=$4 AND payload=$5", owner, id, payload, g.revision, g.previous)
 		if e == nil && tag.RowsAffected() != 1 {
@@ -79,9 +81,12 @@ func (s *store) saveConnection(ctx context.Context, owner int64, g grantRecord) 
 func (s *store) deleteConnection(ctx context.Context, owner int64, g grantRecord) error {
 	return s.scoped(ctx, owner, func(tx pgx.Tx) error {
 		tag, e := tx.Exec(ctx, "DELETE FROM webchat.google_connections WHERE owner_id=$1 AND id=$2 AND revision=$3 AND payload=$4", owner, g.Account.ID, g.revision, g.previous)
-		if e == nil && tag.RowsAffected() != 1 {
+		if e != nil {
+			return e
+		}
+		if tag.RowsAffected() != 1 {
 			return errConflict
 		}
-		return e
+		return s.revokeProactiveTx(ctx, tx, owner, g.Account.ID)
 	})
 }

@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -24,6 +25,8 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var phase
     @State private var voice = VoiceDraft()
     @State private var voicePrefix = ""
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var showPhotoPicker = false
 
     private var empty: Bool {
         model.items.isEmpty && activity.isEmpty && !model.busy &&
@@ -57,6 +60,18 @@ struct ChatView: View {
         .onChange(of: phase) { if phase == .background || (phase == .inactive && voice.recording) { voice.stop() } }
         .onChange(of: model.conversationID) { voice.stop() }
         .onDisappear { voice.stop() }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $pickedPhoto, matching: .images)
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            pickedPhoto = nil
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    await model.attachImageData(data)
+                } else {
+                    model.problem = "无法读取所选图片，请重试。"
+                }
+            }
+        }
         .alert("语音输入", isPresented: Binding(
             get: { voice.problem != nil },
             set: { if !$0 { voice.dismissProblem() } }
@@ -474,8 +489,20 @@ struct ChatView: View {
                     }
                 }
             }
+            if model.recognizingImage {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在端侧识别图片文字…").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 14, style: .continuous))
+            } else if let attachment = model.imageAttachment {
+                imageAttachmentCard(attachment)
+            }
             HStack(alignment: .bottom, spacing: 5) {
                 Menu {
+                    Button("识图 / 截图文字", systemImage: "text.viewfinder") { showPhotoPicker = true }
                     Button("资料与附件", systemImage: "paperclip", action: library)
                     Button("搜索对话", systemImage: "magnifyingglass", action: search)
                 } label: {
@@ -549,6 +576,47 @@ struct ChatView: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .frame(maxWidth: 800).frame(maxWidth: .infinity)
+    }
+
+    private func imageAttachmentCard(_ attachment: ChatViewModel.PendingImageAttachment) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            if let uiImage = attachment.previewImage {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Label("端侧 OCR · 零流量", systemImage: "text.viewfinder")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.agentGreen)
+                    if let kb = attachment.compressedKB {
+                        Text("\(kb) KB").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if attachment.ocrText.isEmpty {
+                    Text("未识别到文字，可补充说明后发送")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text(attachment.ocrText)
+                        .font(.caption).foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Button("填入输入框编辑") { model.insertImageOCRIntoDraft() }
+                        .font(.caption2.weight(.medium))
+                }
+            }
+            Spacer(minLength: 4)
+            Button("移除图片", systemImage: "xmark.circle.fill") {
+                model.clearImageAttachment()
+            }
+            .labelStyle(.iconOnly)
+            .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(Color(uiColor: .secondarySystemBackground), in: .rect(cornerRadius: 14, style: .continuous))
+        .accessibilityIdentifier("ocrAttachmentCard")
     }
 }
 

@@ -56,6 +56,25 @@ private func parse(_ input: String, expectedID: String? = nil) throws -> [ChatSt
     #expect(throws: AgentError.invalidResponse) { try parse(meta + progressFrames, expectedID: trace) }
 }
 
+@Test func planStepProgressAndNewToolLabelsAreValidated() throws {
+    let valid1 = statusFrame(#"{"stage":"received","label":"已收到，正在准备处理…","step":1,"plan_step":1,"plan_total":3}"#)
+    let bad = [
+        #"{"stage":"tool","label":"正在查询天气预报","step":2,"plan_step":0,"plan_total":3}"#,
+        #"{"stage":"tool","label":"正在查询天气预报","step":2,"plan_step":4,"plan_total":3}"#,
+        #"{"stage":"tool","label":"正在查询天气预报","step":2,"plan_step":1,"plan_total":7}"#,
+        #"{"stage":"tool","label":"正在查询天气预报","step":2,"plan_step":1}"#,
+    ].map(statusFrame).joined()
+    let valid2 = statusFrame(#"{"stage":"tool","label":"正在查询天气预报","step":2,"plan_step":2,"plan_total":3}"#)
+    let valid3 = statusFrame(#"{"stage":"tool","label":"正在查看日历空闲","step":3,"plan_step":3,"plan_total":3}"#)
+    let events = try parse(meta + valid1 + bad + valid2 + valid3 + chunk + done)
+    #expect(events == [
+        .status(.init(stage: .received, label: "已收到，正在准备处理…", step: 1, planStep: 1, planTotal: 3)),
+        .status(.init(stage: .tool, label: "正在查询天气预报", step: 2, planStep: 2, planTotal: 3)),
+        .status(.init(stage: .tool, label: "正在查看日历空闲", step: 3, planStep: 3, planTotal: 3)),
+        .text("中文🌱\n"), .done(.init(conversationId: id, traceId: trace, revision: 1)),
+    ])
+}
+
 @Test func progressSummaryOnlyCountsObservedTransitions() throws {
     let start = Date.now
     var state = ChatProgress(started: start)

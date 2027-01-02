@@ -433,6 +433,14 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
+                    if let ps = progress.current?.planStep, let pt = progress.current?.planTotal {
+                        Text("步骤 \(ps)/\(pt)")
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.quaternary, in: Capsule())
+                    }
                     Text(progress.current?.label ?? "等待回复")
                     Text("\(seconds) 秒").monospacedDigit().fixedSize()
                 }

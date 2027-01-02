@@ -335,14 +335,14 @@ func TestProactiveStorePostgres(t *testing.T) {
 
 	t.Run("PendingActionAdmissionIsShared", func(t *testing.T) {
 		const owner = 9189
-		insert := func(ctx context.Context, tx pgx.Tx) error {
+		insert := func(ctx context.Context, tx pgx.Tx, target int64) error {
 			_, err := tx.Exec(ctx, `INSERT INTO webchat.actions
 				(owner_id,id,kind,status,summary,payload) VALUES($1,$2,'gmail_reply','pending','fixture',$3)`,
-				owner, randomID(), []byte("fixture"))
+				target, randomID(), []byte("fixture"))
 			return err
 		}
 		for i := 1; i < actionPendingLimit; i++ {
-			if err := db.scoped(t.Context(), owner, func(tx pgx.Tx) error { return insert(t.Context(), tx) }); err != nil {
+			if err := db.scoped(t.Context(), owner, func(tx pgx.Tx) error { return insert(t.Context(), tx, owner) }); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -359,7 +359,7 @@ func TestProactiveStorePostgres(t *testing.T) {
 					if err != nil || count != actionPendingLimit-1 {
 						return fmt.Errorf("pre-admission count %d: %v", count, err)
 					}
-					return insert(t.Context(), tx)
+					return insert(t.Context(), tx, owner)
 				})
 			}()
 		}
@@ -381,6 +381,22 @@ func TestProactiveStorePostgres(t *testing.T) {
 		}
 		if admitted != 1 || denied != 1 {
 			t.Fatalf("concurrent admissions: %d allowed, %d rejected", admitted, denied)
+		}
+		for _, target := range []int64{owner, owner + 1} {
+			err := db.scoped(t.Context(), owner+2, func(tx pgx.Tx) error {
+				return insert(t.Context(), tx, target)
+			})
+			var denied *pgconn.PgError
+			if !errors.As(err, &denied) || denied.Code != "42501" || denied.Message != "action owner scope mismatch" {
+				t.Fatalf("cross-owner insert returned %v", err)
+			}
+		}
+		err := pgx.BeginFunc(t.Context(), db.db, func(tx pgx.Tx) error {
+			return insert(t.Context(), tx, owner)
+		})
+		var unscoped *pgconn.PgError
+		if !errors.As(err, &unscoped) || unscoped.Code != "42501" || unscoped.Message != "action owner scope mismatch" {
+			t.Fatalf("unscoped insert returned %v", err)
 		}
 	})
 }

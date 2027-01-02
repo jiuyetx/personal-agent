@@ -1,7 +1,14 @@
 import Foundation
 import FoundationModels
+import ImageIO
+import UIKit
+import Vision
 
 enum DeviceModel {
+    static let maxOCRCharacters = 4000
+    static let maxCompressedImageBytes = 1_048_576
+    static let maxOCRSourceBytes = 25 * 1024 * 1024
+
     static var unavailableReason: String? {
         guard #available(iOS 26, *) else { return "本机模型需要 iOS 26 或更高版本。" }
         switch SystemLanguageModel.default.availability {
@@ -28,6 +35,68 @@ enum DeviceModel {
         } catch LanguageModelSession.GenerationError.exceededContextWindowSize {
             throw AgentError.oversized
         }
+    }
+
+    /// Runs on-device Apple Vision OCR (`VNRecognizeTextRequest`) on a memory-bounded
+    /// downsampled image (zh-Hans, zh-Hant, en-US) with zero network traffic.
+    static func recognizeText(from imageData: Data, maxCharacters: Int = maxOCRCharacters) async throws -> String {
+        guard !imageData.isEmpty, imageData.count <= maxOCRSourceBytes else {
+            throw AgentError.oversized
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            guard let cgImage = downsampleCGImage(from: imageData, maxPixelSize: 2048) else {
+                throw AgentError.unavailable("无法解析所选图片。")
+            }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+            request.automaticallyDetectsLanguage = true
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            try handler.perform([request])
+            let lines = (request.results ?? []).compactMap { observation in
+                observation.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            let joined = lines.joined(separator: "\n")
+            if joined.count <= maxCharacters {
+                return joined
+            }
+            return String(joined.prefix(maxCharacters))
+        }.value
+    }
+
+    /// Downsamples and re-encodes an image as a clean EXIF/GPS-free JPEG within 1 MiB,
+    /// ready for optional vision-model upload without keeping raw camera metadata.
+    static func prepareCompressedJPEG(from imageData: Data,
+                                      maxBytes: Int = maxCompressedImageBytes,
+                                      maxPixelSize: Int = 1600) async -> Data? {
+        guard !imageData.isEmpty, imageData.count <= maxOCRSourceBytes else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            guard let cgImage = downsampleCGImage(from: imageData, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            let uiImage = UIImage(cgImage: cgImage)
+            for quality in [CGFloat(0.82), CGFloat(0.65), CGFloat(0.45)] {
+                if let jpeg = uiImage.jpegData(compressionQuality: quality), jpeg.count <= maxBytes {
+                    return jpeg
+                }
+            }
+            return nil
+        }.value
+    }
+
+    private static func downsampleCGImage(from data: Data, maxPixelSize: Int) -> CGImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
     }
 }
 

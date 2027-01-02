@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 
 @Observable @MainActor
 final class ChatViewModel {
@@ -48,12 +49,39 @@ final class ChatViewModel {
     private(set) var needsRefresh = false
     private(set) var healthPreview: String?
     private(set) var connectionRequest: ChatStream.ConnectionRequest?
+    struct PendingImageAttachment: Equatable {
+        let id = UUID()
+        let ocrText: String
+        let jpegData: Data?
+        let previewImage: UIImage?
+        var includeCompressedImage = false
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id &&
+            lhs.ocrText == rhs.ocrText &&
+            lhs.jpegData == rhs.jpegData &&
+            lhs.includeCompressedImage == rhs.includeCompressedImage
+        }
+
+        var compressedKB: Int? {
+            guard let jpegData else { return nil }
+            return max(1, (jpegData.count + 512) / 1024)
+        }
+    }
+
     private var interruptedMessage: String?
     private var resumeCount = 0
+    private(set) var recognizingImage = false
+    var imageAttachment: PendingImageAttachment?
     var draft = ""
     var problem: String?
     var busy: Bool { generating || loading }
-    var canSend: Bool { !busy && !needsRefresh && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var canSend: Bool {
+        !busy && !recognizingImage && !needsRefresh && (
+            !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            !(imageAttachment?.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        )
+    }
 
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private lazy var device = DeviceConnections()
@@ -110,6 +138,76 @@ final class ChatViewModel {
         return true
     }
 
+    func attachImageData(_ data: Data) async {
+        guard !recognizingImage else { return }
+        recognizingImage = true
+        problem = nil
+        defer { recognizingImage = false }
+        do {
+            async let ocrTask = DeviceModel.recognizeText(from: data)
+            async let jpegTask = DeviceModel.prepareCompressedJPEG(from: data)
+            let ocrText = try await ocrTask.trimmingCharacters(in: .whitespacesAndNewlines)
+            let jpegData = await jpegTask
+            let previewImage = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let jpegData else { return nil }
+                return UIImage(data: jpegData)?.preparingThumbnail(of: CGSize(width: 96, height: 96))
+                    ?? UIImage(data: jpegData)
+            }.value
+            guard !Task.isCancelled else { return }
+            imageAttachment = PendingImageAttachment(
+                ocrText: ocrText,
+                jpegData: jpegData,
+                previewImage: previewImage,
+                includeCompressedImage: ocrText.isEmpty && jpegData != nil
+            )
+            if ocrText.isEmpty {
+                problem = "未在图片中识别到文字，可补充说明后发送。"
+            }
+        } catch {
+            if !Task.isCancelled {
+                problem = (error as? AgentError)?.localizedDescription ?? "图片文字识别失败，请重新选择。"
+            }
+        }
+    }
+
+    func clearImageAttachment() {
+        imageAttachment = nil
+    }
+
+    func insertImageOCRIntoDraft() {
+        guard let text = imageAttachment?.ocrText, !text.isEmpty else { return }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let merged = trimmed.isEmpty ? text : trimmed + "\n" + text
+        draft = Self.clipUTF8Bytes(merged, maxBytes: 7800)
+        imageAttachment = nil
+    }
+
+    private func composedOutboundMessage(trimmedDraft: String, attachment: PendingImageAttachment?) -> String {
+        guard let attachment else { return trimmedDraft }
+        let ocr = attachment.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ocr.isEmpty else { return trimmedDraft }
+        let combined: String
+        if trimmedDraft.isEmpty {
+            combined = "请帮我分析以下截图内容：\n\n\(ocr)"
+        } else {
+            combined = "\(trimmedDraft)\n\n【截图文字（端侧 OCR）】\n\(ocr)"
+        }
+        return Self.clipUTF8Bytes(combined, maxBytes: 7800)
+    }
+
+    private static func clipUTF8Bytes(_ text: String, maxBytes: Int) -> String {
+        guard text.utf8.count > maxBytes else { return text }
+        var bytes = 0
+        var end = text.startIndex
+        for idx in text.indices {
+            let charBytes = String(text[idx]).utf8.count
+            if bytes + charBytes > maxBytes { break }
+            bytes += charBytes
+            end = text.index(after: idx)
+        }
+        return String(text[..<end])
+    }
+
     func send(resuming: Bool = false, choice: SuggestionChoice? = nil, followup: FollowupChoice? = nil,
               selection: String? = nil) {
         let isChoice = choice != nil || followup != nil
@@ -117,9 +215,15 @@ final class ChatViewModel {
         if !resuming { resumeCount = 0 }
         connectionRequest = nil
         interruptedMessage = nil
-        let message = selection ?? draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previousDraft = draft
+        let previousAttachment = isChoice ? nil : imageAttachment
+        let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = selection ?? composedOutboundMessage(trimmedDraft: trimmedDraft, attachment: previousAttachment)
         let baseRevision = revision
-        if !isChoice { draft = "" }
+        if !isChoice {
+            draft = ""
+            imageAttachment = nil
+        }
         uncertain = nil
         question = message
         pendingChoice = choice
@@ -177,7 +281,10 @@ final class ChatViewModel {
                 connectionRequest = request
                 if request?.resume == true { interruptedMessage = message }
             } catch {
-                if !isChoice { draft = message }
+                if !isChoice {
+                    draft = previousDraft
+                    imageAttachment = previousAttachment
+                }
                 if Task.isCancelled {
                     needsRefresh = true
                     if !isChoice { uncertain = (message, baseRevision) }
@@ -214,11 +321,17 @@ final class ChatViewModel {
             guard version == sendVersion else { return }
             let latestIDs = Set(latest.items.map(\.id))
             if let uncertain {
-                if draft == uncertain.message && latest.items.contains(where: { item in
-                    item.target == latest.conversationId && item.turn?.revision == uncertain.revision + 1 &&
-                        item.turn?.question == uncertain.message
-                }) {
+                let currentOutbound = composedOutboundMessage(
+                    trimmedDraft: draft.trimmingCharacters(in: .whitespacesAndNewlines),
+                    attachment: imageAttachment
+                )
+                if (draft == uncertain.message || currentOutbound == uncertain.message) &&
+                    latest.items.contains(where: { item in
+                        item.target == latest.conversationId && item.turn?.revision == uncertain.revision + 1 &&
+                            item.turn?.question == uncertain.message
+                    }) {
                     draft = ""
+                    imageAttachment = nil
                 }
                 self.uncertain = nil
                 problem = nil

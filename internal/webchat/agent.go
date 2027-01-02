@@ -81,11 +81,31 @@ func traceStage(t *trace) func(context.Context, string, func(context.Context) (i
 	}
 }
 
+type turnPlanWriteKey struct{}
+
+type turnPlanWrite struct {
+	owner      int64
+	conv       string
+	revision   int64
+	plan       *chatPlan
+	freshTaint bool
+}
+
+type plannedChatService struct {
+	*chat.Service
+	write turnPlanWrite
+}
+
+func (s *plannedChatService) Reply(ctx context.Context, question string, sources []chat.Evidence) (string, int64, error) {
+	ctx = context.WithValue(ctx, turnPlanWriteKey{}, &s.write)
+	return s.Service.Reply(ctx, question, sources)
+}
+
 // chatService wires one chat request into the shared chat.Service pipeline.
 // The snapshot is preloaded by the caller so history validation still happens
 // before any stream starts; memories stay best-effort as before.
-func (s *server) chatService(t *trace, owner int64, conv string, snap chat.Snapshot, emit func(string) error, events func(string, any) error, device bool) *chat.Service {
-	return &chat.Service{
+func (s *server) chatService(t *trace, owner int64, conv string, snap chat.Snapshot, emit func(string) error, events func(string, any) error, device bool) *plannedChatService {
+	service := &chat.Service{
 		Store:          convStore{s.store, owner, conv},
 		ID:             conv,
 		Snapshot:       &snap,
@@ -111,6 +131,7 @@ func (s *server) chatService(t *trace, owner int64, conv string, snap chat.Snaps
 			return answer, err
 		},
 	}
+	return &plannedChatService{Service: service, write: turnPlanWrite{owner: owner, conv: conv, revision: snap.Revision + 1}}
 }
 
 type scheduledConversation struct {

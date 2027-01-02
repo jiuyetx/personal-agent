@@ -57,6 +57,7 @@ var (
 type turnTaintState struct {
 	tainted       atomic.Bool
 	sensitiveRead atomic.Bool
+	inherited     bool // initialized before any tool starts
 }
 
 type turnTaintKey struct{}
@@ -83,7 +84,7 @@ func isTurnTainted(ctx context.Context) bool {
 		return false
 	}
 	if st, ok := ctx.Value(turnTaintKey{}).(*turnTaintState); ok && st != nil {
-		return st.tainted.Load()
+		return st.inherited || st.tainted.Load()
 	}
 	return false
 }
